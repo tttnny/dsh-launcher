@@ -2218,8 +2218,8 @@ mod tests {
             "给出可执行的命令：{reason}"
         );
         assert!(
-            reason.contains("不是 DSH 拒绝"),
-            "与「DSH 拒绝了这次操作」读起来不一样：{reason}"
+            reason.contains("建立 SSH 连接失败"),
+            "要说明失败发生在建立 SSH 连接时：{reason}"
         );
     }
 

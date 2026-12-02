@@ -1,13 +1,13 @@
-use crate::ssh::{PortForward, RemoteHost};
+use crate::ssh::{ForwardError, PortForward, RemoteHost, FORWARD_BIND_HOST};
 use crate::AppState;
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-const LOOPBACK: &str = "127.0.0.1";
-
 const LOWEST_BORROWABLE_PORT: u16 = 1024;
+const MAX_FORWARD_ATTEMPTS: usize = 3;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -29,6 +29,18 @@ struct OpenForward {
 #[derive(Default)]
 pub struct Forwards {
     open: Mutex<HashMap<ForwardKey, OpenForward>>,
+    #[cfg(test)]
+    bind_probe: Option<fn(u16) -> io::Result<()>>,
+}
+
+impl Forwards {
+    fn probe_bind(&self, port: u16) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(probe) = self.bind_probe {
+            return probe(port);
+        }
+        TcpListener::bind((FORWARD_BIND_HOST, port)).map(drop)
+    }
 }
 
 pub(crate) async fn reachable_url(
@@ -51,29 +63,58 @@ pub(crate) async fn reachable_url(
         open.remove(&key);
     }
 
-    let local_port = if remote_port < LOWEST_BORROWABLE_PORT || port_answers(remote_port) {
-        free_port()?
-    } else {
-        remote_port
-    };
-    let forward = PortForward {
+    let failure = |detail: &str| tunnel_failure(&host.target, remote_url, detail);
+    let local_port = match remote_port {
+        port if port < LOWEST_BORROWABLE_PORT => free_port(&[]),
+        port => match state.forwards.probe_bind(port) {
+            Ok(()) => Ok(port),
+            Err(e) if e.kind() == ErrorKind::AddrInUse => free_port(&[]),
+            Err(e) => Err(format!(
+                "无法确认本机端口 {FORWARD_BIND_HOST}:{port} 的状态：{e}"
+            )),
+        },
+    }
+    .map_err(|detail| failure(&detail))?;
+    let mut forward = PortForward {
         local_port,
         remote_host,
         remote_port,
     };
-    state
-        .host_transport
-        .open_forward(host, forward.clone())
-        .await
-        .map_err(|e| tunnel_failure(&host.target, remote_url, &e.to_string()))?;
-    open.insert(
-        key,
-        OpenForward {
-            host: host.clone(),
-            forward,
-        },
-    );
-    local_url(remote_url, local_port)
+    let mut attempted_ports = Vec::with_capacity(MAX_FORWARD_ATTEMPTS);
+    loop {
+        let port = forward.local_port;
+        let url = local_url(remote_url, port)?;
+        attempted_ports.push(port);
+        let attempt = attempted_ports.len();
+        let detail = match state.host_transport.open_forward(host, forward.clone()).await {
+            Ok(()) => {
+                open.insert(key, OpenForward { host: host.clone(), forward });
+                return Ok(url);
+            }
+            Err(ForwardError::Connect(e)) => format!(
+                "建立 SSH 连接失败：{e}。可以先在本机终端执行 ssh {} 确认能登录，再重试",
+                host.target
+            ),
+            Err(ForwardError::Unconfirmed(e)) => {
+                format!("SSH 转发结果不明（第 {attempt} 次，本机 {FORWARD_BIND_HOST}:{port}）：{e}")
+            }
+            Err(ForwardError::Rejected(e)) => match state.forwards.probe_bind(port) {
+                Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                    if attempt == MAX_FORWARD_ATTEMPTS {
+                        format!("本机端口冲突，已尝试 {attempt} 次。SSH 拒绝转发后复查时，{FORWARD_BIND_HOST}:{port} 已被占用：{e}")
+                    } else {
+                        forward.local_port = free_port(&attempted_ports).map_err(|detail| {
+                            failure(&format!("第 {attempt} 次 SSH 转发被拒，复查时 {FORWARD_BIND_HOST}:{port} 已被占用：{e}。{detail}"))
+                        })?;
+                        continue;
+                    }
+                }
+                Ok(()) => format!("SSH 拒绝转发，拒绝原因不明。复查时本机 {FORWARD_BIND_HOST}:{port} 可绑定：{e}"),
+                Err(err) => format!("SSH 拒绝转发，无法确认本机 {FORWARD_BIND_HOST}:{port} 的状态。复查失败：{err}。SSH 返回：{e}"),
+            },
+        };
+        return Err(failure(&detail));
+    }
 }
 
 pub(crate) async fn withdraw(state: &AppState, host_id: &str, remote_url: &str) {
@@ -202,7 +243,7 @@ fn target_of(remote_url: &str) -> Result<(String, u16), String> {
 fn local_url(remote_url: &str, local_port: u16) -> Result<String, String> {
     let mut url = reqwest::Url::parse(remote_url.trim())
         .map_err(|e| format!("远端实例的地址无法解析：{e}"))?;
-    url.set_host(Some(LOOPBACK))
+    url.set_host(Some(FORWARD_BIND_HOST))
         .map_err(|e| format!("无法把远端实例的地址改到本机：{e}"))?;
     url.set_port(Some(local_port))
         .map_err(|_| format!("无法把远端实例的地址改到本机端口 {local_port}"))?;
@@ -213,13 +254,20 @@ fn port_answers(port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), PROBE_TIMEOUT).is_ok()
 }
 
-fn free_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind((LOOPBACK, 0))
-        .map_err(|e| format!("找不到可用的本机端口：{e}"))?;
-    listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .map_err(|e| format!("找不到可用的本机端口：{e}"))
+fn free_port(attempted_ports: &[u16]) -> Result<u16, String> {
+    let mut skipped = Vec::new();
+    loop {
+        let listener = TcpListener::bind((FORWARD_BIND_HOST, 0))
+            .map_err(|e| format!("找不到可用的本机端口：{e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("找不到可用的本机端口：{e}"))?
+            .port();
+        if !attempted_ports.contains(&port) {
+            return Ok(port);
+        }
+        skipped.push(listener);
+    }
 }
 
 fn tunnel_failure(target: &str, remote_url: &str, detail: &str) -> String {
@@ -229,11 +277,7 @@ fn tunnel_failure(target: &str, remote_url: &str, detail: &str) -> String {
     let _ = safe_address.set_username("");
     let _ = safe_address.set_password(None);
     let detail = crate::applog::redact_urls(detail);
-    format!(
-        "隧道没通（{detail}）：实例还在「{target}」上运行，它的地址是 {safe_address}。\
-         这是本机到那台机器的连接断了，不是 DSH 拒绝了这次操作。\
-         可以先在本机终端里执行 ssh {target} 确认能登录，再重试。"
-    )
+    format!("隧道没通。{detail}。实例在「{target}」上的远端位置为 {safe_address}。")
 }
 
 #[cfg(test)]
@@ -245,9 +289,13 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
 
     const TOKEN: &str = "JRFSsyvQL-n4ZNCC0i1GHUcAuQrlIntDazoDHwMhKsQ";
     const TARGET: &str = "zjq_aliyun";
+    const MUX_REJECTION: &str =
+        "mux_client_forward: forwarding request failed: Port forwarding failed\n\
+                                muxclient: master forward request failed";
 
     fn app_state(transport: Arc<dyn HostTransport>) -> AppState {
         AppState {
@@ -316,6 +364,20 @@ mod tests {
         listener.local_addr().unwrap().port()
     }
 
+    fn pause_forward_failure(
+        fake: &Arc<FakeTransport>,
+        stderr: &str,
+    ) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        fake.answering(FakeAnswer::Paused {
+            entered: entered.clone(),
+            release: release.clone(),
+            answer: Box::new(FakeAnswer::failed(255, stderr)),
+        });
+        (entered, release)
+    }
+
     #[tokio::test]
     async fn a_forward_targets_the_run_records_address_and_binds_loopback() {
         let port = free_local_port();
@@ -369,6 +431,179 @@ mod tests {
             "落到的端口是空闲的"
         );
         drop(taken);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_forward_retries_if_the_requested_loopback_port_is_now_taken() {
+        let port = free_local_port();
+        let fake = FakeTransport::new();
+        let (entered, release) = pause_forward_failure(&fake, MUX_REJECTION);
+        fake.answering(FakeAnswer::Done);
+        let state = app_state(fake.clone());
+        let host = host("host-a", TARGET);
+        let url = instance_url(port);
+
+        let (result, _taken) = tokio::join!(reachable_url(&state, &host, &url), async {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("SSH 转发没有发出");
+            let taken = std::net::TcpListener::bind((FORWARD_BIND_HOST, port)).unwrap();
+            release.notify_one();
+            taken
+        });
+
+        let attempts = asked(&fake);
+        assert_eq!(attempts.len(), 2, "{result:?}");
+        assert_eq!(attempts[0].1.local_port, port);
+        assert_ne!(attempts[1].1.local_port, port);
+        assert_eq!(attempts[1].1.remote_port, port);
+        assert_eq!(result.unwrap(), instance_url(attempts[1].1.local_port));
+    }
+
+    #[tokio::test]
+    async fn three_conflicts_exhaust_the_forward_attempts() {
+        let fake = FakeTransport::new();
+        let pauses: Vec<_> = (0..3)
+            .map(|_| pause_forward_failure(&fake, MUX_REJECTION))
+            .collect();
+        fake.answering(FakeAnswer::Done);
+        let state = app_state(fake.clone());
+        let host = host("host-a", TARGET);
+        let remote_url = instance_url(free_local_port());
+
+        let (result, taken) = tokio::join!(reachable_url(&state, &host, &remote_url), async {
+            let mut taken = Vec::new();
+            for (index, (entered, release)) in pauses.into_iter().enumerate() {
+                tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                    .await
+                    .expect("SSH 转发没有发出");
+                let port = asked(&fake)[index].1.local_port;
+                taken.push(TcpListener::bind((FORWARD_BIND_HOST, port)).unwrap());
+                release.notify_one();
+            }
+            taken
+        });
+
+        let reason = result.unwrap_err();
+        assert_eq!(asked(&fake).len(), 3);
+        assert!(reason.contains("本机端口冲突"), "{reason}");
+        assert!(reason.contains("已尝试 3 次"), "{reason}");
+        assert!(reason.contains("复查时"), "{reason}");
+        assert!(
+            reason.contains(&taken[2].local_addr().unwrap().to_string()),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejection_without_a_bind_conflict_stops_after_one_attempt() {
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::failed(255, MUX_REJECTION))
+            .answering(FakeAnswer::Done);
+        let state = app_state(fake.clone());
+
+        let reason = reachable_url(
+            &state,
+            &host("host-a", TARGET),
+            &instance_url(free_local_port()),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(asked(&fake).len(), 1);
+        assert!(reason.contains("SSH 拒绝转发，拒绝原因不明"), "{reason}");
+        assert!(
+            reason.contains("复查时") && reason.contains("可绑定"),
+            "{reason}"
+        );
+        assert!(reason.contains("Port forwarding failed"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_bind_recheck_preserves_the_errors_and_stops_after_one_attempt() {
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::failed(255, MUX_REJECTION))
+            .answering(FakeAnswer::Done);
+        let mut state = app_state(fake.clone());
+        state.forwards.bind_probe = Some(|_| {
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fixture bind denied",
+            ))
+        });
+
+        let reason = reachable_url(&state, &host("host-a", TARGET), &instance_url(80))
+            .await
+            .unwrap_err();
+
+        assert_eq!(asked(&fake).len(), 1);
+        assert!(reason.contains("无法确认本机"), "{reason}");
+        assert!(reason.contains("fixture bind denied"), "{reason}");
+        assert!(reason.contains("Port forwarding failed"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn uncertain_forward_outcomes_do_not_retry_even_if_the_port_is_taken() {
+        let summary = "muxclient: master forward request failed";
+        for (stderr, clue) in [
+            ("mux_client_read_packet: read header failed: Operation timed out", "timed out"),
+            ("mux_client_read_packet: read header failed: Broken pipe\nmuxclient: master forward request failed", "Broken pipe"),
+            (summary, summary),
+        ] {
+            let fake = FakeTransport::new();
+            let (entered, release) = pause_forward_failure(&fake, stderr);
+            fake.answering(FakeAnswer::Done);
+            let state = app_state(fake.clone());
+            let host = host("host-a", TARGET);
+            let url = instance_url(free_local_port());
+
+            let (result, taken) = tokio::join!(reachable_url(&state, &host, &url), async {
+                tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                    .await
+                    .expect("SSH 转发没有发出");
+                let port = asked(&fake)[0].1.local_port;
+                let taken = TcpListener::bind((FORWARD_BIND_HOST, port)).unwrap();
+                release.notify_one();
+                taken
+            });
+
+            let reason = result.unwrap_err();
+            assert_eq!(asked(&fake).len(), 1, "{reason}");
+            assert!(reason.contains("SSH 转发结果不明"), "{reason}");
+            assert!(reason.contains(clue), "{reason}");
+            assert!(reason.contains(&taken.local_addr().unwrap().to_string()), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn authentication_failure_stops_before_retrying_and_redacts_the_remote_location() {
+        let fake = FakeTransport::new().answering(FakeAnswer::fail(
+            HostErrorKind::Auth,
+            "Permission denied (publickey)",
+        ));
+        let state = app_state(fake.clone());
+        let port = free_local_port();
+        let url = format!("http://fixture-user:fixture-password@192.0.2.1:{port}/web?token={TOKEN}#fixture-fragment");
+
+        let reason = reachable_url(&state, &host("host-a", TARGET), &url)
+            .await
+            .unwrap_err();
+
+        assert_eq!(asked(&fake).len(), 1);
+        assert!(reason.contains("建立 SSH 连接失败：认证失败"), "{reason}");
+        assert!(reason.contains("Permission denied (publickey)"), "{reason}");
+        assert!(
+            reason.contains(&format!("http://192.0.2.1:{port}/web")),
+            "{reason}"
+        );
+        for secret in [
+            "fixture-user",
+            "fixture-password",
+            TOKEN,
+            "fixture-fragment",
+        ] {
+            assert!(!reason.contains(secret), "{reason}");
+        }
     }
 
     #[tokio::test]
@@ -518,10 +753,11 @@ mod tests {
         ));
         let url = instance_url(free_local_port());
 
-        let reason = reachable_url(&app_state(fake), &host("host-a", TARGET), &url)
+        let reason = reachable_url(&app_state(fake.clone()), &host("host-a", TARGET), &url)
             .await
             .unwrap_err();
 
+        assert_eq!(asked(&fake).len(), 1);
         assert!(reason.contains("隧道"), "{reason}");
         assert!(reason.contains(url.split('?').next().unwrap()), "{reason}");
         assert!(!reason.contains(TOKEN), "{reason}");
@@ -533,8 +769,8 @@ mod tests {
             "给出可直接执行的命令：{reason}"
         );
         assert!(
-            reason.contains("不是 DSH 拒绝"),
-            "与「DSH 拒绝了这次操作」必须读起来不一样：{reason}"
+            reason.contains("建立 SSH 连接失败"),
+            "要说明失败发生在建立 SSH 连接时：{reason}"
         );
     }
 
