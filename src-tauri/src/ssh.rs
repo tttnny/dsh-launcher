@@ -157,6 +157,8 @@ pub struct PortForward {
 }
 
 pub(crate) const FORWARD_BIND_HOST: &str = "127.0.0.1";
+const CONTROL_SOCKET_ENV: &str = "DSH_LAUNCHER_CONTROL_SOCKET";
+const CONTROL_SOCKET_ARG: &str = "${DSH_LAUNCHER_CONTROL_SOCKET}";
 
 pub fn forward_spec(forward: &PortForward) -> String {
     format!(
@@ -165,14 +167,12 @@ pub fn forward_spec(forward: &PortForward) -> String {
     )
 }
 
-fn control_argv(socket: &Path, action: &str, forward: Option<&PortForward>) -> Vec<String> {
-    // User SSH configuration is loaded when bringing up the master. The control
-    // client needs only its socket, and must not load any additional forwards.
+fn isolated_control_argv(action: &str, forward: Option<&PortForward>) -> Vec<String> {
     let mut argv = vec![
         "-F".to_string(),
         "/dev/null".to_string(),
         "-S".to_string(),
-        socket.to_string_lossy().into_owned(),
+        CONTROL_SOCKET_ARG.to_string(),
         "-O".to_string(),
         action.to_string(),
     ];
@@ -197,14 +197,10 @@ impl ForwardError {
             return Ok(());
         }
         let detail = stderr_tail(&crate::applog::redact_urls(&output.stderr));
-        // This line is the mux master's explicit rejection of the requested listener.
-        // The trailing "master forward request failed" can also follow a lost reply.
-        if output.status == SSH_FAILURE_STATUS
-            && output.stderr.lines().any(|line| {
-                line.trim()
-                    == "mux_client_forward: forwarding request failed: Port forwarding failed"
-            })
-        {
+        let mux_rejected = output.stderr.lines().any(|line| {
+            line.trim() == "mux_client_forward: forwarding request failed: Port forwarding failed"
+        });
+        if output.status == SSH_FAILURE_STATUS && mux_rejected {
             return Err(Self::Rejected(detail));
         }
         if detail.is_empty() {
@@ -281,7 +277,7 @@ pub trait HostTransport: Send + Sync {
         &'a self,
         host: &'a RemoteHost,
         forward: PortForward,
-    ) -> HostFuture<'a, Result<(), ForwardError>>;
+    ) -> HostFuture<'a, Result<PathBuf, ForwardError>>;
 
     fn close_forward<'a>(
         &'a self,
@@ -309,6 +305,17 @@ impl SshTransport {
         command: &[String],
         timeout: Duration,
     ) -> Result<RemoteOutput, HostError> {
+        let argv = ssh_argv(&host.target, &host.socket, command);
+        self.dial_using(host, &argv, timeout, None).await
+    }
+
+    async fn dial_using(
+        &self,
+        host: &RemoteHost,
+        argv: &[String],
+        timeout: Duration,
+        socket: Option<&Path>,
+    ) -> Result<RemoteOutput, HostError> {
         if let Some(dir) = host.socket.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
                 HostError::unreachable(format!(
@@ -317,8 +324,7 @@ impl SshTransport {
                 ))
             })?;
         }
-        let argv = ssh_argv(&host.target, &host.socket, command);
-        let output = Self::ssh_output(&argv, &host.target, timeout).await?;
+        let output = Self::ssh_output(argv, &host.target, timeout, socket).await?;
         if output.status == SSH_FAILURE_STATUS {
             return Err(ssh_failure(&host.target, &output.stderr));
         }
@@ -329,9 +335,13 @@ impl SshTransport {
         argv: &[String],
         target: &str,
         timeout: Duration,
+        socket: Option<&Path>,
     ) -> Result<RemoteOutput, HostError> {
         let mut cmd = tokio::process::Command::new(SSH_BIN);
         cmd.args(argv);
+        if let Some(socket) = socket {
+            cmd.env(CONTROL_SOCKET_ENV, socket);
+        }
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -362,14 +372,47 @@ impl SshTransport {
         self.dial(host, &command, call.timeout).await
     }
 
+    async fn forward_connection_argv(
+        host: &RemoteHost,
+    ) -> Result<(Vec<String>, PathBuf), HostError> {
+        let command = script_command(&crate::remote::hello_script(), Shell::Plain);
+        let mut argv = ssh_argv(&host.target, &host.socket, &command);
+        let read_config: Vec<_> = std::iter::once("-G".to_string())
+            .chain(argv.iter().cloned())
+            .collect();
+        let output = Self::ssh_output(&read_config, &host.target, CONTROL_TIMEOUT, None).await?;
+        if output.status != 0 {
+            return Err(ssh_failure(&host.target, &output.stderr));
+        }
+        let socket = output
+            .stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("controlpath "))
+            .filter(|path| !path.is_empty() && *path != "none")
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                HostError::unreachable("SSH 配置没有启用控制 socket，无法建立端口转发")
+            })?;
+        let command_start = argv.len() - command.len();
+        let pin_at = argv[..command_start]
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(command_start);
+        argv.splice(
+            pin_at..pin_at,
+            ["-S".to_string(), CONTROL_SOCKET_ARG.to_string()],
+        );
+        Ok((argv, socket))
+    }
+
     async fn control(
         &self,
-        host: &RemoteHost,
+        socket: &Path,
         action: &str,
         forward: Option<&PortForward>,
     ) -> Result<RemoteOutput, HostError> {
-        let argv = control_argv(&host.socket, action, forward);
-        Self::ssh_output(&argv, "控制命令", CONTROL_TIMEOUT).await
+        let argv = isolated_control_argv(action, forward);
+        Self::ssh_output(&argv, "控制命令", CONTROL_TIMEOUT, Some(socket)).await
     }
 
     async fn finish_control(
@@ -378,7 +421,7 @@ impl SshTransport {
         action: &str,
         forward: Option<&PortForward>,
     ) -> Result<(), HostError> {
-        let output = self.control(host, action, forward).await?;
+        let output = self.control(&host.socket, action, forward).await?;
         if output.status != 0 {
             return Err(ssh_failure(&host.target, &output.stderr));
         }
@@ -476,16 +519,20 @@ impl HostTransport for SshTransport {
         &'a self,
         host: &'a RemoteHost,
         forward: PortForward,
-    ) -> HostFuture<'a, Result<(), ForwardError>> {
+    ) -> HostFuture<'a, Result<PathBuf, ForwardError>> {
         Box::pin(async move {
-            self.script(host, RemoteCall::new(crate::remote::hello_script()))
+            let (argv, socket) = Self::forward_connection_argv(host)
+                .await
+                .map_err(ForwardError::Connect)?;
+            self.dial_using(host, &argv, DEFAULT_TIMEOUT, Some(&socket))
                 .await
                 .map_err(ForwardError::Connect)?;
             let output = self
-                .control(host, "forward", Some(&forward))
+                .control(&socket, "forward", Some(&forward))
                 .await
                 .map_err(|error| ForwardError::Unconfirmed(error.to_string()))?;
-            ForwardError::from_control_output(output)
+            ForwardError::from_control_output(output)?;
+            Ok(socket)
         })
     }
 
@@ -1054,21 +1101,15 @@ mod tests {
             ("cancel", Some(&forward)),
             ("exit", None),
         ] {
-            let argv = control_argv(socket, action, forwarding);
+            let argv = isolated_control_argv(action, forwarding);
             assert_eq!(
                 &argv[..6],
-                [
-                    "-F",
-                    "/dev/null",
-                    "-S",
-                    "/launcher/ssh/own socket",
-                    "-O",
-                    action
-                ]
+                ["-F", "/dev/null", "-S", CONTROL_SOCKET_ARG, "-O", action]
             );
             let output = std::process::Command::new(SSH_BIN)
                 .arg("-G")
                 .args(&argv)
+                .env(CONTROL_SOCKET_ENV, socket)
                 .output()
                 .unwrap();
             assert!(
@@ -1101,6 +1142,66 @@ mod tests {
                     line.starts_with("localforward ") && line.contains("127.0.0.1"),
                     "{line}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_control_socket_is_used_for_connection_and_control_requests() {
+        let host = RemoteHost::of(
+            &remote_host("-F /dev/null -S /launcher/test-%p-%%-%h.sock -p 2201 -L 127.0.0.1:31081:127.0.0.1:8181 -- fixture.invalid"),
+            Path::new("/launcher"),
+        )
+        .unwrap();
+        let (connection, socket) = SshTransport::forward_connection_argv(&host).await.unwrap();
+        let expected_socket = "/launcher/test-2201-%-fixture.invalid.sock";
+        assert_eq!(socket, Path::new(expected_socket));
+        let forward = PortForward {
+            local_port: 31080,
+            remote_host: "192.0.2.1".into(),
+            remote_port: 8080,
+        };
+        for (args, expected_forward) in [
+            (connection, Some("31081")),
+            (
+                isolated_control_argv("forward", Some(&forward)),
+                Some("31080"),
+            ),
+            (
+                isolated_control_argv("cancel", Some(&forward)),
+                Some("31080"),
+            ),
+            (isolated_control_argv("exit", None), None),
+        ] {
+            let output = std::process::Command::new(SSH_BIN)
+                .args(["-G", "-T"])
+                .args(args)
+                .env(CONTROL_SOCKET_ENV, &socket)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let config = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                config
+                    .lines()
+                    .any(|line| line.strip_prefix("controlpath ") == Some(expected_socket)),
+                "{config}"
+            );
+            let forwards: Vec<_> = config
+                .lines()
+                .filter(|line| line.starts_with("localforward "))
+                .collect();
+            assert_eq!(
+                forwards.len(),
+                usize::from(expected_forward.is_some()),
+                "{config}"
+            );
+            if let Some(port) = expected_forward {
+                assert!(forwards[0].contains(port), "{config}");
             }
         }
     }

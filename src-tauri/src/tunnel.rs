@@ -87,8 +87,9 @@ pub(crate) async fn reachable_url(
         attempted_ports.push(port);
         let attempt = attempted_ports.len();
         let detail = match state.host_transport.open_forward(host, forward.clone()).await {
-            Ok(()) => {
-                open.insert(key, OpenForward { host: host.clone(), forward });
+            Ok(socket) => {
+                let host = RemoteHost { socket, ..host.clone() };
+                open.insert(key, OpenForward { host, forward });
                 return Ok(url);
             }
             Err(ForwardError::Connect(e)) => format!(
@@ -171,12 +172,14 @@ pub(crate) async fn withdraw_host(state: &AppState, host_id: &str) {
         let shared_target = state.config.lock().unwrap().hosts.iter().any(|other| {
             !other.builtin && other.id != host_id && other.ssh_target.trim() == host.target
         });
-        if shared_target {
+        let open = state.forwards.open.lock().await;
+        if shared_target || open.values().any(|entry| entry.host.socket == host.socket) {
             continue;
         }
         if let Err(e) = state.host_transport.close_connection(&host).await {
             crate::log_warn!("关闭到 {} 的连接失败：{e}", host.target);
         }
+        drop(open);
     }
 }
 
@@ -717,6 +720,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(asked(&fake).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn withdrawal_and_exit_use_the_socket_that_opened_the_forward() {
+        let socket = Path::new("/launcher/explicit.sock");
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
+            .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
+            .answering(FakeAnswer::Done)
+            .answering(FakeAnswer::Done)
+            .answering(FakeAnswer::Done);
+        let state = app_state(fake.clone());
+        let host = host("host-a", "lab -S /launcher/explicit.sock");
+        let first = instance_url(80);
+        let second = instance_url(81);
+        reachable_url(&state, &host, &first).await.unwrap();
+        reachable_url(&state, &host, &second).await.unwrap();
+
+        withdraw(&state, &host.id, &first).await;
+        close_all(&state).await;
+
+        let calls = fake.calls();
+        assert!(
+            matches!(
+                &calls[2..],
+                [FakeCall::CloseForward { host: first, .. }, FakeCall::CloseForward { host: second, .. }, FakeCall::CloseConnection(connection)]
+                    if first.socket == socket && second.socket == socket && connection.socket == socket
+            ),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawing_one_host_keeps_a_socket_used_by_another_hosts_forward() {
+        let socket = Path::new("/launcher/shared.sock");
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
+            .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
+            .answering(FakeAnswer::Done)
+            .answering(FakeAnswer::Done)
+            .answering(FakeAnswer::Done);
+        let state = app_state(fake.clone());
+        let first = host("host-a", "lab-a -S /launcher/shared.sock");
+        let second = host("host-b", "lab-b -S /launcher/shared.sock");
+        reachable_url(&state, &first, &instance_url(80))
+            .await
+            .unwrap();
+        reachable_url(&state, &second, &instance_url(81))
+            .await
+            .unwrap();
+
+        withdraw_host(&state, &first.id).await;
+        let (forwards, connections) = withdrawn(&fake);
+        assert_eq!(forwards.len(), 1);
+        assert!(connections.is_empty(), "{connections:?}");
+
+        withdraw_host(&state, &second.id).await;
+        let (forwards, connections) = withdrawn(&fake);
+        assert_eq!(forwards.len(), 2);
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].socket, socket);
     }
 
     #[test]
