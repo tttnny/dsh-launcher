@@ -24,6 +24,7 @@ struct ForwardKey {
 struct OpenForward {
     host: RemoteHost,
     forward: PortForward,
+    owns_connection: bool,
 }
 
 #[derive(Default)]
@@ -88,8 +89,9 @@ pub(crate) async fn reachable_url(
         let attempt = attempted_ports.len();
         let detail = match state.host_transport.open_forward(host, forward.clone()).await {
             Ok(socket) => {
+                let owns_connection = socket == host.socket;
                 let host = RemoteHost { socket, ..host.clone() };
-                open.insert(key, OpenForward { host, forward });
+                open.insert(key, OpenForward { host, forward, owns_connection });
                 return Ok(url);
             }
             Err(ForwardError::Connect(e)) => format!(
@@ -164,7 +166,7 @@ pub(crate) async fn withdraw_host(state: &AppState, host_id: &str) {
         {
             crate::log_warn!("撤销到 {} 的端口转发失败：{e}", entry.host.target);
         }
-        if !hosts.iter().any(|host| host.socket == entry.host.socket) {
+        if entry.owns_connection && !hosts.iter().any(|host| host.socket == entry.host.socket) {
             hosts.push(entry.host);
         }
     }
@@ -192,23 +194,21 @@ pub(crate) async fn close_all(state: &AppState) {
         return;
     }
 
-    let mut hosts: Vec<(RemoteHost, Vec<PortForward>)> = Vec::new();
+    let mut hosts: Vec<RemoteHost> = Vec::new();
     for entry in open {
-        match hosts
-            .iter_mut()
-            .find(|(host, _)| host.socket == entry.host.socket)
+        if let Err(e) = state
+            .host_transport
+            .close_forward(&entry.host, entry.forward)
+            .await
         {
-            Some((_, forwards)) => forwards.push(entry.forward),
-            None => hosts.push((entry.host, vec![entry.forward])),
+            crate::log_warn!("撤销到 {} 的端口转发失败：{e}", entry.host.target);
+        }
+        if entry.owns_connection && !hosts.iter().any(|host| host.socket == entry.host.socket) {
+            hosts.push(entry.host);
         }
     }
 
-    for (host, forwards) in hosts {
-        for forward in forwards {
-            if let Err(e) = state.host_transport.close_forward(&host, forward).await {
-                crate::log_warn!("撤销到 {} 的端口转发失败：{e}", host.target);
-            }
-        }
+    for host in hosts {
         if let Err(e) = state.host_transport.close_connection(&host).await {
             crate::log_warn!("关闭到 {} 的连接失败：{e}", host.target);
         }
@@ -723,12 +723,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn withdrawal_and_exit_use_the_socket_that_opened_the_forward() {
+    async fn withdrawal_and_exit_cancel_forwards_on_a_user_socket_without_closing_it() {
         let socket = Path::new("/launcher/explicit.sock");
         let fake = FakeTransport::new()
             .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
             .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
-            .answering(FakeAnswer::Done)
             .answering(FakeAnswer::Done)
             .answering(FakeAnswer::Done);
         let state = app_state(fake.clone());
@@ -745,20 +744,19 @@ mod tests {
         assert!(
             matches!(
                 &calls[2..],
-                [FakeCall::CloseForward { host: first, .. }, FakeCall::CloseForward { host: second, .. }, FakeCall::CloseConnection(connection)]
-                    if first.socket == socket && second.socket == socket && connection.socket == socket
+                [FakeCall::CloseForward { host: first, .. }, FakeCall::CloseForward { host: second, .. }]
+                    if first.socket == socket && second.socket == socket
             ),
             "{calls:?}"
         );
     }
 
     #[tokio::test]
-    async fn withdrawing_one_host_keeps_a_socket_used_by_another_hosts_forward() {
+    async fn removing_hosts_cancels_their_own_forwards_and_keeps_the_user_connection() {
         let socket = Path::new("/launcher/shared.sock");
         let fake = FakeTransport::new()
             .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
             .answering(FakeAnswer::ForwardOpenedOn(socket.into()))
-            .answering(FakeAnswer::Done)
             .answering(FakeAnswer::Done)
             .answering(FakeAnswer::Done);
         let state = app_state(fake.clone());
@@ -779,8 +777,7 @@ mod tests {
         withdraw_host(&state, &second.id).await;
         let (forwards, connections) = withdrawn(&fake);
         assert_eq!(forwards.len(), 2);
-        assert_eq!(connections.len(), 1);
-        assert_eq!(connections[0].socket, socket);
+        assert!(connections.is_empty(), "{connections:?}");
     }
 
     #[test]

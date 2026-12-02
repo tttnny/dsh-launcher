@@ -27,7 +27,8 @@ HTTP + `?token=`，向实例自己的插件管理接口发 JSON-RPC，鉴权 coo
    打开实例与进插件页时再确认一遍——连接被 `ControlPersist` 收走时，记住的转发要在用之前
    探一次本机端口，没了就重建。撤的时机分两层：实例停止、运行项注销、实例或主机记录消失时，
    撤掉到它那个远端地址的那一条（`tunnel::withdraw`，`-O cancel`），连接留给同一主机上别的
-   转发；启动器退出与删主机时才连连接一起收（每条 `-O cancel`，每台主机再 `-O exit`）。
+   转发；启动器退出与删主机时才一并清理连接。每条转发都发 `-O cancel`，启动器自己的连接再发
+   `-O exit`。
    转发按「主机 + 那台机器上的地址」记，所以同一个实例重启后由 `process::reachable_url_for` 按
    需重建，本机端口不为一个已经不存在的远端地址占着。主机连不上或 ssh 认证失败时如实报错，
    并把远端原始 URL 与可复制的 ssh 命令给出来，而不是静默什么都不发生——托盘里显式的
@@ -61,14 +62,11 @@ HTTP + `?token=`，向实例自己的插件管理接口发 JSON-RPC，鉴权 coo
   就是一条 ssh 连接，两份配置不能共用一条。`$TMPDIR` 不行（`/var/folders/…` 一样长），`/tmp`
   不行（别人可以先在那个位置上建 socket）。
 - `ssh -O forward` 是发给 master 的请求、不会自己建连接，所以 `SshTransport::open_forward` 先把
-  连接带起来。退出时 `tunnel::close_all_blocking` 给每条转发 `-O cancel`、每台主机再 `-O exit`：
-  撤掉的只是启动器自己那条连接，用户自己的连接在别的 socket 上，一个字节都不碰。
-- 上面那条「只动自己的连接」有个漏洞：ssh 目标是用户可以自由填的字符串，而 `-S`（指定控制
-  socket 的选项）就藏在里面。启动器把 `-o ControlPath=…` 放在目标之前，但 ssh 的解析结果仍是
-  目标里那个 `-S` 说了算（`ssh -G` 会显示生效的 controlpath 就是它）。于是
-  `user@host -S /path` 这样的目标会把启动器的 `-O forward` / `-O cancel` / `-O exit` 送到那个
-  socket 上——可能是用户自己的一条连接，隔离的假设不成立。目前的实现没有挡这一手：要堵得先
-  把目标里的选项挡住，或者把控制参数排到目标之后。
+  连接带起来。退出时 `tunnel::close_all_blocking` 给每条转发发送 `-O cancel`，再用 `-O exit`
+  关闭启动器自己的连接。
+- `user@host -S /path` 这样的目标可以指定用户自己的控制 socket。启动器用 `ssh -G`
+  确认实际生效的路径，用这个 socket 建立转发并撤销自己建立的转发。只有实际路径是启动器
+  给该目标生成的路径时，清理才发送 `-O exit`。
 - 远端实例的运行表条目里 `url` 存本机可达的地址、`RemoteRun.remote_url` 存远端原始位置；写
   这两样的地方只有三个受控入口——实例就绪的 `follow_remote_instance`、认领的
   `adopt_remote_process`、地址丢失后找回的 `repair_remote_address`——都走

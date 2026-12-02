@@ -2745,7 +2745,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
     #[test]
     fn assert_lan_bind_port_rewrites_only_the_managed_port() {
         let home = patch_fixture("web", MANAGED_BLOCK);
-        crate::profile::assert_profile_lan_bind_port(&home, "web", 3099);
+        crate::profile::assert_profile_lan_bind_port(&home, "web", 3099).unwrap();
         let text = std::fs::read_to_string(home.join("profiles/web/cordis.patch.yml")).unwrap();
         assert!(text.contains("port: 3099"), "{text}");
         assert!(!text.contains("port: 3080"), "{text}");
@@ -2757,11 +2757,11 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
     #[test]
     fn assert_lan_bind_port_leaves_unmanaged_profiles_alone() {
         let home = patch_fixture("web", "[]\n\n- id: webserver\n  config:\n    port: 3080\n");
-        crate::profile::assert_profile_lan_bind_port(&home, "web", 3099);
+        crate::profile::assert_profile_lan_bind_port(&home, "web", 3099).unwrap();
         let text = std::fs::read_to_string(home.join("profiles/web/cordis.patch.yml")).unwrap();
         assert_eq!(text, "[]\n\n- id: webserver\n  config:\n    port: 3080\n");
 
-        crate::profile::assert_profile_lan_bind_port(&home, "absent", 3099);
+        crate::profile::assert_profile_lan_bind_port(&home, "absent", 3099).unwrap();
         assert!(!home.join("profiles/absent").exists());
         std::fs::remove_dir_all(&home).ok();
     }
@@ -2769,9 +2769,9 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
     #[test]
     fn assert_lan_bind_port_refuses_path_traversal_profile() {
         let home = patch_fixture("web", MANAGED_BLOCK);
-        crate::profile::assert_profile_lan_bind_port(&home, "../web", 3099);
-        crate::profile::assert_profile_lan_bind_port(&home, "..", 3099);
-        crate::profile::assert_profile_lan_bind_port(&home, "/tmp/evil", 3099);
+        for profile in ["../web", "..", "/tmp/evil"] {
+            assert!(crate::profile::assert_profile_lan_bind_port(&home, profile, 3099).is_err());
+        }
         let text = std::fs::read_to_string(home.join("profiles/web/cordis.patch.yml")).unwrap();
         assert!(text.contains("port: 3080"), "{text}");
         std::fs::remove_dir_all(&home).ok();
