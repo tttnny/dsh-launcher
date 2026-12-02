@@ -2574,7 +2574,6 @@ fn explain_source_manifest_absence(
     let path = lockfile.display();
     let bytes =
         bytes.ok_or_else(|| format!("{missing}。找不到源码锁文件 {path}，无法确认缺失原因"))?;
-    // A successful frozen install can omit .modules.yaml when the checkout has no external packages.
     let lock: serde_yaml::Mapping = serde_yaml::from_slice(bytes)
         .map_err(|e| format!("{missing}。解析源码锁文件 {path} 失败：{e}"))?;
     let has_version = lock
