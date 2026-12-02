@@ -171,10 +171,18 @@ pub struct ReqwestTransport {
 
 impl ReqwestTransport {
     pub fn new() -> Result<Self, String> {
-        let client = reqwest::Client::builder()
+        Self::from_builder(Self::client_builder())
+    }
+
+    fn client_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("dsh-launcher")
             .redirect(reqwest::redirect::Policy::none())
+    }
+
+    fn from_builder(builder: reqwest::ClientBuilder) -> Result<Self, String> {
+        let client = builder
             .build()
             .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
         Ok(Self { client })
@@ -254,8 +262,23 @@ pub struct NativeClient {
 }
 
 impl NativeClient {
+    #[cfg(test)]
     pub async fn connect(url: &str) -> Result<Self, String> {
         Self::connect_with(Arc::new(ReqwestTransport::new()?), url).await
+    }
+
+    pub(crate) async fn verify_local_token(
+        url: &reqwest::Url,
+        addresses: &[std::net::SocketAddr],
+    ) -> Result<(), String> {
+        let mut builder = ReqwestTransport::client_builder().no_proxy();
+        if let Some(domain) = url.domain() {
+            builder = builder.resolve_to_addrs(domain, addresses);
+        }
+        let transport = ReqwestTransport::from_builder(builder)?;
+        Self::connect_with(Arc::new(transport), url.as_str())
+            .await
+            .map(drop)
     }
 
     pub async fn connect_with(

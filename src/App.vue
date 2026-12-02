@@ -176,6 +176,12 @@ async function drainWindowActions() {
           }
           break
         }
+        case 'local_instance_port': {
+          const { instance_id, message } = action.value
+          const name = store.instanceById(instance_id)?.name ?? instance_id
+          Message.warning(`实例「${name}」：${message}`)
+          break
+        }
       }
     }
   } catch (error) {

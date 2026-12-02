@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::{io, net::IpAddr};
 
 pub(crate) fn profiles_dir(home: &Path) -> PathBuf {
     home.join("profiles")
@@ -34,6 +35,33 @@ pub(crate) fn validate_profile_name(name: &str) -> Result<(), String> {
 
 fn patch_path(profile_dir: &Path) -> PathBuf {
     profile_dir.join("cordis.patch.yml")
+}
+
+pub(crate) fn web_listen_ip(home: &Path, profile: &str) -> Result<IpAddr, String> {
+    let path = patch_path(&profile_dir(home, profile)?);
+    let default_ip = IpAddr::from([127, 0, 0, 1]);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(default_ip),
+        Err(error) => return Err(format!("读取 Profile {profile} 的监听配置失败：{error}")),
+    };
+    let rows = serde_yaml::from_str::<Option<Vec<serde_yaml::Value>>>(&raw)
+        .map_err(|error| format!("读取 Profile {profile} 的监听配置失败：{error}"))?;
+    let mut address = default_ip;
+    for row in rows.into_iter().flatten() {
+        if row.get("id").and_then(serde_yaml::Value::as_str) != Some("webserver") {
+            continue;
+        }
+        if let Some(host) = row.get("config").and_then(|config| config.get("host")) {
+            address = host
+                .as_str()
+                .and_then(|host| host.parse().ok())
+                .ok_or_else(|| {
+                    format!("Profile {profile} 的 webserver.config.host 无法解析为 IP 地址")
+                })?;
+        }
+    }
+    Ok(address)
 }
 
 const LAN_BIND_BLOCK_BEGIN: &str = "# --- remote-web-ui lan-bind block (managed - do not edit) ---";
@@ -118,18 +146,24 @@ pub(crate) fn scrub_profile_port_pin(profile_dir: &Path) {
     }
 }
 
-pub(crate) fn assert_profile_lan_bind_port(home: &Path, profile: &str, port: u16) {
-    let Ok(dir) = profile_dir(home, profile) else {
-        return;
-    };
+pub(crate) fn assert_profile_lan_bind_port(
+    home: &Path,
+    profile: &str,
+    port: u16,
+) -> Result<(), String> {
+    let dir = profile_dir(home, profile)?;
     let patch = patch_path(&dir);
-    let Ok(raw) = std::fs::read_to_string(&patch) else {
-        return;
+    let raw = match std::fs::read_to_string(&patch) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("读取 {} 失败：{error}", patch.display())),
     };
     let updated = set_lan_bind_port(&raw, port);
     if updated != raw {
-        let _ = std::fs::write(&patch, updated);
+        std::fs::write(&patch, updated)
+            .map_err(|error| format!("写入 {} 的监听端口 {port} 失败：{error}", patch.display()))?;
     }
+    Ok(())
 }
 
 pub(crate) fn lan_bind_patch_path(home: &Path, profile: &str) -> Option<PathBuf> {

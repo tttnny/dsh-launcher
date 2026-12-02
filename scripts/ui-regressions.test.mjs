@@ -391,6 +391,51 @@ test('54 the main window may set its native theme', async () => {
   assert.ok(capability.permissions.includes('core:window:allow-set-theme'))
 })
 
+function removeBrowserProfile(profileDir) {
+  return rm(profileDir, { recursive: true, force: true, maxRetries: 3 })
+}
+
+test('browser profile cleanup tolerates a final burst of cache writes', async () => {
+  const tmpRoot = join(process.cwd(), 'tmp')
+  await mkdir(tmpRoot, { recursive: true })
+  const profileDir = await mkdtemp(join(tmpRoot, 'cleanup-regression-'))
+  const cacheDir = join(profileDir, 'Default')
+  await mkdir(cacheDir)
+  const writer = spawn(
+    process.execPath,
+    [
+      '-e',
+      `const { writeFileSync } = require('node:fs')
+     const { join } = require('node:path')
+     const path = i => join(process.argv[1], String(i % 100))
+     for (let i = 0; i < 100; i++) writeFileSync(path(i), '')
+     process.stdout.write('ready')
+     const deadline = Date.now() + 150
+     for (let i = 0; Date.now() < deadline; i++) {
+       try { writeFileSync(path(i), '') }
+       catch (error) { if (!['ENOENT', 'EINVAL'].includes(error.code)) throw error; break }
+     }`,
+      cacheDir,
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  )
+  const exited = once(writer, 'close')
+  try {
+    await Promise.race([
+      once(writer.stdout, 'data'),
+      exited.then(() => {
+        throw new Error('cache writer exited before readiness')
+      }),
+    ])
+    await removeBrowserProfile(profileDir)
+    assert.equal((await exited)[0], 0)
+    await assert.rejects(readFile(profileDir), { code: 'ENOENT' })
+  } finally {
+    await exited
+    await rm(profileDir, { recursive: true, force: true })
+  }
+})
+
 test(
   'launcher UI with simulated data and events',
   { timeout: 100_000 },
@@ -1570,7 +1615,7 @@ test(
       await vite?.close()
       if (failures.length)
         t.diagnostic(`Browser failure artifacts retained in ${profileDir}`)
-      else await rm(profileDir, { recursive: true, force: true })
+      else await removeBrowserProfile(profileDir)
     }
   },
 )
