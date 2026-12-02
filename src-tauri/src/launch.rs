@@ -117,7 +117,7 @@ pub fn instance_env_for(
     }
     if host.builtin {
         if cfg.settings.proxy_enabled && cfg.settings.proxy_apply_dsh {
-            crate::proxy::override_env(&mut env, &cfg.settings);
+            crate::proxy::override_env(&mut env, &cfg.settings)?;
         }
     } else {
         for (k, v) in &host.extra_env {
@@ -369,6 +369,7 @@ mod tests {
             ],
             versions: Vec::new(),
             instances: vec![local_instance(), remote_instance()],
+            pending_icon_cleanup: Vec::new(),
             hosts: vec![crate::config::Host::local(), remote_host()],
             settings: crate::config::LauncherSettings {
                 proxy_enabled: true,

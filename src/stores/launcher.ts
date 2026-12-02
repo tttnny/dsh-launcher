@@ -79,6 +79,7 @@ export const useLauncherStore = defineStore('launcher', {
       proxy_port: 7890,
       no_proxy: '127.0.0.1,localhost,::1',
       proxy_apply_dsh: false,
+      proxy_status: { state: 'disabled' },
     },
     statusById: {},
     installingVersions: {},

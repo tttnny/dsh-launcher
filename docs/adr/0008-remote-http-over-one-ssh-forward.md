@@ -59,14 +59,13 @@ HTTP + `?token=`，向实例自己的插件管理接口发 JSON-RPC，鉴权 coo
   给启动器的只有 86（macOS 默认数据目录算出来是 89 字节，ssh 直接拒绝；实测 86 可以、87 报
   `too long for Unix domain socket`）。因此 `ssh::socket_path` 能放进数据目录就放，放不下就退
   到 `$HOME/.dsh-launcher-ssh/`，名字里带上数据目录与 ssh 目标两样东西的哈希——一个 socket
-  就是一条 ssh 连接，两份配置不能共用一条。`$TMPDIR` 不行（`/var/folders/…` 一样长），`/tmp`
-  不行（别人可以先在那个位置上建 socket）。
+  就是一条 ssh 连接，两份配置不能共用一条。两处位置都装不下时，在运行 SSH 前提示缩短本机数据目录。
 - `ssh -O forward` 是发给 master 的请求、不会自己建连接，所以 `SshTransport::open_forward` 先把
   连接带起来。退出时 `tunnel::close_all_blocking` 给每条转发发送 `-O cancel`，再用 `-O exit`
   关闭启动器自己的连接。
-- `user@host -S /path` 这样的目标可以指定用户自己的控制 socket。启动器用 `ssh -G`
-  确认实际生效的路径，用这个 socket 建立转发并撤销自己建立的转发。只有实际路径是启动器
-  给该目标生成的路径时，清理才发送 `-O exit`。
+- 受管 SSH 建连、创建与撤销转发，以及关闭连接，都使用启动器给该目标分配的控制 socket。
+  主机记录只接受目标与可选端口。已保存的复用选项在执行 SSH 前会收到配置错误。
+  用户在独立终端执行 SSH 时仍沿用系统 SSH 配置。
 - 远端实例的运行表条目里 `url` 存本机可达的地址、`RemoteRun.remote_url` 存远端原始位置；写
   这两样的地方只有三个受控入口——实例就绪的 `follow_remote_instance`、认领的
   `adopt_remote_process`、地址丢失后找回的 `repair_remote_address`——都走
@@ -93,7 +92,6 @@ HTTP + `?token=`，向实例自己的插件管理接口发 JSON-RPC，鉴权 coo
 
 按代码核对后一并订正的几处：低端口（远端端口低于 1024）也会换本机端口，后果第一条补上了
 这个条件；地址写入是三个受控入口而不是两处；当时两个地址只在接口里区分，尚未在界面展示；
-自由 ssh 目标里的 `-S` 能覆盖启动器的 `ControlPath`，因此连接隔离有一个已知漏洞；
 托盘双击打开的失败只进日志。
 
 ## 追加（2026-11 注释清理）

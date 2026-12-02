@@ -11,8 +11,10 @@ import type {
   HostWithStatus,
   InstanceLocation,
   InstanceStatus,
+  InstanceUpdateOutcome,
   LauncherSettings,
   LauncherUpdateInfo,
+  PendingIconCleanup,
   PluginView,
   RemoteVersion,
   RuntimeStatus,
@@ -114,9 +116,12 @@ export const api = {
   ) =>
     call<DshInstance>('create_instance', { name, versionId, homeId, hostId }),
   deleteInstance: (id: string, hostId?: string | null) =>
-    call<void>('delete_instance', { id, hostId: hostId ?? null }),
+    call<string | null>('delete_instance', { id, hostId: hostId ?? null }),
   updateInstance: (input: DshInstance, hostId?: string | null) =>
-    call<DshInstance>('update_instance', { input, hostId: hostId ?? null }),
+    call<InstanceUpdateOutcome>('update_instance', {
+      input,
+      hostId: hostId ?? null,
+    }),
 
   listProfiles: (homeId: string) =>
     call<string[]>('list_profiles', { home_id: homeId }),
@@ -133,11 +138,15 @@ export const api = {
   deleteProfile: (homeId: string, name: string) =>
     call<void>('delete_profile', { home_id: homeId, name }),
   setInstanceIcon: (instanceId: string, source: string) =>
-    call<void>('set_instance_icon', { instanceId, source }),
+    call<string | null>('set_instance_icon', { instanceId, source }),
   clearInstanceIcon: (instanceId: string) =>
-    call<void>('clear_instance_icon', { instanceId }),
+    call<string | null>('clear_instance_icon', { instanceId }),
   readInstanceIcon: (instanceId: string) =>
     call<string | null>('read_instance_icon', { instanceId }),
+  listPendingIconCleanup: () =>
+    call<PendingIconCleanup[]>('list_pending_icon_cleanup'),
+  discardPendingIconCleanup: (id: string) =>
+    call<void>('discard_pending_icon_cleanup', { id }),
   takeWindowAction: () => call<WindowAction | null>('take_window_action'),
   subscribeWindowActions: (cb: () => void) =>
     isTauri ? subscribeTauriWindowActions(cb) : Promise.resolve(() => {}),
@@ -159,7 +168,7 @@ export const api = {
     call<void>('refresh_instance_status', { id }),
 
   getSettings: () => call<LauncherSettings>('get_settings'),
-  updateSettings: (settings: Partial<LauncherSettings>) =>
+  updateSettings: (settings: Partial<Omit<LauncherSettings, 'proxy_status'>>) =>
     call<LauncherSettings>('update_settings', { settings }),
 
   fullDiskAccessStatus: () =>

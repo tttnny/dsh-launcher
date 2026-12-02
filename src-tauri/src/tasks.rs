@@ -694,15 +694,13 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
         ));
     }
 
-    let port = 20000 + rand_port_offset();
-    let msg = format!("正在初始化 web profile（端口 {port}）…");
-    push_task_log(app, state, task_id, &msg).await;
+    push_task_log(app, state, task_id, "正在初始化 web profile…").await;
 
     let node = crate::runtime::node_for_spawn_checked(state).await?;
     if !task_is_running(state, task_id).await {
         return Err("任务已取消".to_string());
     }
-    let mut child = crate::launch::template_boot_command(&node, &version.dir, home_path, port)
+    let mut child = crate::launch::template_boot_command(&node, &version.dir, home_path, 0)
         .map_err(|e| format!("启动 DSH 生成 profile 失败: {e}"))?
         .kill_on_drop(true)
         .spawn()
@@ -736,7 +734,7 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
 
     let mut timer = tokio::time::interval(std::time::Duration::from_millis(300));
     let mut attempts = 0;
-    let mut ready = false;
+    let mut ready_port = None;
     if let Some(out) = child.stdout.take() {
         let mut reader = BufReader::new(out).lines();
         loop {
@@ -748,8 +746,11 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
                             if !l.is_empty() {
                                 push_task_log(app, state, task_id, &l).await;
                             }
-                            if l.contains("dsh web: http") {
-                                ready = true;
+                            ready_port = crate::process::url_in(&l)
+                                .as_deref()
+                                .and_then(crate::process::port_of_url)
+                                .filter(|&port| port != 0);
+                            if ready_port.is_some() {
                                 break;
                             }
                         }
@@ -773,7 +774,7 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
         return Err("任务已取消".to_string());
     }
 
-    if !ready {
+    let Some(ready_port) = ready_port else {
         let summary = {
             let tail = stderr_tail.lock().unwrap();
             let errors: Vec<String> = tail
@@ -795,23 +796,16 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
             return Err("生成 web profile 超时或失败".to_string());
         }
         return Err(format!("生成 web profile 超时或失败：{summary}"));
-    }
+    };
 
+    let msg = format!("web profile 初始化已就绪（端口 {ready_port}）");
+    push_task_log(app, state, task_id, &msg).await;
     if !web_dir.exists() {
         return Err("web profile 目录未生成".to_string());
     }
     copy_web_template(home_path, &web_dir, &temp_dir)?;
     push_task_log(app, state, task_id, "web profile 模板 __temp__ 已创建").await;
     Ok(())
-}
-
-fn rand_port_offset() -> u16 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    (nanos % 30000) as u16
 }
 
 pub(crate) async fn push_task_log<R: tauri::Runtime>(
@@ -3092,7 +3086,7 @@ async fn run_streamed_command_collecting<R: tauri::Runtime>(
     push_task_log(app, state, task_id, &format!("$ {cmdline}")).await;
     crate::log_debug!("run_streamed_command[{what}]: {cmdline}");
 
-    crate::proxy::apply_to_command(&mut cmd);
+    crate::proxy::apply_to_command(&mut cmd)?;
 
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -5881,7 +5875,16 @@ printf 'fixture\n' > "$3/node_modules/@deepseek-ai/dsh/lib/bin.js"
 printf 'layoutVersion: 5\npendingBuilds: []\n' > "$3/node_modules/.modules.yaml"
 "#,
         );
-        write_test_tool(&node, "echo 'fixture template failure' >&2; exit 1");
+        write_test_tool(
+            &node,
+            r#"
+printf '%s\n' "$$" > "$(dirname -- "$0")/failed.pid"
+printf 'dsh web: http://127.0.0.1:bad/?token=fixture-secret\n'
+echo 'fixture template failure' >&2
+exec 1>&-
+exec /bin/sleep 10
+"#,
+        );
         let host = &mut state.config.get_mut().unwrap().hosts[0];
         host.registry = Some(format!(" {registry} "));
         host.toolchain_overrides.node = Some(node.clone());
@@ -5915,18 +5918,34 @@ printf 'layoutVersion: 5\npendingBuilds: []\n' > "$3/node_modules/.modules.yaml"
 
         write_test_tool(&npm, npm_versions);
         let first = start().await.unwrap();
-        let failed = wait_for_install(&state, &first, |task| task.state == TaskState::Error).await;
+        let failed = wait_for_install(&state, &first, |task| !task.holds_install_slot()).await;
+        assert_eq!(failed.state, TaskState::Error);
+        assert!(failed
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("fixture template failure")));
         assert!(failed
             .logs
             .iter()
             .any(|line| line.contains("fixture template failure")));
+        assert!(failed
+            .logs
+            .iter()
+            .all(|line| !line.contains("fixture-secret")));
         {
             let cfg = state.config.lock().unwrap();
             assert!(cfg.versions.is_empty() && cfg.homes.is_empty() && cfg.instances.is_empty());
         }
         assert!(!state.config_path.exists());
 
-        write_test_tool(&node, "echo 'fixture warmup started'; exec /bin/sleep 10");
+        write_test_tool(
+            &node,
+            r#"
+printf '%s\n' "$$" > "$(dirname -- "$0")/cancelled.pid"
+echo 'fixture warmup started'
+exec /bin/sleep 10
+"#,
+        );
         let second = start().await.unwrap();
         wait_for_install(&state, &second, |task| {
             task.logs
@@ -5948,14 +5967,23 @@ printf 'layoutVersion: 5\npendingBuilds: []\n' > "$3/node_modules/.modules.yaml"
         write_test_tool(
             &node,
             r#"
+[ "$6" = --port ] && [ "$7" = 0 ] || { echo 'fixture expected --port 0' >&2; exit 1; }
+printf '%s\n' "$$" > "$(dirname -- "$0")/done.pid"
 mkdir -p "$DSH_HOME/profiles/web"
 printf '{}\n' > "$DSH_HOME/profiles/web/package.json"
-printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
+printf '%s\n' '- id: webserver' '  port: 45812' > "$DSH_HOME/profiles/web/cordis.patch.yml"
+printf 'dsh web: http://127.0.0.1:0/\n'
+printf 'dsh web: http://[::1]:45812/?token=fixture-secret\n'
+exec /bin/sleep 10
 "#,
         );
         let third = start().await.unwrap();
-        let done = wait_for_install(&state, &third, |task| task.state == TaskState::Done).await;
-        assert!(done.logs.iter().any(|line| line.contains("dsh web: http")));
+        let done = wait_for_install(&state, &third, |task| !task.holds_install_slot()).await;
+        assert_eq!(done.state, TaskState::Done, "{:?}", done.message);
+        assert!(done
+            .logs
+            .iter()
+            .any(|line| line.contains("web profile 初始化已就绪（端口 45812）")));
         assert!(done
             .logs
             .iter()
@@ -5972,6 +6000,23 @@ printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
             .path
             .join("profiles/__temp__/package.json")
             .is_file());
+        let patch = cfg.homes[0].path.join("profiles/__temp__/cordis.patch.yml");
+        assert_eq!(
+            std::fs::read_to_string(patch).unwrap(),
+            "- id: webserver\n  port: 0\n"
+        );
+        for outcome in ["failed", "cancelled", "done"] {
+            let pid: i32 = std::fs::read_to_string(tool_bin.join(format!("{outcome}.pid")))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{outcome}: pid {pid}");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

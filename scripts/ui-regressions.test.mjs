@@ -58,6 +58,10 @@ changeDb((db) => {
   if (scenario === 'catalog') {
     db.hosts.find((host) => host.id === 'host-aliyun').registry = 'https://fixture.invalid'
   }
+  if (scenario === 'invalid-proxy') {
+    db.settings.proxy_enabled = true
+    db.settings.proxy_url = 'missing-scheme'
+  }
   if (scenario === 'duplicate') {
     Object.assign(db.instances.find((i) => i.id === remote.id), {
       home_id: remoteHome.id, version_id: remoteVersion.id,
@@ -157,6 +161,19 @@ if (scenario === 'avatar') {
       fixture.delayedIcon = image
       fixture.finishOldIcon = () => resolve(image)
     })
+  }
+}
+if (scenario === 'icon-cleanup') {
+  fixture.pendingIcons = []
+  api.listPendingIconCleanup = async () => fixture.pendingIcons
+  api.discardPendingIconCleanup = async (id) => {
+    fixture.pendingIcons = fixture.pendingIcons.filter((item) => item.id !== id)
+  }
+  api.deleteInstance = async (...args) => {
+    await regular.deleteInstance(...args)
+    fixture.pendingIcons = [{ id: 'cleanup-demo', host_id: 'host-local', host_name: '本机',
+      path: '/fixture/icons/i-main.png', last_error: '权限不足' }]
+    return '「本机」上的图标文件清理待重试：权限不足'
   }
 }
 if (scenario === 'plugins' || scenario === 'plugins-starting') {
@@ -1296,6 +1313,26 @@ test(
       )
 
       await runScenario(
+        '36 show an invalid saved proxy and clear the error after repair',
+        async () => {
+          await goto('invalid-proxy', '#/settings')
+          const alert = '.proxy-body [role="alert"]'
+          await check(hasText('代理地址无效', alert))
+          const address = '.proxy-body input[placeholder="http://127.0.0.1"]'
+          await fill(address, 'http://127.0.0.1')
+          await evaluate(`document.querySelector(${JSON.stringify(address)})
+            .dispatchEvent(new Event('change', { bubbles: true }))`)
+          await check(`!document.querySelector(${JSON.stringify(alert)})`)
+          const saved = await evaluate(
+            `(await (await import('/api/index.ts')).api.getSettings())`,
+          )
+          assert.equal(saved.proxy_url, 'http://127.0.0.1')
+          assert.equal(saved.proxy_enabled, true)
+          assert.equal(saved.proxy_status.state, 'configured')
+        },
+      )
+
+      await runScenario(
         '52 host edits invalidate outstanding resource and catalog requests',
         async () => {
           await goto('host-cache', '#/settings')
@@ -1463,6 +1500,30 @@ test(
           )
           assert.deepEqual(await images(), [replacement, replacement])
           assert.notEqual((await evaluate(readInstance)).icon, after.icon)
+        },
+      )
+
+      await runScenario(
+        '35 show icon cleanup warnings after deleting an instance and allow discarding the record',
+        async () => {
+          await goto('icon-cleanup', '#/instances/i-main')
+          await settings()
+          await click('.danger-card button', '删除实例')
+          await click(`${modal} button`, '删除')
+          await check(hasText('图标文件清理待重试', '.arco-message-warning'))
+          await check(
+            hasText('/fixture/icons/i-main.png', '.icon-cleanup-notice'),
+          )
+          await check(hasText('权限不足', '.icon-cleanup-notice'))
+          await check('location.hash === "#/"')
+
+          await click('.icon-cleanup-notice button', '移除记录')
+          await check(`[...document.querySelectorAll('${modal}')].some(
+            (dialog) => dialog.getBoundingClientRect().width && dialog.innerText.includes('如果文件仍在')
+          )`)
+          await click(`${modal} button`, '移除记录')
+          await check('!document.querySelector(".icon-cleanup-notice")')
+          assert.equal(await evaluate('fixture.pendingIcons.length'), 0)
         },
       )
 

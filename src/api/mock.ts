@@ -26,6 +26,7 @@ import type {
 } from './types'
 import { LOCAL_HOST_ID } from './types'
 import { directoryCommand } from '../remoteCommand'
+import { sshTargetError } from '../sshTarget'
 
 export type Listener<T> = (payload: T) => void
 
@@ -57,15 +58,45 @@ function compareInstalledVersions(a: string, b: string): number {
 
 const MOCK_KEY = 'dsh-launcher.mock.v1'
 
+type SavedSettings = Omit<LauncherSettings, 'proxy_status'>
+
 interface MockDb {
   hosts: Host[]
   homes: DshHome[]
   versions: DshVersion[]
   instances: DshInstance[]
-  settings: LauncherSettings
+  settings: SavedSettings
   running: Record<string, InstanceStatus>
   path_link: Record<string, string | null>
   iconSources?: Record<string, string>
+}
+
+function proxyStatus(
+  settings: SavedSettings,
+): LauncherSettings['proxy_status'] {
+  if (!settings.proxy_enabled) {
+    return { state: 'disabled' }
+  }
+
+  const address = settings.proxy_url.trim()
+  try {
+    const url = new URL(address)
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      const authority = address.split('://')[1]?.split(/[/?#]/)[0] ?? ''
+      const hasPort = /:\d+$/.test(authority)
+      if (url.port !== '0' && (hasPort || settings.proxy_port > 0)) {
+        return { state: 'configured' }
+      }
+      return {
+        state: 'invalid',
+        message: '代理端口无效，请在设置中填写 1 至 65535 之间的端口。',
+      }
+    }
+  } catch {}
+  return {
+    state: 'invalid',
+    message: '代理地址无效，请在设置中填写有效的 http:// 或 https:// 地址。',
+  }
 }
 
 function localHost(): Host {
@@ -769,10 +800,8 @@ export async function mockCall<T>(
       const name = String(input.display_name ?? '').trim()
       const target = String(input.ssh_target ?? '').trim()
       if (!name) fail('主机的显示名不能为空')
-      if (!target)
-        fail(
-          '请填写 ssh 目标：~/.ssh/config 里的别名，或 user@host 这样的字符串',
-        )
+      const error = sshTargetError(target)
+      if (error) fail(error)
       if (db.hosts.some((h) => h.ssh_target === target))
         fail('已经有一台主机用这个 ssh 目标')
       const host: Host = {
@@ -793,9 +822,14 @@ export async function mockCall<T>(
       const input = (args?.input ?? {}) as HostInput
       const host = db.hosts.find((h) => h.id === id)
       if (!host) fail(`主机不存在: ${id}`)
+      if (!host.builtin) {
+        const target = String(input.ssh_target ?? '').trim()
+        const error = sshTargetError(target)
+        if (error) fail(error)
+        host.ssh_target = target
+      }
       host.display_name =
         String(input.display_name ?? '').trim() || host.display_name
-      if (!host.builtin) host.ssh_target = String(input.ssh_target ?? '').trim()
       host.registry = input.registry ?? null
       host.extra_env = input.extra_env ?? {}
       host.data_dir = input.data_dir ?? null
@@ -820,6 +854,8 @@ export async function mockCall<T>(
       const host = db.hosts.find((h) => h.id === id)
       if (!host) fail(`主机不存在: ${id}`)
       if (host.builtin) fail('本机就在这台 Mac 上，不需要测试连接')
+      const error = sshTargetError(host.ssh_target)
+      if (error) fail(error)
       const settled = settleRemoteDataDir(host, host.data_dir)
       const test: ConnectionTest = {
         ok: true,
@@ -1290,7 +1326,7 @@ export async function mockCall<T>(
       if (db.settings.last_instance_id === id)
         db.settings.last_instance_id = null
       saveDb(db)
-      return undefined as T
+      return null as T
     }
     case 'update_instance': {
       const input = args?.input as DshInstance
@@ -1332,7 +1368,7 @@ export async function mockCall<T>(
       }
       db.instances = db.instances.map((i) => (i.id === input.id ? updated : i))
       saveDb(db)
-      return updated as T
+      return { instance: updated, icon_cleanup_warning: null } as T
     }
     case 'list_profiles': {
       const homeId = String(args?.home_id)
@@ -1630,6 +1666,10 @@ export async function mockCall<T>(
       return LOCAL_DATA_DIR as T
     case 'take_window_action':
       return null as T
+    case 'list_pending_icon_cleanup':
+      return [] as T
+    case 'discard_pending_icon_cleanup':
+      return undefined as T
     case 'set_instance_icon':
     case 'clear_instance_icon':
     case 'read_instance_icon': {
@@ -1656,7 +1696,7 @@ export async function mockCall<T>(
         sources[instanceId] = source
       }
       saveDb(db)
-      return undefined as T
+      return null as T
     }
     case 'open_instance_terminal':
       return `DSH ${String(argOf(args, cmd, 'instanceId') ?? '')}` as T
@@ -1692,14 +1732,27 @@ export async function mockCall<T>(
     case 'reveal_app_bundle':
       return undefined as T
     case 'get_settings':
-      return db.settings as T
+      return { ...db.settings, proxy_status: proxyStatus(db.settings) } as T
     case 'update_settings': {
-      db.settings = {
+      const next = {
         ...db.settings,
-        ...(args?.settings as Partial<LauncherSettings>),
+        ...(args?.settings as Partial<SavedSettings>),
       }
+      if (next.proxy_url !== db.settings.proxy_url) {
+        next.proxy_url = next.proxy_url.trim()
+      }
+      const proxy_status = proxyStatus(next)
+      if (
+        proxy_status.state === 'invalid' &&
+        (next.proxy_enabled !== db.settings.proxy_enabled ||
+          next.proxy_url !== db.settings.proxy_url ||
+          next.proxy_port !== db.settings.proxy_port)
+      ) {
+        fail(proxy_status.message)
+      }
+      db.settings = next
       saveDb(db)
-      return db.settings as T
+      return { ...next, proxy_status } as T
     }
     case 'restart_launcher_update':
       return undefined as T

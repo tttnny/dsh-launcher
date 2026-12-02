@@ -852,9 +852,22 @@ pub fn fallback_bins() -> Vec<&'static str> {
 pub fn ssh_command(target: &str, recipe: &str) -> String {
     let shell = crate::ssh::REMOTE_SHELL;
     format!(
-        "ssh {target} {}",
+        "ssh {} {}",
+        crate::ssh::shell_target(target),
         quote(&format!("{shell} -ilc \"{recipe}\""))
     )
+}
+
+pub(crate) fn directory_command(target: &str, path: &str) -> Result<String, HostError> {
+    crate::ssh::validate_target(target)?;
+    let script = r#"case "$1" in "~") set -- "$HOME" ;; "~/"*) set -- "$HOME/${1:2}" ;; esac; ls -la -- "$1""#;
+    let mut remote = crate::ssh::script_command(script, Shell::Login);
+    remote.extend(["bash".to_string(), quote(path)]);
+    Ok(format!(
+        "ssh {} {}",
+        crate::ssh::shell_target(target),
+        quote(&remote.join(" "))
+    ))
 }
 
 pub fn node_install_recipe(managers: &[String]) -> &'static str {
@@ -2304,13 +2317,14 @@ pub async fn stdout_tail(
 
 const START_TIME: &str = r#"set -u
 dsh_pid=%%PID%%
-dsh_stat=$(cat "/proc/$dsh_pid/stat" 2>/dev/null || true)
+dsh_proc=%%PROC_ROOT%%
+dsh_stat=$(cat "$dsh_proc/$dsh_pid/stat" 2>/dev/null || true)
 dsh_rest=${dsh_stat##*') '}
 dsh_started=$(printf '%s' "$dsh_rest" | awk '{print $20}' 2>/dev/null || true)
 case "$dsh_started" in
   ''|*[!0-9]*)
     dsh_gone=false
-    if [ "$dsh_pid" -gt 0 ] && [ -r "/proc/$$/stat" ] && [ ! -d "/proc/$dsh_pid" ]; then
+    if [ "$dsh_pid" -gt 0 ] && [ -r "$dsh_proc/$$/stat" ] && [ ! -d "$dsh_proc/$dsh_pid" ]; then
       dsh_probe=$(LC_ALL=C kill -0 "$dsh_pid" 2>&1) || case "$dsh_probe" in
         *'No such process'*) dsh_gone=true ;;
       esac
@@ -2723,7 +2737,17 @@ pub fn log_size_script(log_path: &str) -> String {
 }
 
 pub fn start_time_script(pid: i32) -> String {
-    fill(START_TIME, &[("%%PID%%", pid.to_string())])
+    start_time_script_in(pid, "/proc")
+}
+
+fn start_time_script_in(pid: i32, proc_root: &str) -> String {
+    fill(
+        START_TIME,
+        &[
+            ("%%PID%%", pid.to_string()),
+            ("%%PROC_ROOT%%", quote(proc_root)),
+        ],
+    )
 }
 
 pub fn stdout_tail_script(log_path: &str, pid: i32, max_bytes: usize) -> String {
@@ -2814,7 +2838,11 @@ pub fn terminal_script(home: &str, env: &[(String, String)], path_dirs: &[String
 }
 
 pub fn terminal_command(target: &str, script: &str) -> String {
-    format!("ssh -t {target} {}", quote(script))
+    format!(
+        "ssh -t {} {}",
+        crate::ssh::shell_target(target),
+        quote(script)
+    )
 }
 
 pub const LOG_TAIL_BYTES: usize = 256 * 1024;
@@ -4694,9 +4722,9 @@ const wait = setInterval(() => {
         let script = connection_test_script(None);
         let argv = crate::ssh::ssh_argv(
             &host.target,
-            &host.socket,
             &crate::ssh::script_command(&script, Shell::Login),
-        );
+        )
+        .unwrap();
         assert_eq!(argv.last().unwrap(), &quote(&script));
         assert_eq!(argv[argv.len() - 3], crate::ssh::REMOTE_SHELL);
         assert_eq!(argv[argv.len() - 2], "-ilc");
@@ -5078,6 +5106,51 @@ const wait = setInterval(() => {
             "远端最后执行的是：{}",
             words[2]
         );
+    }
+
+    #[test]
+    fn a_directory_command_uses_a_valid_ipv6_target_with_its_port() {
+        let command = directory_command("dev@[2001:db8::1] -p 2222", "~/work").unwrap();
+        assert!(command.starts_with("ssh dev@2001:db8::1 -p 2222 "));
+        let error = directory_command("fixture.invalid -S none", "~/work").unwrap_err();
+        assert_eq!(error.kind, HostErrorKind::Configuration);
+    }
+
+    #[test]
+    fn the_directory_command_lists_paths_with_spaces_and_quotes() {
+        let home = crate::test_scratch_path("remote-directory");
+        let name = "O'Brien \"draft notes\"";
+        let folder = home.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("draft.txt"), "").unwrap();
+        std::fs::write(home.join("home.txt"), "").unwrap();
+        std::fs::create_dir(home.join("-draft")).unwrap();
+        std::fs::write(home.join("-draft/relative.txt"), "").unwrap();
+
+        let home_relative = format!("~/{name}");
+        for (path, file) in [
+            (folder.to_str().unwrap(), "draft.txt"),
+            (home_relative.as_str(), "draft.txt"),
+            ("~", "home.txt"),
+            ("-draft", "relative.txt"),
+        ] {
+            let command = directory_command("lab", path).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "ssh() {{ [ \"$#\" -eq 2 ] && [ \"$1\" = lab ] && /bin/sh -c \"$2\"; }}\n{command}"
+                ))
+                .current_dir(&home)
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let listing = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{path}: {stderr}");
+            assert!(listing.contains(file), "{path}: {listing}");
+        }
+
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -5633,14 +5706,31 @@ const wait = setInterval(() => {
     }
 
     #[test]
-    fn the_start_time_script_separates_a_live_pid_from_one_nothing_owns() {
-        #[derive(serde::Deserialize)]
-        struct Started {
-            started_at: Option<u64>,
-        }
-        let gone: Started = parse_marked(&local_shell(&start_time_script(4_000_000))).unwrap();
-        assert_eq!(gone.started_at, None, "没人占用的 pid 没有启动时间");
+    fn the_start_time_script_reads_the_stat_record_when_present() {
+        let root = crate::test_scratch_path("process-start");
+        let proc_dir = root.join("proc 'fixture'");
+        let pid_dir = proc_dir.join("4242");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(
+            pid_dir.join("stat"),
+            "4242 (dsh worker ) test) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 117384720 19\n",
+        )
+        .unwrap();
 
+        let live = local_shell(&start_time_script_in(4242, proc_dir.to_str().unwrap()));
+        let absent = local_shell(&start_time_script_in(4243, proc_dir.to_str().unwrap()));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let live: ProcessStart = parse_marked(&live).unwrap();
+        assert_eq!(live.started_at, Some(117384720));
+        assert!(!live.gone);
+        let absent: ProcessStart = parse_marked(&absent).unwrap();
+        assert_eq!(absent.started_at, None);
+        assert!(!absent.gone);
+    }
+
+    #[test]
+    fn process_start_time_reads_the_requested_pid() {
         let fake = FakeTransport::new()
             .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)));
         let started = block_on(process_start_time(&*fake, &host(), 4242)).unwrap();
@@ -5823,6 +5913,10 @@ const wait = setInterval(() => {
         let script = terminal_script(&home, &env, &path_dirs);
         let command = terminal_command(TARGET, &script);
         assert!(command.starts_with("ssh -t zjq_aliyun "), "{command}");
+        let with_port = terminal_command("dev@fixture.invalid -p 2222", &script);
+        assert!(with_port.starts_with("ssh -t dev@fixture.invalid -p 2222 "));
+        let with_ipv6 = terminal_command("dev@[2001:db8::1] -p 2222", &script);
+        assert!(with_ipv6.starts_with("ssh -t dev@2001:db8::1 -p 2222 "));
 
         assert!(!script.contains("@@@"), "分隔符不能出现在脚本里：{script}");
         let handed = std::process::Command::new("/bin/sh")

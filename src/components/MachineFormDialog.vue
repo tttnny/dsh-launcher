@@ -4,7 +4,7 @@ import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
 import type { HostInput, HostWithStatus, SshAlias } from '@/api/types'
 import { useAction } from '@/composables/useAction'
-import DlIcon from '@/components/DlIcon.vue'
+import { sshTargetError } from '@/sshTarget'
 
 const props = defineProps<{
   visible: boolean
@@ -37,7 +37,7 @@ function emptyForm(): HostForm {
 const fieldId = useId()
 const form = ref<HostForm>(emptyForm())
 const aliases = ref<SshAlias[]>([])
-const aliasesLoaded = ref(false)
+const aliasError = ref('')
 
 const editingBuiltin = computed(() => !!props.host?.builtin)
 const isEditing = computed(() => !!props.host)
@@ -51,7 +51,7 @@ const title = computed(() =>
 
 function reset() {
   aliases.value = []
-  aliasesLoaded.value = false
+  aliasError.value = ''
   if (!props.host) {
     form.value = emptyForm()
     return
@@ -69,22 +69,24 @@ function reset() {
 
 watch(
   () => props.visible,
-  (visible) => {
+  async (visible, _, onCleanup) => {
     if (!visible) return
     reset()
-    if (!editingBuiltin.value) void loadAliases()
-  },
-)
+    if (editingBuiltin.value) return
 
-async function loadAliases() {
-  if (aliasesLoaded.value) return
-  aliasesLoaded.value = true
-  try {
-    aliases.value = await api.listSshAliases()
-  } catch {
-    aliases.value = []
-  }
-}
+    let active = true
+    onCleanup(() => {
+      active = false
+    })
+    try {
+      const found = await api.listSshAliases()
+      if (active) aliases.value = found
+    } catch (error) {
+      if (active) aliasError.value = String(error)
+    }
+  },
+  { immediate: true },
+)
 
 function aliasTarget(alias: SshAlias): string {
   const host = alias.user
@@ -123,11 +125,12 @@ async function save() {
     Message.error('请填写机器的显示名')
     return
   }
-  if (!editingBuiltin.value && !value.ssh_target.trim()) {
-    Message.error(
-      '请填写 ssh 目标：~/.ssh/config 里的别名，或 user@host 这样的字符串',
-    )
-    return
+  if (!editingBuiltin.value) {
+    const error = sshTargetError(value.ssh_target)
+    if (error) {
+      Message.error(error)
+      return
+    }
   }
   const extraEnv = parseEnvLines(value.extra_env)
   if (!extraEnv) {
@@ -192,8 +195,12 @@ async function save() {
           {{ alias.alias }}
         </button>
       </div>
+      <div v-if="aliasError" role="alert" class="field-hint alias-error">
+        {{ aliasError }}。可以手动填写 SSH 目标。
+      </div>
       <span class="field-hint"
-        >整串原样交给系统 ssh；别名、user@host、user@host -p 2222 都可以。</span
+        >支持 SSH 别名、主机名和 user@host。用 user@host -p 2222
+        指定端口。</span
       >
     </div>
     <div class="field">
@@ -246,6 +253,10 @@ async function save() {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.alias-error {
+  color: var(--dl-danger);
 }
 
 .chip {

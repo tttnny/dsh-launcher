@@ -27,6 +27,7 @@ pub enum HostErrorKind {
     Auth,
     Timeout,
     RemoteCommand,
+    Configuration,
 }
 
 impl HostErrorKind {
@@ -36,6 +37,7 @@ impl HostErrorKind {
             Self::Auth => "认证失败",
             Self::Timeout => "超时",
             Self::RemoteCommand => "远端命令失败",
+            Self::Configuration => "SSH 配置错误",
         }
     }
 }
@@ -68,6 +70,10 @@ impl HostError {
 
     pub fn remote_command(message: impl Into<String>) -> Self {
         Self::new(HostErrorKind::RemoteCommand, message)
+    }
+
+    fn configuration(message: impl Into<String>) -> Self {
+        Self::new(HostErrorKind::Configuration, message)
     }
 
     pub fn label(&self) -> &'static str {
@@ -135,16 +141,17 @@ pub struct RemoteHost {
 impl RemoteHost {
     pub fn of(host: &Host, launcher_data_dir: &Path) -> Result<Self, HostError> {
         let target = host.ssh_target.trim();
-        if host.builtin || target.is_empty() {
+        if host.builtin {
             return Err(HostError::unreachable(format!(
                 "「{}」是本机：它就在这台 Mac 上，没有需要连接的机器",
                 host.display_name
             )));
         }
+        validate_target(target)?;
         Ok(Self {
             id: host.id.clone(),
             target: target.to_string(),
-            socket: socket_path(launcher_data_dir, target),
+            socket: socket_path(launcher_data_dir, target)?,
         })
     }
 }
@@ -305,26 +312,16 @@ impl SshTransport {
         command: &[String],
         timeout: Duration,
     ) -> Result<RemoteOutput, HostError> {
-        let argv = ssh_argv(&host.target, &host.socket, command);
-        self.dial_using(host, &argv, timeout, None).await
-    }
-
-    async fn dial_using(
-        &self,
-        host: &RemoteHost,
-        argv: &[String],
-        timeout: Duration,
-        socket: Option<&Path>,
-    ) -> Result<RemoteOutput, HostError> {
+        let argv = ssh_argv(&host.target, command)?;
         if let Some(dir) = host.socket.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
-                HostError::unreachable(format!(
+                HostError::configuration(format!(
                     "无法建立启动器的 ssh 连接目录 {}：{e}",
                     dir.display()
                 ))
             })?;
         }
-        let output = Self::ssh_output(argv, &host.target, timeout, socket).await?;
+        let output = Self::ssh_output(&argv, &host.target, timeout, &host.socket).await?;
         if output.status == SSH_FAILURE_STATUS {
             return Err(ssh_failure(&host.target, &output.stderr));
         }
@@ -335,13 +332,11 @@ impl SshTransport {
         argv: &[String],
         target: &str,
         timeout: Duration,
-        socket: Option<&Path>,
+        socket: &Path,
     ) -> Result<RemoteOutput, HostError> {
         let mut cmd = tokio::process::Command::new(SSH_BIN);
         cmd.args(argv);
-        if let Some(socket) = socket {
-            cmd.env(CONTROL_SOCKET_ENV, socket);
-        }
+        cmd.env(CONTROL_SOCKET_ENV, socket);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -372,39 +367,6 @@ impl SshTransport {
         self.dial(host, &command, call.timeout).await
     }
 
-    async fn forward_connection_argv(
-        host: &RemoteHost,
-    ) -> Result<(Vec<String>, PathBuf), HostError> {
-        let command = script_command(&crate::remote::hello_script(), Shell::Plain);
-        let mut argv = ssh_argv(&host.target, &host.socket, &command);
-        let read_config: Vec<_> = std::iter::once("-G".to_string())
-            .chain(argv.iter().cloned())
-            .collect();
-        let output = Self::ssh_output(&read_config, &host.target, CONTROL_TIMEOUT, None).await?;
-        if output.status != 0 {
-            return Err(ssh_failure(&host.target, &output.stderr));
-        }
-        let socket = output
-            .stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("controlpath "))
-            .filter(|path| !path.is_empty() && *path != "none")
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                HostError::unreachable("SSH 配置没有启用控制 socket，无法建立端口转发")
-            })?;
-        let command_start = argv.len() - command.len();
-        let pin_at = argv[..command_start]
-            .iter()
-            .position(|arg| arg == "--")
-            .unwrap_or(command_start);
-        argv.splice(
-            pin_at..pin_at,
-            ["-S".to_string(), CONTROL_SOCKET_ARG.to_string()],
-        );
-        Ok((argv, socket))
-    }
-
     async fn control(
         &self,
         socket: &Path,
@@ -412,7 +374,7 @@ impl SshTransport {
         forward: Option<&PortForward>,
     ) -> Result<RemoteOutput, HostError> {
         let argv = isolated_control_argv(action, forward);
-        Self::ssh_output(&argv, "控制命令", CONTROL_TIMEOUT, Some(socket)).await
+        Self::ssh_output(&argv, "控制命令", CONTROL_TIMEOUT, socket).await
     }
 
     async fn finish_control(
@@ -521,18 +483,15 @@ impl HostTransport for SshTransport {
         forward: PortForward,
     ) -> HostFuture<'a, Result<PathBuf, ForwardError>> {
         Box::pin(async move {
-            let (argv, socket) = Self::forward_connection_argv(host)
-                .await
-                .map_err(ForwardError::Connect)?;
-            self.dial_using(host, &argv, DEFAULT_TIMEOUT, Some(&socket))
+            self.script(host, RemoteCall::new(crate::remote::hello_script()))
                 .await
                 .map_err(ForwardError::Connect)?;
             let output = self
-                .control(&socket, "forward", Some(&forward))
+                .control(&host.socket, "forward", Some(&forward))
                 .await
                 .map_err(|error| ForwardError::Unconfirmed(error.to_string()))?;
             ForwardError::from_control_output(output)?;
-            Ok(socket)
+            Ok(host.socket.clone())
         })
     }
 
@@ -552,34 +511,173 @@ impl HostTransport for SshTransport {
     }
 }
 
-fn config_value(value: &str) -> String {
-    const PLAIN: &str = "-_./~:@+,=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    if value.chars().all(|c| PLAIN.contains(c)) {
-        value.to_string()
-    } else {
-        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+const TARGET_HELP: &str = "SSH 目标只接受 SSH 别名、主机名或 user@host，可用 -p 2222 指定端口。\
+    请移除额外选项，密钥或跳板等连接设置可写进 ~/.ssh/config，再填写对应别名。";
+
+#[derive(PartialEq, Eq)]
+struct SshTarget<'a> {
+    destination: &'a str,
+    port: Option<u16>,
+}
+
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inside| inside.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn ssh_destination(word: &str) -> String {
+    match word.split_once('@') {
+        Some((user, host)) => format!("{user}@{}", unbracket(host)),
+        None => unbracket(word).to_string(),
     }
 }
 
-pub fn ssh_argv(target: &str, socket: &Path, command: &[String]) -> Vec<String> {
+fn valid_destination(destination: &str) -> bool {
+    let name = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+    };
+    let host = match destination.split_once('@') {
+        Some((user, host)) if name(user) => host,
+        Some(_) => return false,
+        None => destination,
+    };
+    if name(host) {
+        return true;
+    }
+    let literal = unbracket(host);
+    let address = match literal.split_once('%') {
+        Some((address, scope)) if name(scope) => address,
+        Some(_) => return false,
+        None => literal,
+    };
+    address.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+fn parse_target<'a>(parts: &[&'a str]) -> Result<SshTarget<'a>, HostError> {
+    let (destination, port) = match *parts {
+        [destination] => (destination, None),
+        ["-p", port, destination] | [destination, "-p", port] => (destination, Some(port)),
+        [option, destination] if option.starts_with("-p") => {
+            (destination, option.strip_prefix("-p"))
+        }
+        [destination, option] if option.starts_with("-p") => {
+            (destination, option.strip_prefix("-p"))
+        }
+        _ => return Err(HostError::configuration(TARGET_HELP)),
+    };
+    if !valid_destination(destination) {
+        return Err(HostError::configuration(TARGET_HELP));
+    }
+    let port = port
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0 && value.bytes().all(|byte| byte.is_ascii_digit()))
+                .ok_or_else(|| {
+                    HostError::configuration(
+                        "SSH 目标的端口必须是 1 到 65535 的整数，例如 user@host -p 2222。",
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(SshTarget { destination, port })
+}
+
+fn parse_target_text(target: &str) -> Result<SshTarget<'_>, HostError> {
+    let target = target.trim();
+    if target
+        .chars()
+        .any(|c| c.is_whitespace() && c != ' ' && c != '\t')
+    {
+        return Err(HostError::configuration(TARGET_HELP));
+    }
+    parse_target(&target.split_whitespace().collect::<Vec<_>>())
+}
+
+pub(crate) fn validate_target(target: &str) -> Result<(), HostError> {
+    parse_target_text(target).map(|_| ())
+}
+
+pub(crate) fn shell_target(target: &str) -> String {
+    target
+        .split_whitespace()
+        .map(|word| {
+            let word = ssh_destination(word);
+            if word.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@' | ':' | '%')
+            }) {
+                word
+            } else {
+                crate::remote::quote(&word)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn is_multiplex_option_repair(old: &str, new: &str) -> bool {
+    if validate_target(old).is_ok() {
+        return false;
+    }
+    let mut parts = Vec::new();
+    let mut args = old.split_whitespace().peekable();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => return false,
+            "-M" => {}
+            "-S" if args.peek().is_some_and(|value| !value.starts_with('-')) => {
+                args.next();
+            }
+            "-o" if args.peek().is_some_and(|value| is_multiplex_config(value)) => {
+                args.next();
+            }
+            arg if arg.starts_with("-S") && arg.len() > 2 => {}
+            arg if arg.strip_prefix("-o").is_some_and(is_multiplex_config) => {}
+            arg => parts.push(arg),
+        }
+    }
+    let Ok(old) = parse_target(&parts) else {
+        return false;
+    };
+    parse_target_text(new).is_ok_and(|new| old == new)
+}
+
+fn is_multiplex_config(option: &str) -> bool {
+    let Some((keyword, value)) = option.split_once('=') else {
+        return false;
+    };
+    !value.is_empty()
+        && ["ControlPath", "ControlMaster", "ControlPersist"]
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(keyword))
+}
+
+pub(crate) fn ssh_argv(target: &str, command: &[String]) -> Result<Vec<String>, HostError> {
+    let target = parse_target_text(target)?;
     let mut argv = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ControlMaster=auto".to_string(),
-        "-o".to_string(),
-        format!(
-            "ControlPath={}",
-            config_value(&socket.display().to_string())
-        ),
+        "-S".to_string(),
+        CONTROL_SOCKET_ARG.to_string(),
         "-o".to_string(),
         format!("ControlPersist={CONTROL_PERSIST_SECS}"),
         "-o".to_string(),
         format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
     ];
-    argv.extend(target.split_whitespace().map(str::to_string));
+    if let Some(port) = target.port {
+        argv.extend(["-p".to_string(), port.to_string()]);
+    }
+    argv.extend(["--".to_string(), ssh_destination(target.destination)]);
     argv.extend(command.iter().cloned());
-    argv
+    Ok(argv)
 }
 
 pub fn script_command(script: &str, shell: Shell) -> Vec<String> {
@@ -594,7 +692,16 @@ pub fn script_command(script: &str, shell: Shell) -> Vec<String> {
     ]
 }
 
-fn socket_path(launcher_data_dir: &Path, target: &str) -> PathBuf {
+fn socket_path(launcher_data_dir: &Path, target: &str) -> Result<PathBuf, HostError> {
+    let home = std::env::var_os("HOME");
+    socket_path_with_home(launcher_data_dir, target, home.as_deref().map(Path::new))
+}
+
+fn socket_path_with_home(
+    launcher_data_dir: &Path,
+    target: &str,
+    home: Option<&Path>,
+) -> Result<PathBuf, HostError> {
     let digest = Sha256::digest(target.as_bytes());
     let short: String = digest
         .iter()
@@ -604,22 +711,23 @@ fn socket_path(launcher_data_dir: &Path, target: &str) -> PathBuf {
 
     let own = launcher_data_dir.join("ssh").join(format!("{short}.sock"));
     if own.as_os_str().len() <= MAX_SOCKET_PATH {
-        return own;
+        return Ok(own);
     }
 
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    if home.as_os_str().is_empty() {
-        return own;
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        let scoped: String = Sha256::digest(launcher_data_dir.as_os_str().as_encoded_bytes())
+            .iter()
+            .take(4)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let fallback = home
+            .join(SHORT_SOCKET_DIR)
+            .join(format!("{scoped}-{short}.sock"));
+        if fallback.as_os_str().len() <= MAX_SOCKET_PATH {
+            return Ok(fallback);
+        }
     }
-    let scoped: String = Sha256::digest(launcher_data_dir.to_string_lossy().as_bytes())
-        .iter()
-        .take(4)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    home.join(SHORT_SOCKET_DIR)
-        .join(format!("{scoped}-{short}.sock"))
+    Err(socket_length_error())
 }
 
 const SHORT_SOCKET_DIR: &str = ".dsh-launcher-ssh";
@@ -627,9 +735,11 @@ const SHORT_SOCKET_DIR: &str = ".dsh-launcher-ssh";
 const MAX_SOCKET_PATH: usize = 86;
 
 pub fn ssh_failure(target: &str, stderr: &str) -> HostError {
-    if let Some(message) = socket_path_too_long(stderr) {
-        return HostError::unreachable(message);
+    let said = stderr.to_lowercase();
+    if said.contains("controlpath too long") || said.contains("too long for unix domain socket") {
+        return socket_length_error();
     }
+    let target = shell_target(target);
     let kind = ssh_failure_kind(stderr);
     let tail = stderr_tail(&crate::applog::redact_urls(stderr));
     let silent = tail.is_empty();
@@ -657,21 +767,15 @@ pub fn ssh_failure(target: &str, stderr: &str) -> HostError {
                 format!("{said}。确认 ssh {target} 这台机器开着、地址没写错")
             }
         }
-        HostErrorKind::RemoteCommand => said,
+        HostErrorKind::RemoteCommand | HostErrorKind::Configuration => said,
     };
     HostError::new(kind, message)
 }
 
-fn socket_path_too_long(stderr: &str) -> Option<String> {
-    let said = stderr.to_lowercase();
-    if !said.contains("controlpath too long") && !said.contains("too long for unix domain socket") {
-        return None;
-    }
-    Some(format!(
-        "启动器自己那条 ssh 连接的控制 socket 路径太长了：一台机器上的 Unix socket 地址最多 103 字节，\
-         ssh 还会先在它后面加 17 个字符再绑定，所以最多只能用 {MAX_SOCKET_PATH} 字节。\
-         把启动器的数据目录（设置里的「数据目录」）换到更短的路径下，或者把家目录放到更短的位置，就能连上——\
-         这与那台机器无关"
+fn socket_length_error() -> HostError {
+    HostError::configuration(format!(
+        "启动器在本机找不到可用的 SSH 控制 socket 路径。路径最多可用 {MAX_SOCKET_PATH} 字节。\
+         请在设置中将启动器的「数据目录」换到更短的本机路径。"
     ))
 }
 
@@ -725,17 +829,19 @@ pub struct SshAlias {
     pub port: Option<u16>,
 }
 
-pub fn ssh_aliases() -> Vec<SshAlias> {
-    match std::env::var_os("HOME") {
-        Some(home) => ssh_aliases_at(&PathBuf::from(home).join(".ssh").join("config")),
-        None => Vec::new(),
-    }
+pub fn ssh_aliases() -> Result<Vec<SshAlias>, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "无法找到本机的家目录来读取 SSH 配置".to_string())?;
+    ssh_aliases_at(&home.join(".ssh").join("config"))
 }
 
-pub fn ssh_aliases_at(path: &Path) -> Vec<SshAlias> {
+fn ssh_aliases_at(path: &Path) -> Result<Vec<SshAlias>, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse_ssh_config(&text),
-        Err(_) => Vec::new(),
+        Ok(text) => Ok(parse_ssh_config(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("无法读取 SSH 配置 {}：{error}", path.display())),
     }
 }
 
@@ -844,20 +950,15 @@ mod tests {
     fn ssh_argv_carries_batch_mode_and_the_launchers_own_socket() {
         let dir = Path::new("/Users/me/Library/Application Support/dsh");
         let host = RemoteHost::of(&remote_host("zjq_aliyun"), dir).unwrap();
-        let argv = ssh_argv(
-            &host.target,
-            &host.socket,
-            &script_command("echo hi", Shell::Plain),
-        );
+        let argv = ssh_argv(&host.target, &script_command("echo hi", Shell::Plain)).unwrap();
 
         assert!(
             argv.contains(&"BatchMode=yes".to_string()),
             "必须非交互：{argv:?}"
         );
-        assert!(
-            argv.contains(&format!("ControlPath=\"{}\"", host.socket.display())),
-            "socket 路径里有空格（macOS 的 Application Support），必须是加引号的 -o 值：{argv:?}"
-        );
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair == ["-S", CONTROL_SOCKET_ARG]));
         assert!(argv.contains(&"ControlMaster=auto".to_string()));
         assert!(
             argv.iter().any(|a| a.starts_with("ControlPersist=")),
@@ -876,63 +977,69 @@ mod tests {
 
     const SOCKET_BUDGET: usize = 86;
 
-    fn socket_len(host: &RemoteHost) -> usize {
-        host.socket.as_os_str().len()
-    }
-
     #[test]
     fn a_long_data_directory_still_yields_a_socket_ssh_can_bind() {
         let long = Path::new(
             "/Users/averylongusername/Library/Application Support/in.dsh-plug.dsh-launcher",
         );
-        let host = RemoteHost::of(&remote_host("zjq_aliyun"), long).unwrap();
+        let socket = socket_path_with_home(long, "lab", Some(Path::new("/Users/fixture"))).unwrap();
 
         assert!(
-            socket_len(&host) <= SOCKET_BUDGET,
+            socket.as_os_str().len() <= SOCKET_BUDGET,
             "ssh 绑不了这么长的控制 socket（{} 字节）：{}",
-            socket_len(&host),
-            host.socket.display()
+            socket.as_os_str().len(),
+            socket.display()
         );
         assert!(
-            !host.socket.starts_with("/Users/averylongusername/.ssh"),
+            socket.starts_with("/Users/fixture/.dsh-launcher-ssh"),
             "换位置也不能换到用户自己的 ssh 目录里：{}",
-            host.socket.display()
+            socket.display()
         );
+    }
+
+    #[test]
+    fn an_overlong_socket_reports_a_local_path_error_without_a_short_home() {
+        let long = Path::new(
+            "/Users/averylongusername/Library/Application Support/in.dsh-plug.dsh-launcher",
+        );
+        for home in [None, Some(Path::new("")), Some(long)] {
+            let error = socket_path_with_home(long, "fixture.invalid", home).unwrap_err();
+            assert_eq!(error.kind, HostErrorKind::Configuration);
+            assert!(error.message.contains("控制 socket"), "{error}");
+            assert!(error.message.contains("86"), "{error}");
+            assert!(error.message.contains("数据目录"), "{error}");
+        }
     }
 
     #[test]
     fn the_stock_macos_data_directory_also_gets_a_bindable_socket() {
         let stock = Path::new("/Users/me/Library/Application Support/in.dsh-plug.dsh-launcher");
-        let host = RemoteHost::of(&remote_host("zjq_aliyun"), stock).unwrap();
+        let socket =
+            socket_path_with_home(stock, "lab", Some(Path::new("/Users/fixture"))).unwrap();
 
         assert!(
-            socket_len(&host) <= SOCKET_BUDGET,
+            socket.as_os_str().len() <= SOCKET_BUDGET,
             "{} 字节放不下 ssh 的控制 socket：{}",
-            socket_len(&host),
-            host.socket.display()
+            socket.as_os_str().len(),
+            socket.display()
         );
     }
 
     #[test]
     fn two_data_directories_never_share_one_socket() {
-        let one = RemoteHost::of(
-            &remote_host("zjq_aliyun"),
-            Path::new("/Users/averylongusername/one/in.dsh-plug.dsh-launcher"),
-        )
-        .unwrap();
-        let two = RemoteHost::of(
-            &remote_host("zjq_aliyun"),
-            Path::new("/Users/averylongusername/two/in.dsh-plug.dsh-launcher"),
-        )
-        .unwrap();
-        let again = RemoteHost::of(
-            &remote_host("zjq_aliyun"),
-            Path::new("/Users/averylongusername/one/in.dsh-plug.dsh-launcher"),
-        )
-        .unwrap();
-
-        assert_ne!(one.socket, two.socket, "两个数据目录是两条连接");
-        assert_eq!(one.socket, again.socket, "同一份配置问两次是同一个答案");
+        let home = Some(Path::new("/Users/fixture"));
+        let launcher = |name: &str| {
+            let dir = PathBuf::from("/Users/averylongusername/Library/Application Support")
+                .join(name)
+                .join("in.dsh-plug.dsh-launcher");
+            socket_path_with_home(&dir, "lab", home).unwrap()
+        };
+        assert_ne!(launcher("one"), launcher("two"), "两个数据目录是两条连接");
+        assert_eq!(
+            launcher("one"),
+            launcher("one"),
+            "同一份配置问两次是同一个答案"
+        );
     }
 
     #[test]
@@ -997,7 +1104,7 @@ mod tests {
 
         assert!(out.stdout.contains("bound"), "{:?}", out.stdout);
         assert!(
-            socket_len(&host) <= SOCKET_BUDGET,
+            host.socket.as_os_str().len() <= SOCKET_BUDGET,
             "{}",
             host.socket.display()
         );
@@ -1010,17 +1117,14 @@ mod tests {
 
     #[test]
     fn ssh_parses_the_argument_list_the_launcher_builds() {
-        let dir = Path::new("/Users/me/Library/Application Support/in.dsh-plug.dsh-launcher");
-        let host = RemoteHost::of(&remote_host("zjq_aliyun"), dir).unwrap();
-        let argv = ssh_argv(
-            &host.target,
-            &host.socket,
-            &script_command("echo hi", Shell::Plain),
-        );
+        let dir = Path::new("/Users/me/launcher data 100%");
+        let host = RemoteHost::of(&remote_host("user@fixture.invalid -p 2222"), dir).unwrap();
+        let argv = ssh_argv(&host.target, &script_command("echo hi", Shell::Plain)).unwrap();
 
         let out = std::process::Command::new(SSH_BIN)
-            .arg("-G")
+            .args(["-G", "-T", "-F", "/dev/null"])
             .args(&argv)
+            .env(CONTROL_SOCKET_ENV, &host.socket)
             .output()
             .expect("本机要有 /usr/bin/ssh");
         assert!(
@@ -1031,12 +1135,48 @@ mod tests {
 
         let config = String::from_utf8_lossy(&out.stdout);
         assert!(config.contains("batchmode yes"), "{config}");
+        assert!(config.lines().any(|line| line == "port 2222"), "{config}");
+        assert!(config.lines().any(|line| line == "user user"), "{config}");
         assert!(
             config
                 .lines()
                 .any(|line| line.trim() == format!("controlpath {}", host.socket.display())),
             "ssh 解析出来的 ControlPath 要正好是启动器自己的 socket：{config}"
         );
+    }
+
+    #[test]
+    fn a_config_alias_supplies_the_destination_while_the_launcher_owns_its_connection() {
+        let dir = crate::test_scratch_path("ssh-config-alias");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config");
+        std::fs::write(
+            &config_path,
+            "Host fixture-alias\n  HostName fixture.invalid\n  User dev\n  Port 2200\n  ControlPath none\n  ControlMaster no\n  ControlPersist no\n",
+        )
+        .unwrap();
+        let host = RemoteHost::of(&remote_host("fixture-alias"), Path::new("/launcher")).unwrap();
+        let output = std::process::Command::new(SSH_BIN)
+            .args(["-G", "-T", "-F"])
+            .arg(config_path)
+            .args(ssh_argv(&host.target, &[]).unwrap())
+            .env(CONTROL_SOCKET_ENV, &host.socket)
+            .output();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let config = String::from_utf8(output.stdout).unwrap();
+        for option in [
+            "hostname fixture.invalid",
+            "user dev",
+            "port 2200",
+            "controlmaster auto",
+        ] {
+            assert!(config.lines().any(|line| line == option), "{config}");
+        }
+        assert!(config
+            .lines()
+            .any(|line| line == format!("controlpath {}", host.socket.display())));
     }
 
     #[test]
@@ -1089,27 +1229,28 @@ mod tests {
     }
 
     #[test]
-    fn ssh_control_requests_use_only_the_launchers_socket_and_requested_forward() {
-        let socket = Path::new("/launcher/ssh/own socket");
+    fn ssh_connection_and_control_requests_use_the_same_launcher_socket() {
+        let host = RemoteHost::of(
+            &remote_host("fixture.invalid"),
+            Path::new("/launcher data 100%"),
+        )
+        .unwrap();
         let forward = PortForward {
             local_port: 3080,
             remote_host: "127.0.0.1".into(),
             remote_port: 3080,
         };
-        for (action, forwarding) in [
-            ("forward", Some(&forward)),
-            ("cancel", Some(&forward)),
-            ("exit", None),
+        let command = script_command(&crate::remote::hello_script(), Shell::Plain);
+        for (argv, forwarding) in [
+            (ssh_argv(&host.target, &command).unwrap(), false),
+            (isolated_control_argv("forward", Some(&forward)), true),
+            (isolated_control_argv("cancel", Some(&forward)), true),
+            (isolated_control_argv("exit", None), false),
         ] {
-            let argv = isolated_control_argv(action, forwarding);
-            assert_eq!(
-                &argv[..6],
-                ["-F", "/dev/null", "-S", CONTROL_SOCKET_ARG, "-O", action]
-            );
             let output = std::process::Command::new(SSH_BIN)
-                .arg("-G")
+                .args(["-G", "-T", "-F", "/dev/null"])
                 .args(&argv)
-                .env(CONTROL_SOCKET_ENV, socket)
+                .env(CONTROL_SOCKET_ENV, &host.socket)
                 .output()
                 .unwrap();
             assert!(
@@ -1121,7 +1262,7 @@ mod tests {
             assert!(
                 config
                     .lines()
-                    .any(|line| line == "controlpath /launcher/ssh/own socket"),
+                    .any(|line| line == format!("controlpath {}", host.socket.display())),
                 "{config}"
             );
             let forwards: Vec<_> = config
@@ -1132,11 +1273,7 @@ mod tests {
                         .any(|prefix| line.starts_with(prefix))
                 })
                 .collect();
-            assert_eq!(
-                forwards.len(),
-                usize::from(forwarding.is_some()),
-                "{config}"
-            );
+            assert_eq!(forwards.len(), usize::from(forwarding), "{config}");
             if let Some(line) = forwards.first() {
                 assert!(
                     line.starts_with("localforward ") && line.contains("127.0.0.1"),
@@ -1146,89 +1283,76 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_explicit_control_socket_is_used_for_connection_and_control_requests() {
-        let host = RemoteHost::of(
-            &remote_host("-F /dev/null -S /launcher/test-%p-%%-%h.sock -p 2201 -L 127.0.0.1:31081:127.0.0.1:8181 -- fixture.invalid"),
-            Path::new("/launcher"),
-        )
-        .unwrap();
-        let (connection, socket) = SshTransport::forward_connection_argv(&host).await.unwrap();
-        let expected_socket = "/launcher/test-2201-%-fixture.invalid.sock";
-        assert_eq!(socket, Path::new(expected_socket));
-        let forward = PortForward {
-            local_port: 31080,
-            remote_host: "192.0.2.1".into(),
-            remote_port: 8080,
-        };
-        for (args, expected_forward) in [
-            (connection, Some("31081")),
-            (
-                isolated_control_argv("forward", Some(&forward)),
-                Some("31080"),
-            ),
-            (
-                isolated_control_argv("cancel", Some(&forward)),
-                Some("31080"),
-            ),
-            (isolated_control_argv("exit", None), None),
+    #[test]
+    fn an_explicit_port_stays_before_the_destination_and_remote_command() {
+        let command = script_command("echo hi", Shell::Plain);
+        for target in [
+            "user@example.com -p 2222",
+            "-p 2222 user@example.com",
+            "user@example.com -p2222",
+            "-p2222 user@example.com",
         ] {
-            let output = std::process::Command::new(SSH_BIN)
-                .args(["-G", "-T"])
-                .args(args)
-                .env(CONTROL_SOCKET_ENV, &socket)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let config = String::from_utf8(output.stdout).unwrap();
-            assert!(
-                config
-                    .lines()
-                    .any(|line| line.strip_prefix("controlpath ") == Some(expected_socket)),
-                "{config}"
-            );
-            let forwards: Vec<_> = config
-                .lines()
-                .filter(|line| line.starts_with("localforward "))
-                .collect();
+            let argv = ssh_argv(target, &command).unwrap();
+            let separator = argv.iter().position(|arg| arg == "--").unwrap();
             assert_eq!(
-                forwards.len(),
-                usize::from(expected_forward.is_some()),
-                "{config}"
+                &argv[separator - 2..separator + 2],
+                ["-p", "2222", "--", "user@example.com"]
             );
-            if let Some(port) = expected_forward {
-                assert!(forwards[0].contains(port), "{config}");
-            }
+            assert_eq!(&argv[separator + 2..], command);
         }
     }
 
     #[test]
-    fn a_free_target_keeps_its_own_arguments() {
-        let dir = Path::new("/tmp/launcher");
-        let host = RemoteHost::of(&remote_host("user@example.com -p 2222"), dir).unwrap();
-        let argv = ssh_argv(
-            &host.target,
-            &host.socket,
-            &script_command("echo hi", Shell::Plain),
-        );
+    fn a_saved_target_with_extra_arguments_is_rejected_before_starting_ssh() {
+        for target in [
+            "fixture.invalid extra",
+            "-v fixture.invalid",
+            "fixture.invalid -p",
+            "fixture.invalid -p 0",
+            "fixture.invalid -p 65536",
+            "fixture/invalid",
+            "fixture.invalid\n-p 2222",
+            "fixture.invalid -S none",
+            "fixture.invalid -o ControlPath=none",
+            "fixture.invalid -oControlMaster=no",
+            "fixture.invalid -o ControlPersist=no",
+        ] {
+            let error = RemoteHost::of(&remote_host(target), Path::new("/launcher")).unwrap_err();
+            assert_eq!(error.kind, HostErrorKind::Configuration);
+            assert!(error.message.contains("SSH 目标"), "{error}");
+            assert!(error.message.contains("-p 2222"), "{error}");
+        }
+    }
 
-        let target_at = argv.iter().position(|a| a == "user@example.com").unwrap();
-        let shell_at = argv.iter().position(|a| a == REMOTE_SHELL).unwrap();
-        assert_eq!(argv[target_at + 1], "-p");
-        assert_eq!(argv[target_at + 2], "2222");
-        assert!(
-            target_at < shell_at,
-            "目标自己的参数要排在远端命令之前：{argv:?}"
+    #[test]
+    fn a_legacy_multiplex_repair_cannot_discard_other_options() {
+        assert!(is_multiplex_option_repair(
+            "lab -p2222 -oControlPath=none -o controlmaster=no",
+            "-p 2222 lab",
+        ));
+        assert!(!is_multiplex_option_repair("lab -v -S none", "lab"));
+        assert!(!is_multiplex_option_repair("lab -S none", "lab -p 22"));
+    }
+
+    #[test]
+    fn ipv6_destinations_remain_usable_in_ssh_and_in_shell_commands() {
+        for (target, expected) in [
+            ("dev@2001:db8::1", "dev@2001:db8::1"),
+            ("dev@[2001:db8::1]", "dev@2001:db8::1"),
+            ("fe80::1%en0", "fe80::1%en0"),
+        ] {
+            let argv = ssh_argv(target, &[]).unwrap();
+            assert_eq!(argv.last().unwrap(), expected);
+        }
+        assert_eq!(
+            shell_target("dev@[2001:db8::1] -p 2222"),
+            "dev@2001:db8::1 -p 2222"
         );
     }
 
     #[test]
     fn two_targets_never_share_a_socket_and_the_path_stays_short() {
-        let dir = Path::new("/Users/someuser/Library/Application Support/in.dsh-plug.dsh-launcher");
+        let dir = Path::new("/Users/someuser/launcher");
         let a = RemoteHost::of(&remote_host("zjq_aliyun"), dir).unwrap();
         let b = RemoteHost::of(&remote_host("user@example.com -p 2222"), dir).unwrap();
 
@@ -1398,7 +1522,15 @@ Match host lab
 
     #[test]
     fn a_missing_ssh_config_is_no_aliases_not_an_error() {
-        let path = std::env::temp_dir().join(format!("dsh-ssh-config-{}", uuid::Uuid::new_v4()));
-        assert!(ssh_aliases_at(&path).is_empty());
+        let path = crate::test_scratch_path("missing-ssh-config");
+        assert!(ssh_aliases_at(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_ssh_config_returns_the_read_failure() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let error = ssh_aliases_at(dir).unwrap_err();
+        assert!(error.contains("读取 SSH 配置"), "{error}");
+        assert!(error.contains(dir.to_str().unwrap()), "{error}");
     }
 }

@@ -315,31 +315,34 @@ function parsePort(text: string): number | null | 'invalid' {
   return n
 }
 
-const saveAction = useAction(
-  async () => {
-    const i = inst.value
-    if (!i) return undefined
-    const name = form.name.trim()
-    if (!name) throw new Error('实例名称不能为空')
-    if (!envValid.value) throw new Error('请修正环境变量后再保存')
-    const port = parsePort(form.portText)
-    if (port === 'invalid')
-      throw new Error('端口需在 1–65535 之间，留空表示自动分配')
-    const input: DshInstance = {
-      ...i,
-      name,
-      version_id: form.versionId,
-      home_id: form.homeId,
-      default_profile: form.defaultProfile || null,
-      port,
-      env_overrides: envObject(form.envRows),
-    }
-    const updated = await api.updateInstance(input, i.host_id)
-    await store.refreshInstances()
-    return updated
-  },
-  { success: () => '设置已保存' },
-)
+const saveAction = useAction(async () => {
+  const i = inst.value
+  if (!i) return undefined
+  const name = form.name.trim()
+  if (!name) throw new Error('实例名称不能为空')
+  if (!envValid.value) throw new Error('请修正环境变量后再保存')
+  const port = parsePort(form.portText)
+  if (port === 'invalid')
+    throw new Error('端口需在 1–65535 之间，留空表示自动分配')
+  const input: DshInstance = {
+    ...i,
+    name,
+    version_id: form.versionId,
+    home_id: form.homeId,
+    default_profile: form.defaultProfile || null,
+    port,
+    env_overrides: envObject(form.envRows),
+  }
+  const { instance, icon_cleanup_warning } = await api.updateInstance(
+    input,
+    i.host_id,
+  )
+  await store.refreshInstances()
+  if (icon_cleanup_warning)
+    Message.warning(`设置已保存。${icon_cleanup_warning}`)
+  else Message.success('设置已保存')
+  return instance
+})
 
 async function save() {
   if (!dirty.value) return
@@ -362,16 +365,15 @@ function removeEnvRow(index: number) {
 }
 
 const iconSource = ref('')
-const applyIconAction = useAction(
-  async () => {
-    const source = iconSource.value.trim()
-    if (!source) throw new Error('请填写图片路径或网址')
-    await api.setInstanceIcon(id.value, source)
-    await store.refreshInstances()
-    return true
-  },
-  { success: () => '图标已更新' },
-)
+const applyIconAction = useAction(async () => {
+  const source = iconSource.value.trim()
+  if (!source) throw new Error('请填写图片路径或网址')
+  const warning = await api.setInstanceIcon(id.value, source)
+  await store.refreshInstances()
+  if (warning) Message.warning(`图标已更新。${warning}`)
+  else Message.success('图标已更新')
+  return true
+})
 async function applyIcon() {
   const ok = await applyIconAction.run()
   if (ok) iconSource.value = ''
@@ -396,14 +398,12 @@ async function pickIconFile() {
   iconSource.value = file
   await applyIcon()
 }
-const clearIconAction = useAction(
-  async () => {
-    await api.clearInstanceIcon(id.value)
-    await store.refreshInstances()
-    return true
-  },
-  { success: () => '已恢复默认图标' },
-)
+const clearIconAction = useAction(async () => {
+  const warning = await api.clearInstanceIcon(id.value)
+  await store.refreshInstances()
+  if (warning) Message.warning(`已恢复默认图标。${warning}`)
+  else Message.success('已恢复默认图标')
+})
 
 const report = ref<DoctorReport | null>(null)
 const diagLoading = ref(false)
@@ -468,9 +468,9 @@ watch(tab, (t) => {
 })
 
 const deleteAction = useAction(async () => {
-  await api.deleteInstance(id.value, inst.value?.host_id)
+  const warning = await api.deleteInstance(id.value, inst.value?.host_id)
   await store.refreshInstances()
-  return true
+  return warning
 })
 
 function confirmDelete() {
@@ -478,14 +478,16 @@ function confirmDelete() {
   if (!i) return
   Modal.confirm({
     title: `删除实例「${i.name}」？`,
-    content: `只删除启动器里的这条实例记录：DSH 版本和数据目录「${homeName.value}」都会保留，磁盘上的数据不动。`,
+    content: `启动器会删除实例记录并清理自定义图标。DSH 版本和数据目录「${homeName.value}」都会保留。`,
     okText: '删除',
     cancelText: '取消',
     okButtonProps: { status: 'danger' },
     onOk: async () => {
-      const ok = await deleteAction.run()
-      if (ok !== true) return
-      Message.success(`已删除实例「${i.name}」`)
+      const warning = await deleteAction.run()
+      if (warning === undefined) return
+      const deleted = `已删除实例「${i.name}」`
+      if (warning) Message.warning(`${deleted}。${warning}`)
+      else Message.success(deleted)
       goBack()
     },
   })
@@ -1011,8 +1013,8 @@ function confirmDelete() {
             <div class="danger-text">
               <span class="field-label">删除这个实例</span>
               <span class="field-hint"
-                >只删除启动器里的这条实例记录；DSH
-                版本和数据目录都会保留，磁盘上的数据不动。</span
+                >启动器会删除实例记录并清理自定义图标。DSH
+                版本和数据目录都会保留。</span
               >
             </div>
             <button class="btn btn--danger-solid" @click="confirmDelete">

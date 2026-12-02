@@ -30,7 +30,7 @@ export interface HostInput {
 }
 
 export type HostErrorKind =
-  'unreachable' | 'auth' | 'timeout' | 'remote_command'
+  'unreachable' | 'auth' | 'timeout' | 'remote_command' | 'configuration'
 
 export interface RemoteTool {
   path: string
@@ -88,6 +88,19 @@ export interface DshInstance {
   port?: number | null
 }
 
+export interface PendingIconCleanup {
+  id: string
+  host_id: string
+  host_name: string
+  path: string
+  last_error: string | null
+}
+
+export interface InstanceUpdateOutcome {
+  instance: DshInstance
+  icon_cleanup_warning: string | null
+}
+
 export interface InstanceLocation {
   host_id: string
   host_name: string
@@ -108,7 +121,13 @@ export interface LauncherSettings {
   proxy_port: number
   no_proxy: string
   proxy_apply_dsh: boolean
+  proxy_status: ProxyStatus
 }
+
+export type ProxyStatus =
+  | { state: 'disabled' }
+  | { state: 'configured' }
+  | { state: 'invalid'; message: string }
 
 export type ThemeMode = 'light' | 'dark' | 'system'
 

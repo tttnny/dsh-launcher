@@ -102,7 +102,18 @@ async fn update_host_record(state: &AppState, id: &str, input: HostInput) -> Res
         updated.ssh_target = checked_target(&input.ssh_target)?;
         updated.data_dir = cleaned_path(input.data_dir);
     }
+    let old_target = old.ssh_target.trim().to_string();
+    let target_repaired = updated.ssh_target != old.ssh_target
+        && crate::ssh::is_multiplex_option_repair(&old.ssh_target, &updated.ssh_target);
     if updated.ssh_target != old.ssh_target {
+        if !target_repaired
+            && cfg
+                .pending_icon_cleanup
+                .iter()
+                .any(|item| item.host_id == id)
+        {
+            return Err("这台主机还有图标待清理。请等待清理完成，或在「实例」页移除清理记录后再修改 SSH 目标。".to_string());
+        }
         check_unique_target(&cfg, id, &updated.ssh_target)?;
         let has_resources = cfg.versions.iter().any(|v| v.host_id == id)
             || cfg.homes.iter().any(|h| h.host_id == id)
@@ -111,7 +122,7 @@ async fn update_host_record(state: &AppState, id: &str, input: HostInput) -> Res
             || old.toolchain.pnpm.is_some()
             || old.toolchain_overrides.node.is_some()
             || old.toolchain_overrides.pnpm.is_some();
-        if busy || has_resources {
+        if busy || (has_resources && !target_repaired) {
             return Err("这台主机已有资源或正在安装。请为新的 SSH 目标添加一台主机。".to_string());
         }
     }
@@ -121,6 +132,14 @@ async fn update_host_record(state: &AppState, id: &str, input: HostInput) -> Res
     }
     check_instance_data_dir(&cfg, old, updated.data_dir.as_deref())?;
     crate::config::commit(&state.config_path, &mut cfg, |next| {
+        if target_repaired {
+            for item in &mut next.pending_icon_cleanup {
+                if item.host_id == id && item.ssh_target.as_deref() == Some(old_target.as_str()) {
+                    item.ssh_target = Some(updated.ssh_target.clone());
+                    item.last_error = None;
+                }
+            }
+        }
         next.hosts[pos] = updated.clone();
         Ok(())
     })?;
@@ -178,6 +197,16 @@ pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(),
             .ok_or_else(|| format!("主机不存在: {id}"))?;
         if cfg.hosts[pos].builtin {
             return Err("本机是内置的，不能删除".to_string());
+        }
+        if cfg
+            .pending_icon_cleanup
+            .iter()
+            .any(|item| item.host_id == id)
+        {
+            return Err(
+                "这台主机还有图标待清理。请等待清理完成，或在「实例」页移除清理记录后再删除主机。"
+                    .to_string(),
+            );
         }
         cfg.hosts.remove(pos);
         let last_belongs_to_host = cfg.settings.last_instance_id.as_ref().is_some_and(|last| {
@@ -296,7 +325,7 @@ fn publish_connection_test(
 
 #[tauri::command]
 pub fn list_ssh_aliases() -> Result<Vec<crate::ssh::SshAlias>, String> {
-    Ok(crate::ssh::ssh_aliases())
+    crate::ssh::ssh_aliases()
 }
 
 fn checked_name(raw: &str) -> Result<String, String> {
@@ -309,11 +338,7 @@ fn checked_name(raw: &str) -> Result<String, String> {
 
 fn checked_target(raw: &str) -> Result<String, String> {
     let target = raw.trim();
-    if target.is_empty() {
-        return Err(
-            "请填写 ssh 目标：~/.ssh/config 里的别名，或 user@host 这样的字符串".to_string(),
-        );
-    }
+    crate::ssh::validate_target(target).map_err(|error| error.message)?;
     Ok(target.to_string())
 }
 
@@ -871,7 +896,7 @@ pub(crate) async fn run_npm_view(
     registry: Option<&str>,
 ) -> Result<String, String> {
     let mut cmd = crate::runtime::local_npm_command(state).await?;
-    crate::proxy::apply_to_command(&mut cmd);
+    crate::proxy::apply_to_command(&mut cmd)?;
     cmd.args(["view", "@deepseek-ai/dsh"])
         .args(fields)
         .arg("--json");
@@ -1232,7 +1257,7 @@ pub async fn delete_instance(
     state: State<'_, AppState>,
     id: String,
     host_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     delete_instance_in(&app, &state, &id, host_id.as_deref()).await
 }
 
@@ -1241,7 +1266,8 @@ async fn delete_instance_in<R: tauri::Runtime>(
     state: &State<'_, AppState>,
     id: &str,
     host_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    let _icon_files = state.lifecycle.icon_files.lock().await;
     let _lifecycle = process::lock_lifecycle(state).await?;
     let host = {
         let cfg = state.config.lock().unwrap();
@@ -1258,7 +1284,7 @@ async fn delete_instance_in<R: tauri::Runtime>(
     process::stop_instance_for_removal(app, state, &host.id, id)
         .await
         .map_err(|e| format!("无法确认实例已停止，保留实例记录：{e}"))?;
-    let icon_scope = commit_config(state, |cfg| {
+    let pending_icon = commit_config(state, |cfg| {
         let Some(pos) = cfg
             .instances
             .iter()
@@ -1270,21 +1296,25 @@ async fn delete_instance_in<R: tauri::Runtime>(
         if cfg.settings.last_instance_id.as_deref() == Some(id) {
             cfg.settings.last_instance_id = None;
         }
-        let icon_scope = inst.icon.as_deref().and_then(|icon| {
-            cfg.homes
-                .iter()
-                .find(|h| h.id == inst.home_id && h.host_id == host.id)
-                .and_then(|home| crate::icons::local_icon_path(&home.path, id, icon))
-        });
-        Ok(icon_scope)
+        let pending = crate::icons::instance_icon_path(cfg, &inst)
+            .map(|path| crate::config::PendingIconCleanup::new(&host, path));
+        if let Some(item) = &pending {
+            item.enqueue(cfg);
+        }
+        Ok(pending)
     })?;
     crate::icons::forget_icon(id);
-    if let Some(path) = icon_scope {
-        crate::icons::remove_icon_file(state, &host, &path).await;
-    }
     drop(_lifecycle);
+    let warning = crate::icons::cleanup_warning_locked(state, pending_icon.as_ref()).await;
+    drop(_icon_files);
     crate::tray::rebuild_tray_menu(app).await;
-    Ok(())
+    Ok(warning)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct InstanceUpdateOutcome {
+    instance: DshInstance,
+    icon_cleanup_warning: Option<String>,
 }
 
 #[tauri::command]
@@ -1292,7 +1322,7 @@ pub async fn update_instance(
     state: State<'_, AppState>,
     input: DshInstance,
     host_id: Option<String>,
-) -> Result<DshInstance, String> {
+) -> Result<InstanceUpdateOutcome, String> {
     update_instance_in(&state, input, host_id.as_deref()).await
 }
 
@@ -1300,11 +1330,12 @@ async fn update_instance_in(
     state: &AppState,
     mut updated: DshInstance,
     host_id: Option<&str>,
-) -> Result<DshInstance, String> {
+) -> Result<InstanceUpdateOutcome, String> {
     updated.name = updated.name.trim().to_string();
     if updated.name.is_empty() {
         return Err("实例名称不能为空".to_string());
     }
+    let _icon_files = state.lifecycle.icon_files.lock().await;
     let _lifecycle = process::lock_lifecycle(state).await?;
     let (host, home_changed, old_icon) = {
         let cfg = state.config.lock().unwrap();
@@ -1334,33 +1365,43 @@ async fn update_instance_in(
         process::ensure_instance_rebindable(state, &updated.id).await?;
     }
     let copied = if let Some((source, new_home)) = &old_icon {
-        let (marker, path) =
+        let (marker, prepared) =
             crate::icons::copy_icon_to_home(state, &host, source, new_home, &updated.id)
                 .await
                 .map_err(|e| format!("无法迁移头像，实例仍使用原 DSH_HOME：{e}"))?;
         updated.icon = Some(marker);
-        Some(path)
+        Some(prepared)
     } else {
         None
     };
+    let pending_icon =
+        old_icon.map(|(path, _)| crate::config::PendingIconCleanup::new(&host, path));
     let result = commit_config(state, |cfg| {
         let (_, pos, _) = validate_instance_update(cfg, &updated, host_id)?;
         cfg.instances[pos] = updated.clone();
+        if let Some(prepared) = &copied {
+            prepared.dequeue(cfg);
+        }
+        if let Some(old) = &pending_icon {
+            old.enqueue(cfg);
+        }
         Ok(())
     });
     if let Err(err) = result {
-        if let Some(path) = copied {
-            crate::icons::remove_icon_file(state, &host, &path).await;
+        if let Some(prepared) = copied {
+            return Err(crate::icons::with_failed_rollback(state, &prepared, err).await);
         }
         return Err(err);
     }
     if home_changed {
         crate::icons::forget_icon(&updated.id);
     }
-    if let Some((path, _)) = old_icon {
-        crate::icons::remove_icon_file(state, &host, &path).await;
-    }
-    Ok(updated)
+    drop(_lifecycle);
+    Ok(InstanceUpdateOutcome {
+        instance: updated,
+        icon_cleanup_warning: crate::icons::cleanup_warning_locked(state, pending_icon.as_ref())
+            .await,
+    })
 }
 
 fn validate_instance_update<'a>(
@@ -1936,9 +1977,25 @@ pub async fn open_instance_window(
     open_external(url)
 }
 
+#[derive(serde::Serialize)]
+pub struct SettingsView {
+    #[serde(flatten)]
+    settings: LauncherSettings,
+    proxy_status: crate::proxy::ProxyStatus,
+}
+
+impl SettingsView {
+    fn new(settings: &LauncherSettings) -> Self {
+        Self {
+            settings: settings.clone(),
+            proxy_status: crate::proxy::status(),
+        }
+    }
+}
+
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> Result<LauncherSettings, String> {
-    Ok(state.config.lock().unwrap().settings.clone())
+pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, String> {
+    Ok(SettingsView::new(&state.config.lock().unwrap().settings))
 }
 
 #[tauri::command]
@@ -1951,7 +2008,7 @@ pub fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: SettingsPatch,
-) -> Result<LauncherSettings, String> {
+) -> Result<SettingsView, String> {
     let mut cfg = state.config.lock().unwrap();
 
     let mut next = cfg.settings.clone();
@@ -1987,9 +2044,8 @@ pub fn update_settings(
         next.log_level = v.trim().to_ascii_lowercase();
     }
     if let Some(v) = settings.proxy_url {
-        let v = v.trim().trim_end_matches('/').to_string();
-        if !v.is_empty() {
-            next.proxy_url = v;
+        if v != next.proxy_url {
+            next.proxy_url = v.trim().to_string();
         }
     }
     if let Some(v) = settings.terminal {
@@ -1998,7 +2054,12 @@ pub fn update_settings(
             _ => return Err(format!("无效的终端: {v}")),
         }
     }
-    crate::proxy::validate_settings(&next)?;
+    if next.proxy_enabled != cfg.settings.proxy_enabled
+        || next.proxy_url != cfg.settings.proxy_url
+        || next.proxy_port != cfg.settings.proxy_port
+    {
+        crate::proxy::validate_settings(&next)?;
+    }
 
     let autostart_change = settings.autostart.filter(|v| *v != cfg.settings.autostart);
     if let Some(v) = settings.autostart {
@@ -2010,6 +2071,7 @@ pub fn update_settings(
         cfg.settings = previous;
         return Err(e);
     }
+    crate::proxy::sync_from_settings(&cfg.settings);
     if let Some(v) = autostart_change {
         use tauri_plugin_autostart::ManagerExt;
         let mgr = app.autolaunch();
@@ -2026,10 +2088,8 @@ pub fn update_settings(
             crate::log_info!("日志等级已切换为 {}", level.as_str());
         }
     }
-    crate::proxy::sync_from_settings(&cfg.settings);
-    let out = cfg.settings.clone();
     crate::log_debug!("设置已更新并保存");
-    Ok(out)
+    Ok(SettingsView::new(&cfg.settings))
 }
 
 #[tauri::command]
@@ -2598,23 +2658,9 @@ pub(crate) fn instance_location_for(
         host_id: host.id.clone(),
         host_name: host.display_name.clone(),
         ssh_target: target.to_string(),
-        command: crate::remote::ssh_command(target, &directory_recipe(&path)),
+        command: crate::remote::directory_command(target, &path).map_err(|error| error.message)?,
         path,
     })
-}
-
-fn directory_recipe(path: &str) -> String {
-    format!("ls -la {}", remote_path(path))
-}
-
-fn remote_path(path: &str) -> String {
-    if path == "~" {
-        return "~".to_string();
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return format!("~/{}", crate::remote::quote(rest));
-    }
-    crate::remote::quote(path)
 }
 
 #[tauri::command]
@@ -2632,7 +2678,7 @@ pub fn host_directory_command(
     if target.is_empty() {
         return Err(format!("「{}」还没有 ssh 目标", host.display_name));
     }
-    Ok(crate::remote::ssh_command(target, &directory_recipe(&path)))
+    crate::remote::directory_command(target, &path).map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -3361,11 +3407,12 @@ mod tests {
             "{unavailable}"
         );
         assert!(!state.config_path.exists());
+        let check_start_time = crate::remote::start_time_script(4192);
         assert!(fake
             .calls()
             .iter()
             .all(|call| matches!(call, FakeCall::Run(script)
-            if script.contains("running.json") || script.contains("/proc/"))));
+            if script.contains("running.json") || script == &check_start_time)));
 
         assert_eq!(
             rename_profile_for(&state, "h-lab", "web", "new")
@@ -3659,7 +3706,9 @@ mod tests {
         );
         assert_eq!(state.config.lock().unwrap().instances[0].home_id, "h-lab");
         std::fs::remove_dir(blocked).unwrap();
-        let saved = block_on(update_instance_in(&state, updated, None)).unwrap();
+        let result = block_on(update_instance_in(&state, updated, None)).unwrap();
+        assert!(result.icon_cleanup_warning.is_none());
+        let saved = result.instance;
         let marker = saved.icon.as_deref().unwrap();
         let new_path = crate::icons::local_icon_path(&new_home, &saved.id, marker).unwrap();
         assert_eq!(std::fs::read(&new_path).unwrap(), bytes);
@@ -3719,6 +3768,7 @@ mod tests {
                 crate::ssh::HostErrorKind::Unreachable,
                 "fixture disconnected during copy",
             ))
+            .answering(remote_ack())
             .answering(FakeAnswer::failed(2, "running.json absent"))
             .answering(remote_ack())
             .answering(FakeAnswer::fail(
@@ -3743,9 +3793,15 @@ mod tests {
             block_on(crate::icons::read_instance_icon_for(&state, &before.id)).unwrap(),
             avatar
         );
-        assert_eq!(fake.calls().len(), 3);
+        assert_eq!(fake.calls().len(), 4);
 
-        let saved = block_on(update_instance_in(&state, update, Some(&host.id))).unwrap();
+        let result = block_on(update_instance_in(&state, update, Some(&host.id))).unwrap();
+        assert!(result
+            .icon_cleanup_warning
+            .as_deref()
+            .unwrap()
+            .contains("fixture cleanup disconnected"));
+        let saved = result.instance;
         let new_path =
             crate::icons::local_icon_path(&new_home, &saved.id, saved.icon.as_deref().unwrap())
                 .unwrap();
@@ -3756,12 +3812,91 @@ mod tests {
         );
         let calls = fake.calls();
         assert!(
-            matches!(&calls[4], FakeCall::Run(script) if script.contains(&as_text(&old_path)) && script.contains(&as_text(&new_path)))
+            matches!(&calls[5], FakeCall::Run(script) if script.contains(&as_text(&old_path)) && script.contains(&as_text(&new_path)))
         );
         assert!(
-            matches!(&calls[5], FakeCall::Run(script) if script.contains("rm -f") && script.contains(&as_text(&old_path)))
+            matches!(&calls[6], FakeCall::Run(script) if script.contains("rm -f") && script.contains(&as_text(&old_path)))
         );
-        assert!(matches!(&calls[6], FakeCall::ReadFile(path) if Path::new(path) == new_path));
+        assert!(matches!(&calls[7], FakeCall::ReadFile(path) if Path::new(path) == new_path));
+    }
+
+    #[tokio::test]
+    async fn deletion_keeps_a_failed_icon_cleanup_without_restoring_the_instance() {
+        use tauri::Manager;
+
+        let data = ScratchDir::new("delete-instance-icon-retry");
+        let mut cfg = local_profile_config(&data);
+        cfg.instances[0].icon = Some("local".into());
+        cfg.settings.last_instance_id = Some("i-lab".into());
+        let icon_path = crate::icons::instance_icon_path(&cfg, &cfg.instances[0]).unwrap();
+        std::fs::create_dir_all(&icon_path).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(host_state(&data, cfg, crate::remote::testing::idle()));
+        let state = app.state::<AppState>();
+
+        let warning = delete_instance_in(app.handle(), &state, "i-lab", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(warning.contains("待重试"), "{warning}");
+        let saved = crate::config::load_config(&state.config_path).unwrap();
+        assert!(saved.instances.is_empty());
+        assert!(saved.settings.last_instance_id.is_none());
+        assert_eq!(saved.pending_icon_cleanup.len(), 1);
+        assert_eq!(saved.pending_icon_cleanup[0].path, icon_path);
+        assert!(saved.pending_icon_cleanup[0].last_error.is_some());
+        assert!(saved.homes[0].path.is_dir());
+        assert!(icon_path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_host_with_icon_cleanup_pending_can_be_retired_after_discard() {
+        use tauri::Manager;
+
+        let data = ScratchDir::new("pending-icon-host-retire");
+        let host = remote_host("host-cleanup", "original-machine -S none");
+        let mut cfg = Config {
+            hosts: vec![Host::local(), host.clone()],
+            ..Default::default()
+        };
+        let item = crate::config::PendingIconCleanup::new(&host, "/fixture/icons/demo.png".into());
+        item.enqueue(&mut cfg);
+        let app = tauri::test::mock_app();
+        app.manage(host_state(&data, cfg, crate::remote::testing::idle()));
+        let state = app.state::<AppState>();
+
+        assert!(
+            update_host_record(&state, &host.id, host_input("Host", "replacement-machine"))
+                .await
+                .unwrap_err()
+                .contains("移除清理记录")
+        );
+        assert!(delete_host_record(&state, &host.id)
+            .await
+            .unwrap_err()
+            .contains("移除清理记录"));
+        update_host_record(&state, &host.id, host_input("Host", "original-machine"))
+            .await
+            .unwrap();
+        let repaired = crate::config::load_config(&state.config_path).unwrap();
+        let pending = &repaired.pending_icon_cleanup[0];
+        assert_eq!(pending.ssh_target.as_deref(), Some("original-machine"));
+        assert_eq!(pending.id, item.id);
+
+        crate::icons::discard_pending_icon_cleanup(app.state::<AppState>(), item.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            update_host_record(&state, &host.id, host_input("Host", "replacement-machine"))
+                .await
+                .unwrap()
+                .ssh_target,
+            "replacement-machine"
+        );
+        delete_host_record(&state, &host.id).await.unwrap();
+        let saved = crate::config::load_config(&state.config_path).unwrap();
+        assert_eq!(saved.hosts.len(), 1);
+        assert!(saved.pending_icon_cleanup.is_empty());
     }
 
     #[test]
@@ -4408,6 +4543,76 @@ mod tests {
         assert!(updated.builtin, "编辑不该丢掉内置标记");
         assert!(updated.ssh_target.is_empty(), "本机不经过 ssh");
         assert_eq!(updated.display_name, "这台 Mac");
+    }
+
+    #[test]
+    fn host_form_commands_validate_the_ssh_target_and_keep_an_accepted_port() {
+        let data = ScratchDir::new("host-target-options");
+        let state = host_state(&data, Config::default(), crate::remote::testing::idle());
+        let error = create_host_record(&state, host_input("A", "lab -S none")).unwrap_err();
+        assert!(error.contains("SSH 目标"), "{error}");
+
+        let host = create_host_record(&state, host_input("A", "lab")).unwrap();
+        let error = block_on(update_host_record(
+            &state,
+            &host.id,
+            host_input("B", "lab -o ControlPersist=no"),
+        ))
+        .unwrap_err();
+        assert!(error.contains("-p 2222"), "{error}");
+        assert_eq!(state.config.lock().unwrap().hosts[1].display_name, "A");
+
+        let updated = block_on(update_host_record(
+            &state,
+            &host.id,
+            host_input("B", "  dev@lab -p 2222  "),
+        ))
+        .unwrap();
+        assert_eq!(updated.ssh_target, "dev@lab -p 2222");
+    }
+
+    #[test]
+    fn a_saved_host_with_resources_can_remove_multiplex_options_without_retargeting() {
+        let data = ScratchDir::new("host-target-repair");
+        let host = remote_host("host-old", "dev@fixture.invalid -p 2222 -M -S none");
+        let mut cfg = Config::default();
+        cfg.hosts.push(host.clone());
+        cfg.homes.push(DshHome {
+            id: "home-old".into(),
+            name: "A".into(),
+            path: "/home/dev/.dsh".into(),
+            host_id: host.id.clone(),
+        });
+        let transport = crate::remote::testing::FakeTransport::new();
+        let state = host_state(&data, cfg, transport.clone());
+
+        let error = block_on(test_host_connection_for(&state, &host.id)).unwrap_err();
+        assert!(error.contains("SSH 目标"), "{error}");
+        assert!(transport.calls().is_empty());
+
+        for target in [
+            "other@fixture.invalid -p 2222",
+            "dev@fixture.invalid -p 2223",
+            "dev@fixture.invalid",
+        ] {
+            let error = block_on(update_host_record(
+                &state,
+                &host.id,
+                host_input("A", target),
+            ))
+            .unwrap_err();
+            assert!(error.contains("已有资源"), "{error}");
+        }
+
+        let updated = block_on(update_host_record(
+            &state,
+            &host.id,
+            host_input("A", "-p 2222 dev@fixture.invalid"),
+        ))
+        .unwrap();
+        assert_eq!(updated.id, host.id);
+        assert_eq!(updated.ssh_target, "-p 2222 dev@fixture.invalid");
+        assert_eq!(state.config.lock().unwrap().homes[0].host_id, host.id);
     }
 
     #[test]

@@ -239,6 +239,12 @@ pub fn run() {
                     crate::process::watch_remote_instances(&handle).await;
                 });
             }
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    icons::watch_pending_icon_cleanup(&handle).await;
+                });
+            }
 
             if let Some(win) = app.get_webview_window("main") {
                 windows::attach_close_behavior(app.handle(), &win);
@@ -302,6 +308,8 @@ pub fn run() {
             icons::set_instance_icon,
             icons::clear_instance_icon,
             icons::read_instance_icon,
+            icons::list_pending_icon_cleanup,
+            icons::discard_pending_icon_cleanup,
             commands::get_settings,
             commands::update_settings,
             commands::open_instance_terminal,

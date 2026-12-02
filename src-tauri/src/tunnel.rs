@@ -731,7 +731,7 @@ mod tests {
             .answering(FakeAnswer::Done)
             .answering(FakeAnswer::Done);
         let state = app_state(fake.clone());
-        let host = host("host-a", "lab -S /launcher/explicit.sock");
+        let host = host("host-a", "lab");
         let first = instance_url(80);
         let second = instance_url(81);
         reachable_url(&state, &host, &first).await.unwrap();
@@ -760,8 +760,8 @@ mod tests {
             .answering(FakeAnswer::Done)
             .answering(FakeAnswer::Done);
         let state = app_state(fake.clone());
-        let first = host("host-a", "lab-a -S /launcher/shared.sock");
-        let second = host("host-b", "lab-b -S /launcher/shared.sock");
+        let first = host("host-a", "lab-a");
+        let second = host("host-b", "lab-b");
         reachable_url(&state, &first, &instance_url(80))
             .await
             .unwrap();

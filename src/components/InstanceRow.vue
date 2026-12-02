@@ -133,22 +133,24 @@ async function copyAddress() {
 }
 
 const deleteAction = useAction(async () => {
-  await api.deleteInstance(props.inst.id, props.inst.host_id)
+  const warning = await api.deleteInstance(props.inst.id, props.inst.host_id)
   await store.refreshInstances()
-  return true
+  return warning
 })
 
 function confirmDelete() {
   Modal.confirm({
     title: `删除实例「${props.inst.name}」？`,
-    content: `只删除启动器里的这条实例记录：DSH 版本和 DSH_HOME「${homeName.value}」都会保留，磁盘上的数据不动。`,
+    content: `启动器会删除实例记录并清理自定义图标。DSH 版本和数据目录「${homeName.value}」都会保留。`,
     okText: '删除',
     cancelText: '取消',
     okButtonProps: { status: 'danger' },
     onOk: async () => {
-      const ok = await deleteAction.run()
-      if (ok !== true) return
-      Message.success(`已删除实例「${props.inst.name}」`)
+      const warning = await deleteAction.run()
+      if (warning === undefined) return
+      const deleted = `已删除实例「${props.inst.name}」`
+      if (warning) Message.warning(`${deleted}。${warning}`)
+      else Message.success(deleted)
       emit('changed')
     },
   })

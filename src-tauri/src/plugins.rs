@@ -21,7 +21,7 @@ fn http_transport() -> Result<Arc<dyn NativeTransport>, String> {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    crate::proxy::apply(reqwest::Client::builder())
+    crate::proxy::apply(reqwest::Client::builder())?
         .timeout(std::time::Duration::from_secs(30))
         .user_agent("dsh-launcher")
         .build()
@@ -1086,6 +1086,7 @@ mod tests {
                 homes,
                 versions: Vec::new(),
                 instances,
+                pending_icon_cleanup: Vec::new(),
                 settings: Default::default(),
                 hosts,
             }),
@@ -1281,40 +1282,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_adopted_instance_with_a_token_is_still_addressed() {
-        let home = scratch_home("adopted-token");
-        let state = app_state(
-            vec![home_with_path("h1", &home)],
-            vec![instance_of("i1", "h1")],
-        );
-        {
-            let mut running = state.running.lock().await;
-            running.insert(
-                "i1".to_string(),
-                crate::process::RunningInstance {
-                    home_id: "h1".into(),
-                    local_pid: None,
-                    fixed_port: None,
-                    kill: std::sync::Arc::new(tokio::sync::Notify::new()),
-                    profile: "web".to_string(),
-                    url: Some("http://127.0.0.1:1/?token=remembered".to_string()),
-                    adopted: Some(crate::process::Adopted {
-                        pid: 1,
-                        port: 1,
-                        host: "127.0.0.1".to_string(),
-                    }),
-                    remote: None,
-                },
-            );
-        }
-        let err = match write_client(&state, "h1", "web", None).await {
-            Ok(_) => panic!("no instance is reachable in this test"),
-            Err(e) => e,
-        };
-        assert!(
-            !err.contains("接管"),
-            "an adopted instance we hold a token for must be attempted, got: {err}"
-        );
+    async fn an_adopted_instance_authenticates_with_its_remembered_token() {
+        let state = app_state(one_home(), one_instance());
+        let startup_url = "http://127.0.0.1:3080/?token=remembered";
+        put_running(
+            &state,
+            "i1",
+            crate::process::RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
+                kill: Arc::new(tokio::sync::Notify::new()),
+                profile: "web".into(),
+                url: Some(startup_url.into()),
+                adopted: Some(crate::process::Adopted {
+                    pid: 4242,
+                    port: 3080,
+                    host: "127.0.0.1".into(),
+                }),
+                remote: None,
+            },
+        )
+        .await;
+
+        let server = PluginServer::new(COOKIE, Vec::new());
+        write_client_via(&state, server.clone(), "h1", "web", None)
+            .await
+            .expect("有 token 的接管实例应能认证");
+        assert_eq!(server.minted(), [startup_url]);
     }
 
     #[tokio::test]

@@ -139,7 +139,7 @@ fn current_version() -> Result<semver::Version, String> {
 }
 
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    crate::proxy::apply(reqwest::Client::builder())
+    crate::proxy::apply(reqwest::Client::builder())?
         .timeout(timeout)
         .user_agent("dsh-launcher")
         .build()

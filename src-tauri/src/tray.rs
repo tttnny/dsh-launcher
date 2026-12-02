@@ -730,6 +730,7 @@ mod tests {
             homes: Vec::new(),
             versions: Vec::new(),
             instances,
+            pending_icon_cleanup: Vec::new(),
             settings: Default::default(),
             hosts: vec![Host::local(), server_host()],
         }

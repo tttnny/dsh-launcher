@@ -46,8 +46,9 @@ function persist() {
 
 async function flushSave() {
   const snapshot = { ...store.settings }
+  const { proxy_status: _proxyStatus, ...editable } = snapshot
   try {
-    const saved = await api.updateSettings(snapshot)
+    const saved = await api.updateSettings(editable)
     if (JSON.stringify({ ...store.settings }) === JSON.stringify(snapshot)) {
       store.settings = saved
     }
@@ -526,6 +527,16 @@ onUnmounted(() => {
           </div>
 
           <div class="proxy-body">
+            <div
+              v-if="
+                store.settings.proxy_enabled &&
+                store.settings.proxy_status.state === 'invalid'
+              "
+              class="error-text"
+              role="alert"
+            >
+              {{ store.settings.proxy_status.message }}
+            </div>
             <div class="proxy-grid">
               <label class="proxy-field proxy-field--grow">
                 <span class="field-label">代理地址</span>

@@ -19,6 +19,7 @@ pub const STATUS_EVENT: &str = "instance://status";
 #[derive(Default)]
 pub(crate) struct Lifecycle {
     gate: Mutex<()>,
+    pub(crate) icon_files: Mutex<()>,
     observations: std::sync::Mutex<HashMap<String, Weak<()>>>,
     local_adoptions: std::sync::Mutex<HashMap<String, u64>>,
     shutdown_started: AtomicBool,
@@ -709,7 +710,7 @@ fn url_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"dsh web: (https?://[^\s]+)").unwrap())
 }
 
-fn port_of_url(url: &str) -> Option<u16> {
+pub(crate) fn port_of_url(url: &str) -> Option<u16> {
     reqwest::Url::parse(url.trim()).ok()?.port()
 }
 
@@ -1310,7 +1311,7 @@ fn token_of(url: &str) -> Option<String> {
         .map(|(_, value)| value.to_string())
 }
 
-fn url_in(line: &str) -> Option<String> {
+pub(crate) fn url_in(line: &str) -> Option<String> {
     url_re().captures(line).map(|cap| cap[1].to_string())
 }
 
@@ -2394,8 +2395,14 @@ fn remote_parts(
     host: &Host,
     launcher_data_dir: &Path,
 ) -> Result<(crate::ssh::RemoteHost, PathBuf), String> {
-    let run_host = crate::ssh::RemoteHost::of(host, launcher_data_dir)
-        .map_err(|_| format!("「{}」是本机，它上面没有远端进程", host.display_name))?;
+    if host.builtin {
+        return Err(format!(
+            "「{}」是本机，它上面没有远端进程",
+            host.display_name
+        ));
+    }
+    let run_host =
+        crate::ssh::RemoteHost::of(host, launcher_data_dir).map_err(|error| error.message)?;
     let data_dir = host.data_dir(launcher_data_dir)?;
     Ok((run_host, data_dir))
 }
@@ -4791,6 +4798,7 @@ mod tests {
                 homes,
                 versions: Vec::new(),
                 instances,
+                pending_icon_cleanup: Vec::new(),
                 settings: Default::default(),
                 hosts: vec![crate::config::Host::local()],
             }),
@@ -4884,6 +4892,7 @@ mod tests {
                 homes: vec![remote_home(&host.id)],
                 versions: vec![remote_version(&host.id)],
                 instances: vec![instance],
+                pending_icon_cleanup: Vec::new(),
                 settings: crate::config::LauncherSettings {
                     proxy_enabled: true,
                     proxy_apply_dsh: true,

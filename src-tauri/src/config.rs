@@ -300,6 +300,16 @@ impl Default for LauncherSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingIconCleanup {
+    pub id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub ssh_target: Option<String>,
+    pub path: PathBuf,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub homes: Vec<DshHome>,
@@ -307,6 +317,8 @@ pub struct Config {
     pub versions: Vec<DshVersion>,
     #[serde(default)]
     pub instances: Vec<DshInstance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_icon_cleanup: Vec<PendingIconCleanup>,
     #[serde(default)]
     pub settings: LauncherSettings,
     #[serde(default)]
@@ -319,6 +331,7 @@ impl Default for Config {
             homes: Vec::new(),
             versions: Vec::new(),
             instances: Vec::new(),
+            pending_icon_cleanup: Vec::new(),
             settings: LauncherSettings::default(),
             hosts: vec![Host::local()],
         }
