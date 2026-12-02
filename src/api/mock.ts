@@ -366,31 +366,31 @@ const MOCK_TOOLS: Record<
   },
 }
 
-function mockRuntimeStatus(hostId: string = LOCAL_HOST_ID): RuntimeStatus {
-  const tools = MOCK_TOOLS[hostId]
+function toolSample(hostId: string) {
+  if (!Object.prototype.hasOwnProperty.call(MOCK_TOOLS, hostId)) {
+    throw new Error('无模拟探测样本')
+  }
+  return MOCK_TOOLS[hostId]
+}
+
+function mockRuntimeStatus(
+  hostId: string,
+  tools = toolSample(hostId),
+): RuntimeStatus {
   const overrides = mockOverridesOf(hostId)
   const tool = (
     name: 'node' | 'pnpm',
     fallbackSource: ToolSource,
   ): ToolStatus => {
-    const base = tools?.[name]
+    const base = tools[name]
     const manual = overrides[name]
     if (manual) {
       return {
         installed: true,
-        version: base?.version ?? null,
+        version: base.version,
         path: manual,
         source: 'manual',
         manual_path: manual,
-      }
-    }
-    if (!base) {
-      return {
-        installed: false,
-        version: null,
-        path: null,
-        source: null,
-        manual_path: null,
       }
     }
     return {
@@ -401,12 +401,12 @@ function mockRuntimeStatus(hostId: string = LOCAL_HOST_ID): RuntimeStatus {
       manual_path: null,
     }
   }
-  const remote = hostId !== LOCAL_HOST_ID && !!tools
+  const remote = hostId !== LOCAL_HOST_ID
   return {
     host_id: hostId,
     node: tool('node', 'system'),
     pnpm: tool('pnpm', remote ? 'fallback' : 'system'),
-    managers: tools?.managers ?? [],
+    managers: tools.managers,
     node_below_recommended: false,
     requirements: remote
       ? {
@@ -1149,8 +1149,9 @@ export async function mockCall<T>(
       if (tool !== 'node' && tool !== 'pnpm') fail('工具名必须是 node 或 pnpm')
       const path = typeof args?.path === 'string' ? args.path.trim() : ''
       const hostId = hostIdArg(cmd, args)
+      const tools = toolSample(hostId)
       mockOverridesOf(hostId)[tool] = path || undefined
-      return mockRuntimeStatus(hostId) as T
+      return mockRuntimeStatus(hostId, tools) as T
     }
     case 'list_tasks': {
       return [...mockTasks.values()]
@@ -1581,7 +1582,7 @@ export async function mockCall<T>(
     case 'open_launcher_directory':
     case 'open_launcher_log':
     case 'open_instance_log':
-      return LOCAL_DATA_DIR as T
+      fail('仅桌面支持')
     case 'open_instance_directory': {
       const inst = db.instances.find((i) => i.id === String(args?.instanceId))
       const home = db.homes.find((h) => h.id === inst?.home_id)
