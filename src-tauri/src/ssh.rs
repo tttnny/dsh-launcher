@@ -156,20 +156,65 @@ pub struct PortForward {
     pub remote_port: u16,
 }
 
+pub(crate) const FORWARD_BIND_HOST: &str = "127.0.0.1";
+
 pub fn forward_spec(forward: &PortForward) -> String {
     format!(
-        "127.0.0.1:{}:{}:{}",
+        "{FORWARD_BIND_HOST}:{}:{}:{}",
         forward.local_port, forward.remote_host, forward.remote_port
     )
 }
 
-fn control_command(action: &str, forward: Option<&PortForward>) -> Vec<String> {
-    let mut argv = vec!["-O".to_string(), action.to_string()];
+fn control_argv(socket: &Path, action: &str, forward: Option<&PortForward>) -> Vec<String> {
+    // User SSH configuration is loaded when bringing up the master. The control
+    // client needs only its socket, and must not load any additional forwards.
+    let mut argv = vec![
+        "-F".to_string(),
+        "/dev/null".to_string(),
+        "-S".to_string(),
+        socket.to_string_lossy().into_owned(),
+        "-O".to_string(),
+        action.to_string(),
+    ];
     if let Some(forward) = forward {
         argv.push("-L".to_string());
         argv.push(forward_spec(forward));
     }
+    argv.push("localhost".to_string());
     argv
+}
+
+#[derive(Clone, Debug)]
+pub enum ForwardError {
+    Connect(HostError),
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+impl ForwardError {
+    pub(crate) fn from_control_output(output: RemoteOutput) -> Result<(), Self> {
+        if output.status == 0 {
+            return Ok(());
+        }
+        let detail = stderr_tail(&crate::applog::redact_urls(&output.stderr));
+        // This line is the mux master's explicit rejection of the requested listener.
+        // The trailing "master forward request failed" can also follow a lost reply.
+        if output.status == SSH_FAILURE_STATUS
+            && output.stderr.lines().any(|line| {
+                line.trim()
+                    == "mux_client_forward: forwarding request failed: Port forwarding failed"
+            })
+        {
+            return Err(Self::Rejected(detail));
+        }
+        if detail.is_empty() {
+            return Err(Self::Unconfirmed(format!(
+                "ssh 控制命令退出（状态 {}），未返回说明",
+                output.status
+            )));
+        }
+        Err(Self::Unconfirmed(detail))
+    }
 }
 
 pub trait HostTransport: Send + Sync {
@@ -236,7 +281,7 @@ pub trait HostTransport: Send + Sync {
         &'a self,
         host: &'a RemoteHost,
         forward: PortForward,
-    ) -> HostFuture<'a, Result<(), HostError>>;
+    ) -> HostFuture<'a, Result<(), ForwardError>>;
 
     fn close_forward<'a>(
         &'a self,
@@ -273,8 +318,20 @@ impl SshTransport {
             })?;
         }
         let argv = ssh_argv(&host.target, &host.socket, command);
+        let output = Self::ssh_output(&argv, &host.target, timeout).await?;
+        if output.status == SSH_FAILURE_STATUS {
+            return Err(ssh_failure(&host.target, &output.stderr));
+        }
+        Ok(output)
+    }
+
+    async fn ssh_output(
+        argv: &[String],
+        target: &str,
+        timeout: Duration,
+    ) -> Result<RemoteOutput, HostError> {
         let mut cmd = tokio::process::Command::new(SSH_BIN);
-        cmd.args(&argv);
+        cmd.args(argv);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -285,8 +342,7 @@ impl SshTransport {
             Ok(Err(e)) => return Err(HostError::unreachable(format!("无法启动 {SSH_BIN}：{e}"))),
             Err(_) => {
                 return Err(HostError::timeout(format!(
-                    "ssh {} 在 {} 秒内没有返回",
-                    host.target,
+                    "ssh {target} 在 {} 秒内没有返回",
                     timeout.as_secs()
                 )))
             }
@@ -294,9 +350,6 @@ impl SshTransport {
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let status = output.status.code().unwrap_or(SSH_FAILURE_STATUS);
-        if status == SSH_FAILURE_STATUS {
-            return Err(ssh_failure(&host.target, &stderr));
-        }
         Ok(RemoteOutput {
             status,
             stdout,
@@ -309,24 +362,27 @@ impl SshTransport {
         self.dial(host, &command, call.timeout).await
     }
 
-    async fn forward(
+    async fn control(
         &self,
         host: &RemoteHost,
         action: &str,
-        forward: &PortForward,
-    ) -> Result<(), HostError> {
-        if action == "forward" {
-            self.script(host, RemoteCall::new(crate::remote::hello_script()))
-                .await?;
-        }
-        let command = control_command(action, Some(forward));
-        self.dial(host, &command, CONTROL_TIMEOUT).await.map(|_| ())
+        forward: Option<&PortForward>,
+    ) -> Result<RemoteOutput, HostError> {
+        let argv = control_argv(&host.socket, action, forward);
+        Self::ssh_output(&argv, "控制命令", CONTROL_TIMEOUT).await
     }
 
-    async fn end_connection(&self, host: &RemoteHost) -> Result<(), HostError> {
-        self.dial(host, &control_command("exit", None), CONTROL_TIMEOUT)
-            .await
-            .map(|_| ())
+    async fn finish_control(
+        &self,
+        host: &RemoteHost,
+        action: &str,
+        forward: Option<&PortForward>,
+    ) -> Result<(), HostError> {
+        let output = self.control(host, action, forward).await?;
+        if output.status != 0 {
+            return Err(ssh_failure(&host.target, &output.stderr));
+        }
+        Ok(())
     }
 }
 
@@ -420,8 +476,17 @@ impl HostTransport for SshTransport {
         &'a self,
         host: &'a RemoteHost,
         forward: PortForward,
-    ) -> HostFuture<'a, Result<(), HostError>> {
-        Box::pin(async move { self.forward(host, "forward", &forward).await })
+    ) -> HostFuture<'a, Result<(), ForwardError>> {
+        Box::pin(async move {
+            self.script(host, RemoteCall::new(crate::remote::hello_script()))
+                .await
+                .map_err(ForwardError::Connect)?;
+            let output = self
+                .control(host, "forward", Some(&forward))
+                .await
+                .map_err(|error| ForwardError::Unconfirmed(error.to_string()))?;
+            ForwardError::from_control_output(output)
+        })
     }
 
     fn close_forward<'a>(
@@ -429,14 +494,14 @@ impl HostTransport for SshTransport {
         host: &'a RemoteHost,
         forward: PortForward,
     ) -> HostFuture<'a, Result<(), HostError>> {
-        Box::pin(async move { self.forward(host, "cancel", &forward).await })
+        Box::pin(async move { self.finish_control(host, "cancel", Some(&forward)).await })
     }
 
     fn close_connection<'a>(
         &'a self,
         host: &'a RemoteHost,
     ) -> HostFuture<'a, Result<(), HostError>> {
-        Box::pin(async move { self.end_connection(host).await })
+        Box::pin(async move { self.finish_control(host, "exit", None).await })
     }
 }
 
@@ -519,7 +584,7 @@ pub fn ssh_failure(target: &str, stderr: &str) -> HostError {
         return HostError::unreachable(message);
     }
     let kind = ssh_failure_kind(stderr);
-    let tail = stderr_tail(stderr);
+    let tail = stderr_tail(&crate::applog::redact_urls(stderr));
     let silent = tail.is_empty();
     let said = if silent {
         "ssh 没有说明原因".to_string()
@@ -977,21 +1042,67 @@ mod tests {
     }
 
     #[test]
-    fn control_requests_carry_the_forward_spec_only_when_they_need_one() {
+    fn ssh_control_requests_use_only_the_launchers_socket_and_requested_forward() {
+        let socket = Path::new("/launcher/ssh/own socket");
         let forward = PortForward {
             local_port: 3080,
             remote_host: "127.0.0.1".into(),
             remote_port: 3080,
         };
-        assert_eq!(
-            control_command("forward", Some(&forward)),
-            vec!["-O", "forward", "-L", "127.0.0.1:3080:127.0.0.1:3080"]
-        );
-        assert_eq!(
-            control_command("cancel", Some(&forward)),
-            vec!["-O", "cancel", "-L", "127.0.0.1:3080:127.0.0.1:3080"]
-        );
-        assert_eq!(control_command("exit", None), vec!["-O", "exit"]);
+        for (action, forwarding) in [
+            ("forward", Some(&forward)),
+            ("cancel", Some(&forward)),
+            ("exit", None),
+        ] {
+            let argv = control_argv(socket, action, forwarding);
+            assert_eq!(
+                &argv[..6],
+                [
+                    "-F",
+                    "/dev/null",
+                    "-S",
+                    "/launcher/ssh/own socket",
+                    "-O",
+                    action
+                ]
+            );
+            let output = std::process::Command::new(SSH_BIN)
+                .arg("-G")
+                .args(&argv)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let config = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                config
+                    .lines()
+                    .any(|line| line == "controlpath /launcher/ssh/own socket"),
+                "{config}"
+            );
+            let forwards: Vec<_> = config
+                .lines()
+                .filter(|line| {
+                    ["localforward ", "remoteforward ", "dynamicforward "]
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix))
+                })
+                .collect();
+            assert_eq!(
+                forwards.len(),
+                usize::from(forwarding.is_some()),
+                "{config}"
+            );
+            if let Some(line) = forwards.first() {
+                assert!(
+                    line.starts_with("localforward ") && line.contains("127.0.0.1"),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]

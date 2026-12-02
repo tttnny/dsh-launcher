@@ -2891,7 +2891,7 @@ pub fn decode_profile_packages(out: &RemoteOutput) -> Result<RemoteProfilePackag
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use crate::ssh::{HostFuture, PortForward};
+    use crate::ssh::{ForwardError, HostFuture, PortForward};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -3334,15 +3334,36 @@ pub(crate) mod testing {
             &'a self,
             host: &'a RemoteHost,
             forward: PortForward,
-        ) -> HostFuture<'a, Result<(), HostError>> {
+        ) -> HostFuture<'a, Result<(), ForwardError>> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push(FakeCall::OpenForward {
                     host: host.clone(),
                     forward,
                 });
-                match self.answer()? {
+                let mut answer = self.next().map_err(ForwardError::Connect)?;
+                if let FakeAnswer::Paused {
+                    entered,
+                    release,
+                    answer: deferred,
+                } = answer
+                {
+                    entered.notify_one();
+                    release.notified().await;
+                    answer = *deferred;
+                }
+                match answer {
                     FakeAnswer::Done => Ok(()),
-                    other => Err(wrong_shape(&other)),
+                    FakeAnswer::Fail(error) => Err(ForwardError::Connect(error)),
+                    FakeAnswer::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    } => ForwardError::from_control_output(RemoteOutput {
+                        status,
+                        stdout,
+                        stderr,
+                    }),
+                    other => Err(ForwardError::Connect(wrong_shape(&other))),
                 }
             })
         }
