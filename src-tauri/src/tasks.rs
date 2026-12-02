@@ -1,4 +1,4 @@
-use crate::config::{new_id, DshHome, DshInstance, DshVersion, Host};
+use crate::config::{new_id, Config, DshHome, DshInstance, DshVersion, Host};
 use crate::AppState;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -52,6 +52,8 @@ pub struct TaskInfo {
     pub reserved_home_path: Option<std::path::PathBuf>,
     #[serde(skip)]
     install_worker_active: bool,
+    #[serde(skip)]
+    instance_setup: Arc<Mutex<()>>,
     pub logs: Vec<String>,
     #[serde(skip)]
     pub child: Option<Arc<Mutex<Option<tokio::process::Child>>>>,
@@ -118,7 +120,7 @@ pub async fn start_install_version_task(
     host_id: Option<String>,
 ) -> Result<String, String> {
     let v = version.trim().to_string();
-    start_create_instance_task(app, state, v.clone(), v, None, true, host_id).await
+    start_create_instance_task(app, state, v.clone(), v, host_id).await
 }
 
 async fn start_create_instance_task<R: tauri::Runtime>(
@@ -126,8 +128,6 @@ async fn start_create_instance_task<R: tauri::Runtime>(
     state: State<'_, AppState>,
     name: String,
     version: String,
-    home_id: Option<String>,
-    dedicated: bool,
     host_id: Option<String>,
 ) -> Result<String, String> {
     let name = name.trim().to_string();
@@ -152,18 +152,7 @@ async fn start_create_instance_task<R: tauri::Runtime>(
         {
             return Err("同名实例已存在".to_string());
         }
-        let home_path = match home_id.as_deref() {
-            Some(id) => Some(
-                cfg.homes
-                    .iter()
-                    .find(|home| home.id == id && home.host_id == host.id)
-                    .ok_or_else(|| "DSH_HOME 不存在".to_string())?
-                    .path
-                    .clone(),
-            ),
-            None if dedicated => Some(host.dedicated_home_path(&state.data_dir, &name)?),
-            None => None,
-        };
+        let home_path = host.dedicated_home_path(&state.data_dir, &name)?;
         (host, home_path)
     };
     let task_label = if name == version {
@@ -174,6 +163,7 @@ async fn start_create_instance_task<R: tauri::Runtime>(
 
     let task_id = {
         let mut tasks = state.tasks.lock().await;
+        let mut instance_setup = None;
         for task in tasks
             .values()
             .filter(|task| task.holds_install_slot() && task.host_id == host.id)
@@ -186,11 +176,14 @@ async fn start_create_instance_task<R: tauri::Runtime>(
             if task.instance_name.as_deref() == Some(name.as_str()) {
                 return Err("同名实例的下载任务已在进行中".to_string());
             }
-            if let (Some(a), Some(b)) = (&task.reserved_home_path, &reserved_home_path) {
-                if host.paths_equal(a, b) {
-                    return Err("该 DSH_HOME 已被其他安装任务占用".to_string());
-                }
+            if task
+                .reserved_home_path
+                .as_ref()
+                .is_some_and(|path| host.paths_equal(path, &reserved_home_path))
+            {
+                return Err("该 DSH_HOME 已被其他安装任务占用".to_string());
             }
+            instance_setup.get_or_insert_with(|| task.instance_setup.clone());
         }
         let task = TaskInfo {
             id: new_id("t"),
@@ -204,8 +197,9 @@ async fn start_create_instance_task<R: tauri::Runtime>(
             message: None,
             instance_id: None,
             instance_name: Some(name.clone()),
-            reserved_home_path,
+            reserved_home_path: Some(reserved_home_path),
             install_worker_active: true,
+            instance_setup: instance_setup.unwrap_or_default(),
             logs: Vec::new(),
             child: None,
             remote: None,
@@ -221,7 +215,6 @@ async fn start_create_instance_task<R: tauri::Runtime>(
     let worker_host = host.clone();
     let worker_name = name.clone();
     let worker_version = version.clone();
-    let worker_home_id = home_id.clone();
     tauri::async_runtime::spawn(async move {
         let state = worker_app.state::<AppState>();
         run_create_instance_task(
@@ -231,7 +224,6 @@ async fn start_create_instance_task<R: tauri::Runtime>(
                 task_id: &worker_task_id,
                 name: &worker_name,
                 version: &worker_version,
-                home_id: &worker_home_id,
                 reserved_home_path: None,
                 host: &worker_host,
             },
@@ -412,7 +404,6 @@ struct InstallRequest<'a> {
     task_id: &'a str,
     name: &'a str,
     version: &'a str,
-    home_id: &'a Option<String>,
     reserved_home_path: Option<&'a Path>,
     host: &'a Host,
 }
@@ -457,7 +448,6 @@ async fn do_create_instance<R: tauri::Runtime>(
         task_id,
         name,
         version,
-        home_id,
         reserved_home_path,
         host,
     } = *request;
@@ -479,54 +469,48 @@ async fn do_create_instance<R: tauri::Runtime>(
         }
     };
 
-    if !task_is_running(state, task_id).await {
-        return Err("任务已取消".to_string());
+    let instance_setup = state
+        .tasks
+        .lock()
+        .await
+        .get(task_id)
+        .filter(|task| task.state == TaskState::Running)
+        .map(|task| task.instance_setup.clone())
+        .ok_or_else(|| "任务已取消".to_string())?;
+    let _setup = instance_setup.lock().await;
+    if let Some(id) = commit_installed_instance(
+        state,
+        request,
+        &version_record,
+        version_record_was_registered,
+        None,
+    )
+    .await?
+    {
+        return Ok(id);
     }
 
-    let home = match home_id {
-        Some(hid) => state
-            .config
-            .lock()
-            .unwrap()
-            .homes
-            .iter()
-            .find(|h| h.id == *hid && h.host_id == host.id)
-            .cloned()
-            .ok_or_else(|| "DSH_HOME 不存在".to_string())?,
-        None => {
-            let path = reserved_home_path
-                .ok_or_else(|| "缺少专属 DSH_HOME 路径".to_string())?
-                .to_string_lossy()
-                .to_string();
-            let path = if host.builtin {
-                let path = crate::config::normalize_dir_path(&path)?;
-                std::fs::create_dir_all(&path).map_err(|e| format!("创建目录失败: {e}"))?;
-                path
-            } else {
-                let target =
-                    crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
-                let resolved =
-                    crate::remote::ensure_home_path(&*state.host_transport, &target, &path)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                PathBuf::from(resolved)
-            };
-            DshHome {
-                id: new_id("h"),
-                name: name.to_string(),
-                path,
-                host_id: host.id.clone(),
-            }
-        }
+    let path = reserved_home_path
+        .ok_or_else(|| "缺少专属 DSH_HOME 路径".to_string())?
+        .to_string_lossy();
+    let path = if host.builtin {
+        let path = crate::config::normalize_dir_path(&path)?;
+        std::fs::create_dir_all(&path).map_err(|e| format!("创建目录失败: {e}"))?;
+        path
+    } else {
+        let target = crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
+        let resolved = crate::remote::ensure_home_path(&*state.host_transport, &target, &path)
+            .await
+            .map_err(|e| e.to_string())?;
+        PathBuf::from(resolved)
     };
 
     if !task_is_running(state, task_id).await {
         return Err("任务已取消".to_string());
     }
-    if home_id.is_none() && host.builtin {
-        ensure_web_profile_template(app, state, task_id, &home.path, &version_record).await?;
-    }
-    if !host.builtin {
+    if host.builtin {
+        ensure_web_profile_template(app, state, task_id, &path, &version_record).await?;
+    } else {
         push_task_log(
             app,
             state,
@@ -534,25 +518,80 @@ async fn do_create_instance<R: tauri::Runtime>(
             &format!("正在「{}」上生成 web profile 模板…", host.display_name),
         )
         .await;
-        crate::process::ensure_remote_web_profile_template(
-            state,
-            host,
-            &version_record,
-            &home.path,
-        )
-        .await?;
+        crate::process::ensure_remote_web_profile_template(state, host, &version_record, &path)
+            .await?;
     }
 
+    let home = DshHome {
+        id: new_id("h"),
+        name: name.to_string(),
+        path,
+        host_id: host.id.clone(),
+    };
+    commit_installed_instance(
+        state,
+        request,
+        &version_record,
+        version_record_was_registered,
+        Some(home),
+    )
+    .await?
+    .ok_or_else(|| "缺少 DSH_HOME".to_string())
+}
+
+fn latest_instance<'a>(cfg: &'a Config, host_id: &str) -> Option<&'a DshInstance> {
+    cfg.instances
+        .iter()
+        .filter(|i| {
+            i.host_id == host_id
+                && cfg
+                    .homes
+                    .iter()
+                    .any(|h| h.id == i.home_id && h.host_id == host_id)
+        })
+        .filter_map(|instance| {
+            let version = cfg
+                .versions
+                .iter()
+                .find(|v| v.id == instance.version_id && v.host_id == host_id)?;
+            let precedence = semver::Version::parse(&version.version).ok();
+            Some((precedence, instance))
+        })
+        .max_by(|(a, _), (b, _)| match (a, b) {
+            (Some(a), Some(b)) => a.cmp_precedence(b),
+            _ => a.cmp(b),
+        })
+        .map(|(_, instance)| instance)
+}
+
+async fn commit_installed_instance(
+    state: &AppState,
+    request: &InstallRequest<'_>,
+    version_record: &DshVersion,
+    version_record_was_registered: bool,
+    dedicated_home: Option<DshHome>,
+) -> Result<Option<String>, String> {
+    let InstallRequest {
+        task_id,
+        name,
+        host,
+        ..
+    } = *request;
     let mut tasks = state.tasks.lock().await;
     let task = tasks
         .get_mut(task_id)
         .filter(|task| task.state == TaskState::Running)
         .ok_or_else(|| "任务已取消".to_string())?;
-    let inst = crate::commands::commit_config(state, |cfg| {
-        let current_host = crate::config::resolve_host(cfg, Some(&host.id))?;
-        if !current_host.same_connection_settings(host) {
-            return Err("安装期间主机连接设置已更改，请重试".to_string());
-        }
+    let mut cfg = state.config.lock().unwrap();
+    let current_host = crate::config::resolve_host(&cfg, Some(&host.id))?;
+    if !current_host.same_connection_settings(host) {
+        return Err("安装期间主机连接设置已更改，请重试".to_string());
+    }
+    let previous = latest_instance(&cfg, &host.id).cloned();
+    if previous.is_none() && dedicated_home.is_none() {
+        return Ok(None);
+    }
+    let id = crate::config::commit(&state.config_path, &mut cfg, |cfg| {
         if cfg
             .instances
             .iter()
@@ -560,16 +599,10 @@ async fn do_create_instance<R: tauri::Runtime>(
         {
             return Err("同名实例已存在".to_string());
         }
-        let home_id = match home_id {
-            Some(id) => cfg
-                .homes
-                .iter()
-                .find(|h| {
-                    h.id == *id && h.host_id == host.id && host.paths_equal(&h.path, &home.path)
-                })
-                .map(|h| h.id.clone())
-                .ok_or_else(|| "DSH_HOME 已更改，请重试".to_string())?,
+        let home_id = match &previous {
+            Some(instance) => instance.home_id.clone(),
             None => {
+                let home = dedicated_home.ok_or_else(|| "缺少专属 DSH_HOME".to_string())?;
                 if let Some(existing) = cfg
                     .homes
                     .iter()
@@ -605,16 +638,17 @@ async fn do_create_instance<R: tauri::Runtime>(
             home_id,
             host_id: version_record.host_id.clone(),
             env_overrides: Default::default(),
-            default_profile: None,
-            last_profile: None,
+            default_profile: previous.as_ref().and_then(|i| i.default_profile.clone()),
+            last_profile: previous.as_ref().and_then(|i| i.last_profile.clone()),
             icon: None,
-            port: None,
+            port: previous.and_then(|i| i.port),
         };
-        cfg.instances.push(inst.clone());
-        Ok(inst)
+        let id = inst.id.clone();
+        cfg.instances.push(inst);
+        Ok(id)
     })?;
-    task.instance_id = Some(inst.id.clone());
-    Ok(inst.id)
+    task.instance_id = Some(id.clone());
+    Ok(Some(id))
 }
 
 async fn ensure_web_profile_template<R: tauri::Runtime>(
@@ -834,7 +868,7 @@ async fn install_version_streamed<R: tauri::Runtime>(
 
     let layout = install_layout(host, &state.data_dir, version)?;
     let listing =
-        crate::commands::run_npm_view(state, "versions", layout.registry.as_deref()).await?;
+        crate::commands::run_npm_view(state, &["versions"], layout.registry.as_deref()).await?;
     if !crate::commands::npm_version_list(&listing)?
         .iter()
         .any(|published| published == version)
@@ -2817,6 +2851,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
                 instance_name: None,
                 reserved_home_path: None,
                 install_worker_active: true,
+                instance_setup: Default::default(),
                 logs: Vec::new(),
                 child: None,
                 remote: None,
@@ -2849,6 +2884,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
                         instance_name: None,
                         reserved_home_path: None,
                         install_worker_active: true,
+                        instance_setup: Default::default(),
                         logs: (0..MAX_LOG_LINES)
                             .map(|line| format!("第 {line} 行"))
                             .collect(),
@@ -2892,6 +2928,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
                     instance_name: None,
                     reserved_home_path: None,
                     install_worker_active: true,
+                    instance_setup: Default::default(),
                     logs: vec!["正在下载".to_string(), "正在解包".to_string()],
                     child: None,
                     remote: None,
@@ -3572,6 +3609,89 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
     }
 
     #[tokio::test]
+    async fn installing_a_version_reuses_the_latest_instance_on_that_host() {
+        let fake = FakeTransport::new();
+        answer_install_start(&fake);
+        fake.answering(FakeAnswer::stdout(
+            crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
+        ))
+        .answering(FakeAnswer::failed(2, "没有模块清单"))
+        .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
+        let (state, root, host) = state_for_install(fake, "inherit-settings");
+        let new_version = "0.1.0-rc.6";
+        {
+            let mut cfg = state.config.lock().unwrap();
+            for (id, version, host_id) in [
+                ("previous", "0.1.0-rc.5", host.id.as_str()),
+                ("older", "0.0.9", host.id.as_str()),
+                ("local", "2.0.0", crate::config::LOCAL_HOST_ID),
+            ] {
+                cfg.versions.push(DshVersion {
+                    id: format!("v-{id}"),
+                    version: version.into(),
+                    dir: PathBuf::from(format!("{REMOTE_DATA_DIR}/versions/{version}")),
+                    host_id: host_id.into(),
+                });
+            }
+            for (id, version, host_id, port) in [
+                ("first", "previous", host.id.as_str(), 41232),
+                ("latest", "previous", host.id.as_str(), 41233),
+                ("older", "older", host.id.as_str(), 41234),
+                ("local", "local", crate::config::LOCAL_HOST_ID, 41235),
+            ] {
+                cfg.homes.push(DshHome {
+                    id: format!("h-{id}"),
+                    name: id.into(),
+                    path: PathBuf::from(format!("{REMOTE_DATA_DIR}/homes/{id}")),
+                    host_id: host_id.into(),
+                });
+                cfg.instances.push(DshInstance {
+                    id: format!("i-{id}"),
+                    name: id.into(),
+                    version_id: format!("v-{version}"),
+                    home_id: format!("h-{id}"),
+                    host_id: host_id.into(),
+                    env_overrides: [("EXAMPLE".into(), "value".into())].into(),
+                    default_profile: Some(format!("{id}-default")),
+                    last_profile: Some(format!("{id}-last")),
+                    icon: None,
+                    port: Some(port),
+                });
+            }
+        }
+        let app = install_app(state);
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let id = do_create_instance(
+            app.handle(),
+            &state,
+            &InstallRequest {
+                task_id: "t-1",
+                name: new_version,
+                version: new_version,
+                reserved_home_path: None,
+                host: &host,
+            },
+        )
+        .await
+        .expect("安装后应直接复用已有的 DSH_HOME");
+
+        let cfg = state.config.lock().unwrap();
+        let inst = cfg.instances.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(inst.home_id, "h-latest");
+        assert_eq!(inst.default_profile.as_deref(), Some("latest-default"));
+        assert_eq!(inst.last_profile.as_deref(), Some("latest-last"));
+        assert_eq!(inst.port, Some(41233));
+        assert_eq!(cfg.homes.len(), 4);
+        assert!(inst.env_overrides.is_empty());
+        assert!(cfg
+            .versions
+            .iter()
+            .any(|v| v.id == inst.version_id && v.version == new_version));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_remote_install_task_prepares_the_new_home_on_that_machine() {
         const HOME: &str = "/home/demo/.local/share/dsh-launcher/homes/lab-web";
         let fake = FakeTransport::new().answering(FakeAnswer::stdout(marked(&format!(
@@ -3602,7 +3722,6 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             task.version = "0.2.0-rc.2".to_string();
             task.reserved_home_path = Some(reserved.clone());
         }
-        let home_id: Option<String> = None;
 
         let instance_id = do_create_instance(
             app.handle(),
@@ -3611,7 +3730,6 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 task_id: "t-1",
                 name: "lab-web",
                 version: "0.2.0-rc.2",
-                home_id: &home_id,
                 reserved_home_path: Some(&reserved),
                 host: &host,
             },
@@ -3803,8 +3921,6 @@ printf 'fixture\n' > "$3/node_modules/@deepseek-ai/dsh/lib/bin.js"
                 "0.1.0-rc.6".to_string(),
                 "0.1.0-rc.6".to_string(),
                 None,
-                true,
-                None,
             )
         };
 
@@ -3899,8 +4015,6 @@ printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
             app.state::<AppState>(),
             "0.1.0-rc.6".to_string(),
             "0.1.0-rc.6".to_string(),
-            None,
-            true,
             None,
         )
         .await

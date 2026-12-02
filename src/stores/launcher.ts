@@ -26,6 +26,13 @@ let initRun: Promise<void> | null = null
 let taskRead = 0
 let hostRead = 0
 
+function registrySource(host?: HostWithStatus): string {
+  const registry = host?.registry?.trim() ?? ''
+  return host && !host.builtin && registry
+    ? `remote:${host.id}`
+    : `local:${registry}`
+}
+
 interface LauncherState {
   hosts: HostWithStatus[]
   currentHostId: string
@@ -39,9 +46,11 @@ interface LauncherState {
   settings: LauncherSettings
   statusById: Record<string, InstanceStatus>
   installingVersions: Record<string, TaskInfo>
-  remoteVersionsByHost: Record<string, RemoteVersion[]>
+  registryVersions: Record<string, RemoteVersion[]>
   remoteErrors: Record<string, string>
-  remoteReadsByHost: Record<string, number>
+  registryReads: Record<string, number>
+  githubVersions: RemoteVersion[] | null
+  githubLoading: boolean
   runtime: RuntimeStatus | null
   loaded: boolean
   initErrors: string[]
@@ -73,9 +82,11 @@ export const useLauncherStore = defineStore('launcher', {
     },
     statusById: {},
     installingVersions: {},
-    remoteVersionsByHost: {},
+    registryVersions: {},
     remoteErrors: {},
-    remoteReadsByHost: {},
+    registryReads: {},
+    githubVersions: null,
+    githubLoading: false,
     runtime: null,
     loaded: false,
     initErrors: [],
@@ -91,9 +102,27 @@ export const useLauncherStore = defineStore('launcher', {
     homes: (s) => s.homesByHost[s.currentHostId] ?? [],
     homeError: (s) => s.homeErrors[s.currentHostId] ?? '',
     versionError: (s) => s.versionErrors[s.currentHostId] ?? '',
-    remoteVersions: (s) => s.remoteVersionsByHost[s.currentHostId] ?? [],
-    remoteLoading: (s) => !!s.remoteReadsByHost[s.currentHostId],
-    remoteError: (s) => s.remoteErrors[s.currentHostId] ?? '',
+    currentRegistrySource: (s) =>
+      registrySource(s.hosts.find((host) => host.id === s.currentHostId)),
+    remoteVersions(): RemoteVersion[] {
+      const registry = this.registryVersions[this.currentRegistrySource]
+      if (!registry) return []
+      const published = new Set(registry.map((version) => version.version))
+      return [
+        ...registry,
+        ...(this.githubVersions ?? []).filter(
+          (release) => !published.has(release.version),
+        ),
+      ]
+    },
+    remoteLoading(): boolean {
+      return (
+        !!this.registryReads[this.currentRegistrySource] || this.githubLoading
+      )
+    },
+    remoteError(): string {
+      return this.remoteErrors[this.currentRegistrySource] ?? ''
+    },
     versionById: (s) => (id: string) =>
       Object.values(s.versionsByHost)
         .flat()
@@ -292,10 +321,10 @@ export const useLauncherStore = defineStore('launcher', {
 
     async selectHost(hostId: string) {
       this.currentHostId = hostId
+      void this.refreshRemoteVersions()
       if (!this.versionsByHost[hostId] || !this.homesByHost[hostId]) {
         await this.loadHostResources(hostId)
       }
-      void this.refreshRemoteVersions()
     },
 
     setAllHosts(value: boolean) {
@@ -304,13 +333,14 @@ export const useLauncherStore = defineStore('launcher', {
 
     dropHostCache(hostId: string) {
       delete this.resourceReadsByHost[hostId]
-      delete this.remoteReadsByHost[hostId]
       delete this.homesByHost[hostId]
       delete this.versionsByHost[hostId]
-      delete this.remoteVersionsByHost[hostId]
       delete this.homeErrors[hostId]
       delete this.versionErrors[hostId]
-      delete this.remoteErrors[hostId]
+      const source = `remote:${hostId}`
+      delete this.registryReads[source]
+      delete this.registryVersions[source]
+      delete this.remoteErrors[source]
     },
 
     setHosts(hosts: HostWithStatus[]) {
@@ -400,23 +430,47 @@ export const useLauncherStore = defineStore('launcher', {
 
     async refreshRemoteVersions(force = false) {
       const hostId = this.currentHostId
-      if (!force && this.remoteVersionsByHost[hostId]) return
-      if (this.remoteReadsByHost[hostId]) return
+      const source = this.currentRegistrySource
+      void this.refreshGithubVersions(force)
+      if (!force && this.registryVersions[source]) return
+      if (this.registryReads[source]) return
       const request = ++hostRead
-      this.remoteReadsByHost[hostId] = request
+      const hasHost = !!this.hostById(hostId)
+      const sourceStillMatches = () => {
+        const host = this.hostById(hostId)
+        return host ? registrySource(host) === source : !hasHost
+      }
+      this.registryReads[source] = request
       try {
         const list = await api.fetchAvailableVersions(hostId)
-        if (this.remoteReadsByHost[hostId] !== request) return
-        this.remoteVersionsByHost[hostId] = list
-        delete this.remoteErrors[hostId]
+        if (this.registryReads[source] !== request || !sourceStillMatches())
+          return
+        this.registryVersions[source] = list
+        delete this.remoteErrors[source]
       } catch (e) {
-        if (this.remoteReadsByHost[hostId] !== request) return
-        delete this.remoteVersionsByHost[hostId]
-        this.remoteErrors[hostId] = String(e)
+        if (this.registryReads[source] !== request || !sourceStillMatches())
+          return
+        delete this.registryVersions[source]
+        this.remoteErrors[source] = String(e)
       } finally {
-        if (this.remoteReadsByHost[hostId] === request) {
-          delete this.remoteReadsByHost[hostId]
+        if (this.registryReads[source] === request) {
+          delete this.registryReads[source]
+          if (!sourceStillMatches() && this.currentRegistrySource === source) {
+            void this.refreshRemoteVersions()
+          }
         }
+      }
+    },
+
+    async refreshGithubVersions(force: boolean) {
+      if (this.githubLoading || (!force && this.githubVersions)) return
+      this.githubLoading = true
+      try {
+        this.githubVersions = await api.fetchGithubVersions()
+      } catch {
+        return
+      } finally {
+        this.githubLoading = false
       }
     },
   },

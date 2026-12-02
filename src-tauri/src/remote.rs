@@ -169,12 +169,6 @@ pub struct RemoteVersions {
     pub link: RemotePathLink,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct NpmListings {
-    pub versions: String,
-    pub time: String,
-}
-
 pub async fn installed_versions(
     transport: &dyn HostTransport,
     host: &RemoteHost,
@@ -194,7 +188,7 @@ pub async fn available_versions(
     transport: &dyn HostTransport,
     host: &RemoteHost,
     registry: &str,
-) -> Result<NpmListings, HostError> {
+) -> Result<serde_json::Value, HostError> {
     json(
         transport,
         host,
@@ -936,19 +930,15 @@ printf '<<<DSH-JSON>>>{"versions":[%s],"link":{"state":"%s","target":"%s"}}<<<DS
 "#;
 
 const AVAILABLE_VERSIONS: &str = r#"set -u
-%%ESCAPER%%
 dsh_npm=$(command -v npm 2>/dev/null || true)
 if [ -z "$dsh_npm" ]; then
   printf '这台机器上没有 npm\n' >&2
   exit 2
 fi
-dsh_versions=$("$dsh_npm" view @deepseek-ai/dsh versions --json --registry %%REGISTRY%% 2>/dev/null || true)
-if [ -z "$dsh_versions" ]; then
+if ! dsh_json=$("$dsh_npm" view @deepseek-ai/dsh versions time --json --registry %%REGISTRY%% 2>/dev/null) || [ -z "$dsh_json" ]; then
   printf 'npm view 没有从 %%REGISTRY%% 拿到版本列表\n' >&2
   exit 3
 fi
-dsh_time=$("$dsh_npm" view @deepseek-ai/dsh time --json --registry %%REGISTRY%% 2>/dev/null || true)
-dsh_json=$(printf '{"versions":"%s","time":"%s"}' "$(dsh_esc "$dsh_versions")" "$(dsh_esc "$dsh_time")")
 printf '<<<DSH-JSON>>>%s<<<DSH-END>>>' "$dsh_json"
 "#;
 
@@ -974,13 +964,7 @@ pub fn installed_versions_script(versions_dir: &str, versions: &[&str]) -> Strin
     )
 }
 pub fn available_versions_script(registry: &str) -> String {
-    fill(
-        AVAILABLE_VERSIONS,
-        &[
-            ("%%ESCAPER%%", ESCAPER.to_string()),
-            ("%%REGISTRY%%", quote(registry)),
-        ],
-    )
+    fill(AVAILABLE_VERSIONS, &[("%%REGISTRY%%", quote(registry))])
 }
 
 pub fn connection_test_script(data_dir: Option<&str>) -> String {
@@ -4292,16 +4276,19 @@ mod tests {
     fn the_versions_query_reaches_the_machine_quoted() {
         let script = available_versions_script("https://npm.example.com/it's mirror");
         assert!(
-            script.contains("--registry 'https://npm.example.com/it'\\''s mirror'"),
+            script.contains("view @deepseek-ai/dsh versions time --json --registry 'https://npm.example.com/it'\\''s mirror'"),
             "{script}"
         );
+        assert_eq!(script.matches(" view @deepseek-ai/dsh ").count(), 1);
     }
 
     #[test]
     fn the_versions_query_answers_both_npm_listings() {
-        let fake = FakeTransport::new().answering(FakeAnswer::stdout(marked(
-            "{\"versions\":\"[\\\"0.1.0-rc.6\\\"]\",\"time\":\"{\\\"0.1.0-rc.6\\\":\\\"2026-08-01T12:00:00Z\\\"}\"}",
-        )));
+        let payload = serde_json::json!({
+            "versions": ["0.1.0-rc.6"],
+            "time": {"0.1.0-rc.6": "2026-08-01T12:00:00Z"}
+        });
+        let fake = FakeTransport::new().answering(FakeAnswer::stdout(marked(&payload.to_string())));
         let transport: &dyn HostTransport = &*fake;
 
         let listings = block_on(available_versions(
@@ -4311,8 +4298,7 @@ mod tests {
         ))
         .unwrap();
 
-        assert_eq!(listings.versions, "[\"0.1.0-rc.6\"]");
-        assert!(listings.time.contains("2026-08-01"), "{}", listings.time);
+        assert_eq!(listings, payload);
     }
 
     #[test]

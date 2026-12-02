@@ -259,6 +259,7 @@ pub fn run() {
             commands::remove_home,
             commands::list_versions,
             commands::fetch_available_versions,
+            commands::fetch_github_versions,
             commands::remove_version,
             commands::set_version_path_link,
             tasks::start_install_version_task,

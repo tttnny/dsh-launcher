@@ -82,6 +82,7 @@ export const api = {
     call<DshVersion[]>('list_versions', { hostId }),
   fetchAvailableVersions: (hostId?: string) =>
     call<RemoteVersion[]>('fetch_available_versions', { hostId }),
+  fetchGithubVersions: () => call<RemoteVersion[]>('fetch_github_versions'),
   removeVersion: (
     id: string,
     hostId?: string,

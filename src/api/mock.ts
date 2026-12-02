@@ -29,6 +29,32 @@ import { directoryCommand } from '../remoteCommand'
 
 export type Listener<T> = (payload: T) => void
 
+const versionCollator = new Intl.Collator('en', { numeric: true })
+const versionParts =
+  /^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+
+function compareInstalledVersions(a: string, b: string): number {
+  const left = versionParts.exec(a)
+  const right = versionParts.exec(b)
+  if (!left || !right) return Number(!!left) - Number(!!right)
+  const core = versionCollator.compare(left[1], right[1])
+  if (core || !left[2] || !right[2])
+    return core || Number(!left[2]) - Number(!right[2])
+  const leftIds = left[2].split('.')
+  const rightIds = right[2].split('.')
+  for (let i = 0; i < Math.min(leftIds.length, rightIds.length); ++i) {
+    const x = leftIds[i]
+    const y = rightIds[i]
+    if (x === y) continue
+    const xNumeric = /^\d+$/.test(x)
+    const yNumeric = /^\d+$/.test(y)
+    if (xNumeric && yNumeric) return Number(x) - Number(y)
+    if (xNumeric !== yNumeric) return xNumeric ? -1 : 1
+    return x < y ? -1 : 1
+  }
+  return leftIds.length - rightIds.length
+}
+
 const MOCK_KEY = 'dsh-launcher.mock.v1'
 
 interface MockDb {
@@ -913,46 +939,28 @@ export async function mockCall<T>(
             released_at: '2026-05-20T08:00:00Z',
             source: 'npm',
           },
-          {
-            version: '0.1.2-alpha.1',
-            released_at: '2026-10-01T08:00:00Z',
-            source: 'github',
-          },
         ] as T
       }
       return [
-        {
-          version: '0.1.2-alpha.1',
-          released_at: '2026-10-01T08:00:00Z',
-          source: 'github',
-        },
         { version: '0.1.0-rc.6', released_at: '2026-08-01T12:00:00Z' },
         { version: '0.1.0-rc.5', released_at: '2026-07-15T09:30:00Z' },
         { version: '0.1.0-rc.4', released_at: '2026-07-01T10:00:00Z' },
         { version: '0.1.0-rc.3', released_at: '2026-06-15T08:00:00Z' },
       ] as T
     }
+    case 'fetch_github_versions':
+      return [
+        {
+          version: '0.1.2-alpha.1',
+          released_at: '2026-10-01T08:00:00Z',
+          source: 'github',
+        },
+      ] as T
     case 'start_install_version_task': {
       const version = String(args?.version ?? '').trim()
-      return mockCall('start_create_instance_task', {
-        name: version,
-        version,
-        home_id: null,
-        dedicated: true,
-        host_id: hostIdArg(cmd, args),
-      })
-    }
-    case 'start_create_instance_task': {
-      const name = String(args?.name ?? '').trim()
-      const version = String(args?.version ?? '').trim()
-      const dedicated = Boolean(args?.dedicated)
-      const homeIdArg = args?.home_id as string | null
-      const host = hostOf(
-        db,
-        String(args?.host_id ?? '').trim() || LOCAL_HOST_ID,
-      )
+      const name = version
+      const host = hostOf(db, hostIdArg(cmd, args))
       refuseUnreachable(host)
-      if (!name) fail('实例名称不能为空')
       if (!version) fail('版本号不能为空')
       if (
         db.instances.some(
@@ -985,17 +993,8 @@ export async function mockCall<T>(
 
       const hostDir = hostDirOf(db, host.id)
       const sep = sepOf(hostDir)
-      let dedicatedPath: string | null = null
-      if (dedicated) {
-        const safe = name.replace(/[^\w一-龥.-]+/g, '_')
-        dedicatedPath = `${hostDir}${sep}homes${sep}${safe}`
-      }
-      if (
-        !dedicated &&
-        (!homeIdArg || !db.homes.some((h) => h.id === homeIdArg))
-      ) {
-        fail('请选择 DSH_HOME')
-      }
+      const safe = name.replace(/[^\w一-龥.-]+/g, '_')
+      const dedicatedPath = `${hostDir}${sep}homes${sep}${safe}`
 
       const task: TaskInfo = {
         id: mockNewId('t'),
@@ -1050,21 +1049,46 @@ export async function mockCall<T>(
         }
         clearInterval(timer)
         const cur = loadDb()
-        let resolvedHomeId = homeIdArg
-        if (dedicated && dedicatedPath) {
+        const eligible = cur.instances.flatMap((instance) => {
+          if ((instance.host_id ?? LOCAL_HOST_ID) !== host.id) return []
+          const installed = cur.versions.find(
+            (v) =>
+              v.id === instance.version_id &&
+              (v.host_id ?? LOCAL_HOST_ID) === host.id,
+          )
+          const home = cur.homes.find(
+            (h) =>
+              h.id === instance.home_id &&
+              (h.host_id ?? LOCAL_HOST_ID) === host.id,
+          )
+          return installed && home
+            ? [{ instance, version: installed.version }]
+            : []
+        })
+        const previous = eligible
+          .reverse()
+          .sort((a, b) =>
+            compareInstalledVersions(b.version, a.version),
+          )[0]?.instance
+        let resolvedHomeId = previous?.home_id
+        if (!resolvedHomeId) {
           const same = (a: string, b: string) =>
             host.id === LOCAL_HOST_ID
               ? a.replace(/\\/g, '/').toLowerCase() ===
                 b.replace(/\\/g, '/').toLowerCase()
               : a === b
-          const existing = cur.homes.find((h) => same(h.path, dedicatedPath!))
+          const existing = cur.homes.find(
+            (h) =>
+              (h.host_id ?? LOCAL_HOST_ID) === host.id &&
+              same(h.path, dedicatedPath),
+          )
           if (existing) {
             resolvedHomeId = existing.id
           } else {
             const home: DshHome = {
               id: mockNewId('h'),
               name,
-              path: dedicatedPath!,
+              path: dedicatedPath,
               host_id: host.id,
             }
             cur.homes.push(home)
@@ -1080,9 +1104,7 @@ export async function mockCall<T>(
             id: mockNewId('v'),
             version,
             dir: `${hostDir}${sepOf(hostDir)}versions${sepOf(hostDir)}${version}`,
-            dedicated_home:
-              dedicatedPath ??
-              `${hostDir}${sepOf(hostDir)}homes${sepOf(hostDir)}${version}`,
+            dedicated_home: dedicatedPath,
             bin_ready: true,
             path_linked: false,
             host_id: host.id,
@@ -1093,11 +1115,12 @@ export async function mockCall<T>(
           id: mockNewId('i'),
           name,
           version_id: ver.id,
-          home_id: resolvedHomeId!,
+          home_id: resolvedHomeId,
           host_id: host.id,
           env_overrides: {},
-          default_profile: null,
-          last_profile: null,
+          default_profile: previous?.default_profile ?? null,
+          last_profile: previous?.last_profile ?? null,
+          port: previous?.port,
         }
         cur.instances.push(inst)
         saveDb(cur)

@@ -51,6 +51,9 @@ changeDb((db) => {
   db.hosts[0].data_dir = '/fixture/stale-local-path'
   db.homes.push(remoteHome)
   db.versions.push(remoteVersion)
+  if (scenario === 'catalog') {
+    db.hosts.find((host) => host.id === 'host-aliyun').registry = 'https://fixture.invalid'
+  }
   if (scenario === 'duplicate') {
     Object.assign(db.instances.find((i) => i.id === remote.id), {
       home_id: remoteHome.id, version_id: remoteVersion.id,
@@ -241,10 +244,22 @@ if (['tasks', 'cancel', 'complete'].includes(scenario)) {
     }
   }
 }
-if (scenario === 'catalog') {
+if (scenario === 'catalog' || scenario === 'catalog-shared') {
   fixture.catalog = {}
+  fixture.catalogCalls = []
   api.fetchAvailableVersions = (hostId) => new Promise((resolve, reject) => {
+    fixture.catalogCalls.push(hostId)
     fixture.catalog[hostId] = { resolve, reject }
+  })
+}
+if (scenario === 'catalog') {
+  api.listVersions = (hostId) => hostId === 'host-aliyun'
+    ? new Promise(() => {})
+    : regular.listVersions(hostId)
+}
+if (scenario === 'catalog-shared') {
+  api.fetchGithubVersions = () => new Promise((resolve) => {
+    fixture.github = resolve
   })
 }
 await import('/main.ts')
@@ -1083,6 +1098,7 @@ test(
             api.listHomes = queue(homes)
             api.listVersions = queue(versions)
             api.fetchAvailableVersions = queue(catalog)
+            api.fetchGithubVersions = async () => []
 
             const oldResources = store.loadHostResources(hostId)
             const oldCatalog = store.refreshRemoteVersions(true)
@@ -1147,6 +1163,37 @@ test(
           await click('.host-bar button', '本机')
           await check(hasText('9.8.1-fixture'))
           assert.equal(await evaluate(hasText('模拟本机列表读取失败')), false)
+        },
+      )
+
+      await runScenario(
+        'shared registries reuse one request and render before GitHub',
+        async () => {
+          await goto('catalog-shared', '#/install')
+          await check('!!fixture.catalog["host-local"] && !!fixture.github')
+          await click('.host-bar button', '阿里云服务器')
+          await evaluate(
+            `fixture.catalog['host-local'].resolve([{ version: '9.8.1-fixture' }])`,
+          )
+          await check(hasText('9.8.1-fixture', '.install-item'))
+          assert.deepEqual(await evaluate('fixture.catalogCalls'), [
+            'host-local',
+          ])
+          await evaluate(`fixture.github([
+            { version: '9.8.1-fixture', source: 'github' },
+            { version: '9.8.2-fixture', source: 'github' },
+          ])`)
+          await check(hasText('9.8.2-fixture', '.install-item'))
+          assert.deepEqual(
+            await evaluate(`[...document.querySelectorAll('.install-item')].map(row => [
+              row.querySelector('.version-name').textContent.trim(),
+              row.innerText.includes('源码构建'),
+            ])`),
+            [
+              ['9.8.2-fixture', true],
+              ['9.8.1-fixture', false],
+            ],
+          )
         },
       )
 

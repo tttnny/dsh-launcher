@@ -11,14 +11,14 @@
 
 **列表以 npm 为主，按主机决定问哪台机器的 npm，GitHub-only 的标签并入并从源码装。**
 
-1. **npm 优先。** 查 `@deepseek-ai/dsh` 的 `versions` 与 `time`（发布时间），列表带发布
-   时间。
+1. **npm 优先。** 用一次 `npm view` 查询 `@deepseek-ai/dsh` 的 `versions` 和 `time`，列表带发布
+   时间。进入安装页或切换主机时，可安装版本和已安装资源同时读取。
 2. **registry 归属「查询发生的那台机器」。** 本机问本机 npm（主机记录里的 registry 优先，
    其次 `DSH_NPM_REGISTRY` 镜像）；远程主机配了自己的 registry 就在那台机器上问（一次
    ssh），没配就在本机问——那就是启动器本来就在查的源，不额外起一次 ssh、不多一种失败。
-3. **GitHub-only 的标签并入。** 再查上游 releases 的 `dsh-v*` 标签，标 `source: github`
-   后并入；npm 已经有的版本不重复。标签先过版本串校验——Git 标签允许 `/` 与 `..`，
-   直接当目录名会跑出数据目录。列举失败只记日志，不影响 npm 那份列表。
+3. **GitHub-only 的标签并入。** 同时查上游 releases 的 `dsh-v*` 标签。界面收到 npm 列表就能显示，
+   GitHub 返回后再补入仅从源码安装的版本，标为 `source: github`。标签先过版本串校验。列举失败
+   时记录日志。
 4. **装的时候按那台机器自己的 npm 分流。** 那台机器的 npm 有这个版本就 `pnpm install`；
    没有就先确认上游有 `dsh-v<版本>` 标签，再从源码装：浅克隆该标签到版本目录 →
    `pnpm install --frozen-lockfile` → `pnpm run build`。两边都没有就报错，不猜。
@@ -38,7 +38,8 @@
   日志里有原因。
 - 远端没配自己的 registry 时列表在本机取，可能不含那台机器才够得着的包。这是有意的取舍，
   配上 registry 就解决。
-- 列表按主机缓存（`refreshRemoteVersions`）；registry、ssh 目标或数据目录变了就清掉缓存。
+- 使用同一本机 registry 的主机共用查询结果和正在进行的请求。远端专用 registry 按主机缓存，
+  修改 registry、SSH 目标或数据目录时清除对应缓存。GitHub 列表由所有主机共用。
 
 ## 备选方案
 

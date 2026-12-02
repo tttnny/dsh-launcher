@@ -769,34 +769,30 @@ pub fn versions_source(host: &Host) -> VersionsSource {
     }
 }
 
-pub(crate) fn versions_from_npm(
-    versions_json: &str,
-    time_json: &str,
-) -> Result<Vec<RemoteVersion>, String> {
-    let versions = npm_version_list(versions_json)?;
-    let time_map: BTreeMap<String, serde_json::Value> =
-        match serde_json::from_str::<BTreeMap<String, serde_json::Value>>(time_json) {
-            Ok(map) => map,
-            Err(_) => {
-                let arr: Vec<BTreeMap<String, serde_json::Value>> = serde_json::from_str(time_json)
-                    .map_err(|e| format!("解析发布时间失败: {e}"))?;
-                arr.into_iter().next().unwrap_or_default()
-            }
-        };
+#[derive(serde::Deserialize)]
+struct NpmListings {
+    versions: Vec<String>,
+    #[serde(default)]
+    time: BTreeMap<String, serde_json::Value>,
+}
 
-    let mut out = Vec::with_capacity(versions.len());
-    for v in versions {
-        let released_at = time_map
-            .get(&v)
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
-        out.push(RemoteVersion {
-            version: v,
-            released_at,
+fn versions_from_npm(listings: serde_json::Value) -> Result<Vec<RemoteVersion>, String> {
+    let listings = match listings {
+        serde_json::Value::Array(mut items) if items.len() == 1 => items.remove(0),
+        value => value,
+    };
+    let NpmListings { versions, mut time } =
+        serde_json::from_value(listings).map_err(|e| format!("解析 npm 版本列表失败: {e}"))?;
+    Ok(versions
+        .into_iter()
+        .map(|version| RemoteVersion {
+            released_at: time
+                .remove(&version)
+                .and_then(|value| value.as_str().map(str::to_owned)),
+            version,
             source: None,
-        });
-    }
-    Ok(out)
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -808,36 +804,30 @@ pub async fn fetch_available_versions(
         let cfg = state.config.lock().unwrap();
         crate::config::resolve_host(&cfg, host_id.as_deref())?.clone()
     };
-    let mut out = match versions_source(&host) {
+    let listings = match versions_source(&host) {
         VersionsSource::Local { registry } => {
             let registry = registry.or_else(crate::toolchain::registry_mirror);
-            let versions_json = run_npm_view(&state, "versions", registry.as_deref()).await?;
-            let time_json = run_npm_view(&state, "time", registry.as_deref()).await?;
-            versions_from_npm(&versions_json, &time_json)?
+            let json = run_npm_view(&state, &["versions", "time"], registry.as_deref()).await?;
+            serde_json::from_str(&json).map_err(|e| format!("解析 npm 版本列表失败: {e}"))?
         }
         VersionsSource::Remote { registry } => {
             let target =
                 crate::ssh::RemoteHost::of(&host, &state.data_dir).map_err(|e| e.message)?;
-            let listings =
-                crate::remote::available_versions(&*state.host_transport, &target, &registry)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            versions_from_npm(&listings.versions, &listings.time)?
+            crate::remote::available_versions(&*state.host_transport, &target, &registry)
+                .await
+                .map_err(|e| e.to_string())?
         }
     };
+    versions_from_npm(listings)
+}
 
-    match fetch_github_tag_versions().await {
-        Ok(git_versions) => {
-            for gv in git_versions {
-                if out.iter().any(|r| r.version == gv.version) {
-                    continue;
-                }
-                out.push(gv);
-            }
-        }
-        Err(e) => crate::log_warn!("获取 GitHub dsh-v* 标签失败，忽略: {e}"),
+#[tauri::command]
+pub async fn fetch_github_versions() -> Result<Vec<RemoteVersion>, String> {
+    let result = fetch_github_tag_versions().await;
+    if let Err(e) = &result {
+        crate::log_warn!("获取 GitHub dsh-v* 标签失败，忽略: {e}");
     }
-    Ok(out)
+    result
 }
 
 pub(crate) const DSH_REPO: &str = "deepseek-ai/deepseek-harness";
@@ -877,12 +867,14 @@ async fn fetch_github_tag_versions() -> Result<Vec<RemoteVersion>, String> {
 
 pub(crate) async fn run_npm_view(
     state: &AppState,
-    field: &str,
+    fields: &[&str],
     registry: Option<&str>,
 ) -> Result<String, String> {
     let mut cmd = crate::runtime::local_npm_command(state).await?;
     crate::proxy::apply_to_command(&mut cmd);
-    cmd.args(["view", "@deepseek-ai/dsh", field, "--json"]);
+    cmd.args(["view", "@deepseek-ai/dsh"])
+        .args(fields)
+        .arg("--json");
     if let Some(registry) = registry {
         cmd.args(["--registry", registry]);
     }
@@ -2782,10 +2774,10 @@ mod tests {
 
     #[test]
     fn npm_listings_become_versions_with_their_dates() {
-        let flat = versions_from_npm(
-            "[\"0.1.0-rc.6\",\"0.1.0-rc.5\"]",
-            "{\"created\":\"2026-01-01T00:00:00Z\",\"0.1.0-rc.6\":\"2026-08-01T12:00:00Z\"}",
-        )
+        let flat = versions_from_npm(serde_json::json!({
+            "versions": ["0.1.0-rc.6", "0.1.0-rc.5"],
+            "time": {"created": "2026-01-01T00:00:00Z", "0.1.0-rc.6": "2026-08-01T12:00:00Z"}
+        }))
         .unwrap();
         assert_eq!(
             flat.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(),
@@ -2794,10 +2786,10 @@ mod tests {
         assert_eq!(flat[0].released_at.as_deref(), Some("2026-08-01T12:00:00Z"));
         assert_eq!(flat[1].released_at, None, "没有发布时间的版本也要列出来");
 
-        let wrapped = versions_from_npm(
-            "[\"0.1.0-rc.6\"]",
-            "[{\"0.1.0-rc.6\":\"2026-08-01T12:00:00Z\"}]",
-        )
+        let wrapped = versions_from_npm(serde_json::json!([{
+            "versions": ["0.1.0-rc.6"],
+            "time": {"0.1.0-rc.6": "2026-08-01T12:00:00Z"}
+        }]))
         .unwrap();
         assert_eq!(
             wrapped[0].released_at.as_deref(),
@@ -2805,7 +2797,7 @@ mod tests {
         );
 
         assert!(
-            versions_from_npm("not json", "{}").is_err(),
+            versions_from_npm(serde_json::json!({"time": {}})).is_err(),
             "读不懂的答案要报错，不能当成空列表"
         );
     }

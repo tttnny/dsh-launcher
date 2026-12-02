@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Message, Modal } from '@arco-design/web-vue'
 import { api } from '@/api'
 import { installKey, useLauncherStore } from '@/stores/launcher'
@@ -48,8 +48,13 @@ async function pickHost(id: string) {
   }
 }
 
+watch(
+  () => store.currentRegistrySource,
+  () => void store.refreshRemoteVersions(),
+  { immediate: true },
+)
+
 onMounted(async () => {
-  void store.refreshRemoteVersions()
   try {
     await store.loadHostResources(store.currentHostId)
   } finally {
@@ -148,8 +153,8 @@ function onInstall(row: RemoteVersion) {
   Modal.confirm({
     title: `安装版本并创建实例（${currentHostLabel.value}）`,
     content: fromSource
-      ? `在「${currentHostLabel.value}」上安装 DSH ${row.version}？该版本只在 GitHub 发布，会在那台机器上从源码克隆并构建（可能较慢），完成后自动创建实例和专属数据目录。`
-      : `在「${currentHostLabel.value}」上下载并安装 DSH ${row.version}？完成后会在那台机器上创建对应实例和专属数据目录。`,
+      ? `在「${currentHostLabel.value}」上安装 DSH ${row.version}？该版本会从 GitHub 源码构建，完成后自动创建实例。`
+      : `在「${currentHostLabel.value}」上下载并安装 DSH ${row.version}？完成后会自动创建实例。`,
     okText: '安装',
     cancelText: '取消',
     onOk: async () => {
@@ -264,7 +269,7 @@ function onTogglePathLink(v: DshVersion) {
   <div class="page">
     <PageHeader
       title="安装 DSH"
-      description="安装后会创建该版本专用的数据目录和一个实例。"
+      description="新实例会沿用本主机上最新版本实例的 DSH_HOME、Profile 和端口。这台主机还没有实例时，会创建专属数据目录。"
     />
 
     <div class="host-bar">
