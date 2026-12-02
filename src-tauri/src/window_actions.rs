@@ -10,6 +10,10 @@ pub enum WindowAction {
     CheckUpdate,
     DeepLink(String),
     Health(crate::doctor::DoctorReport),
+    LocalInstancePort {
+        instance_id: String,
+        message: String,
+    },
 }
 
 #[derive(Default)]
@@ -25,13 +29,13 @@ impl WindowActions {
     }
 }
 
-pub fn notify(app: &AppHandle) {
+pub fn notify<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.emit_to("main", "window-actions-ready", ());
     }
 }
 
-pub fn enqueue(app: &AppHandle, action: WindowAction) {
+pub fn enqueue<R: tauri::Runtime>(app: &AppHandle<R>, action: WindowAction) {
     app.state::<WindowActions>().push(action);
     notify(app);
 }

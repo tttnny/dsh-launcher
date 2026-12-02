@@ -132,6 +132,10 @@ export type WindowAction =
   | { kind: 'navigate'; value: string }
   | { kind: 'deep_link'; value: string }
   | { kind: 'health'; value: DoctorReport }
+  | {
+      kind: 'local_instance_port'
+      value: { instance_id: string; message: string }
+    }
   | { kind: 'open_help' }
   | { kind: 'check_update' }
 
