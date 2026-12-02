@@ -4,7 +4,7 @@ use crate::ssh::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const MARK: &str = "<<<DSH-JSON>>>";
@@ -541,6 +541,15 @@ pub(crate) struct InstallClaim {
     complete: String,
     owner: String,
     bin_probe: String,
+    versions_dir: PathBuf,
+    version_dir: PathBuf,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InstallClaimStatus {
+    pub complete: bool,
+    #[serde(default)]
+    pub rebuildable: bool,
 }
 
 impl InstallClaim {
@@ -564,6 +573,8 @@ impl InstallClaim {
                 .into_owned(),
             owner: task_id.to_string(),
             bin_probe: cli_layout_probe(version_dir),
+            versions_dir: data_dir.join("versions"),
+            version_dir: version_dir.to_path_buf(),
         }
     }
 
@@ -571,13 +582,9 @@ impl InstallClaim {
         &self,
         transport: &dyn HostTransport,
         host: &RemoteHost,
-    ) -> Result<bool, HostError> {
-        #[derive(Deserialize)]
-        struct Answer {
-            complete: bool,
-        }
+    ) -> Result<InstallClaimStatus, HostError> {
         let out = self.run(transport, host, "claim", &[]).await?;
-        Ok(parse_marked::<Answer>(&out)?.complete)
+        parse_marked(&out)
     }
 
     pub(crate) async fn run_owned(
@@ -598,6 +605,38 @@ impl InstallClaim {
         let out = self
             .run(transport, host, "run", &self.complete_argv())
             .await?;
+        decode_ack(&out)
+    }
+
+    pub(crate) async fn remove_version(
+        &self,
+        transport: &dyn HostTransport,
+        host: &RemoteHost,
+    ) -> Result<(), HostError> {
+        let dir = &self.version_dir;
+        if dir.parent() != Some(self.versions_dir.as_path())
+            || dir
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || !dir.is_absolute()
+            || self
+                .versions_dir
+                .parent()
+                .is_none_or(|data_dir| data_dir.parent().is_none())
+        {
+            return Err(HostError::remote_command(format!(
+                "拒绝删除远端版本目录之外的路径 {}",
+                dir.display()
+            )));
+        }
+        let dir = dir.to_string_lossy();
+        let versions = quote(&self.versions_dir.to_string_lossy());
+        let version = quote(&dir);
+        let remove = remove_dir_script(&dir);
+        let script = format!(
+            "if [ -L {versions} ] || [ -L {version} ]; then printf '%s\n' '版本目录路径含符号链接，已保留现场' >&2; exit 3; fi\n{remove}"
+        );
+        let out = self.run_owned(transport, host, script).await?;
         decode_ack(&out)
     }
 
@@ -2342,8 +2381,9 @@ async function main() {
     if (!groupAlive(state.group)) {
       const finished = complete();
       if (action === 'claim') {
+        const rebuildable = !finished && !fs.lstatSync(path.dirname(completePath), { throwIfNoEntry: false });
         if (finished || appendRecord(state.index, null)) {
-          process.stdout.write('<<<DSH-JSON>>>' + JSON.stringify({ complete: finished }) + '<<<DSH-END>>>');
+          process.stdout.write('<<<DSH-JSON>>>' + JSON.stringify({ complete: finished, rebuildable }) + '<<<DSH-END>>>');
           return;
         }
       } else {
@@ -3467,11 +3507,11 @@ mod tests {
                 stderr: String::from_utf8(output.stderr).unwrap(),
             }
         };
-        let successful_claim = |out: &RemoteOutput, complete: bool| {
+        let successful_claim = |out: &RemoteOutput, complete: bool, rebuildable: bool| {
             assert_eq!(out.status, 0, "{}", out.stderr);
             assert_eq!(
                 parse_marked::<serde_json::Value>(out).unwrap(),
-                serde_json::json!({"complete": complete})
+                serde_json::json!({"complete": complete, "rebuildable": rebuildable})
             );
         };
         let wait_until = |condition: &dyn Fn() -> bool| {
@@ -3490,8 +3530,10 @@ mod tests {
         let retry = InstallClaim::new(&node, &root, &version, "1.2.3", "retry");
         let acquire = |claim: &InstallClaim| run(&claim.argv("claim", &[]));
         let bash = |script: String| ["/bin/bash".to_string(), "-c".to_string(), script];
-        successful_claim(&acquire(&previous), false);
-        successful_claim(&acquire(&current), false);
+        std::fs::create_dir_all(&version).unwrap();
+        successful_claim(&acquire(&previous), false, false);
+        std::fs::remove_dir(&version).unwrap();
+        successful_claim(&acquire(&current), false, true);
 
         let started = root.join("started");
         let release = root.join("release");
@@ -3525,7 +3567,7 @@ mod tests {
         );
 
         std::fs::write(release, "").unwrap();
-        successful_claim(&acquire(&retry), false);
+        successful_claim(&acquire(&retry), false, true);
         let bin = crate::launch::version_bin_for_layout(&version, false);
         let create_cli = format!(
             "mkdir -p {} && printf 'fresh install fixture' > {}",
@@ -3548,7 +3590,7 @@ mod tests {
         );
         let mark = run(&retry.owned_argv(&retry.complete_argv()));
         decode_ack(&mark).unwrap();
-        successful_claim(&acquire(&previous), true);
+        successful_claim(&acquire(&previous), true, false);
         assert_ne!(run(&retry.owned_argv(&cleanup)).status, 0);
         assert!(bin.is_file());
         assert!(!called_flock.exists());
