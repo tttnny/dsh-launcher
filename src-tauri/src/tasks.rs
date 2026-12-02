@@ -1900,8 +1900,12 @@ fn install_exit_diagnostic(
 ) -> Option<String> {
     static OUT_OF_MEMORY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)\b(?:out of memory|cannot allocate memory|(?:ERR_PNPM_)?ENOMEM|",
-            r"oom[- ]kill(?:er)?|memory allocation(?: of [0-9]+ bytes)? failed|std::bad_alloc)\b",
+            r"(?i:\b(?:out of memory|cannot allocate memory|",
+            r"memory allocation(?: of [0-9]+ bytes)? failed)\b)",
+            r"|(?:^|\s)(?:ERR_PNPM_ENOMEM\b|ENOMEM:[ \t]|",
+            r#"(?:Error:|code[:=]|npm (?:ERR!|error) code)[ \t]+['"]?ENOMEM\b|"#,
+            r"(?:Error:[ \t]+)?spawn[ \t]+.+[ \t]+ENOMEM(?:[ \t]*$|:[ \t])|",
+            r"(?i:invoked oom-killer\b|oom-kill:constraint=)|what\(\):[ \t]+std::bad_alloc\b)",
         ))
         .unwrap()
     });
@@ -1912,7 +1916,7 @@ fn install_exit_diagnostic(
         Some(if excerpt.contains(evidence.as_str()) {
             excerpt
         } else {
-            shorten_line(&line[evidence.start()..])
+            shorten_line(line[evidence.start()..].trim_start())
         })
     });
     if let Some(evidence) = memory {
@@ -3986,16 +3990,40 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
 
     #[tokio::test]
     async fn remote_install_reports_explicit_memory_evidence_and_log_path() {
-        let evidence =
-            "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
-        let log = format!("{evidence}\nKilled\n<<<DSH-EXIT>>>134<<<DSH-END>>>\n");
-        let (fake, layout, failed) =
-            remote_install_failure_case("memory", &log, true, 1, false).await;
-        let message = failed.message.unwrap();
-        let log_path = format!("{REMOTE_DATA_DIR}/logs/install-{}-npm-1.log", failed.id);
-        for expected in ["内存不够", evidence, "退出码 134", &log_path] {
-            assert!(message.contains(expected), "{message}");
+        for (case, evidence, code) in [
+            (
+                "v8-memory",
+                "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory",
+                134,
+            ),
+            (
+                "kernel-memory",
+                "kernel: oom-kill:constraint=CONSTRAINT_MEMCG,task=node,pid=123",
+                137,
+            ),
+        ] {
+            let log = format!("{evidence}\nKilled\n<<<DSH-EXIT>>>{code}<<<DSH-END>>>\n");
+            let (fake, layout, failed) =
+                remote_install_failure_case(case, &log, true, 1, false).await;
+            let message = failed.message.unwrap();
+            let log_path = format!("{REMOTE_DATA_DIR}/logs/install-{}-npm-1.log", failed.id);
+            let status = format!("退出码 {code}");
+            for expected in ["内存不够", evidence, &status, &log_path] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert_version_cleanups(&fake, &layout, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn remote_install_registry_error_keeps_oom_killer_as_a_package_name() {
+        let evidence = "ERR_PNPM_FETCH_404 GET https://registry.npmjs.org/oom-killer: Not Found";
+        let log = format!("{evidence}\n<<<DSH-EXIT>>>1<<<DSH-END>>>\n");
+        let (fake, layout, failed) =
+            remote_install_failure_case("missing-oom-killer-package", &log, true, 3, false).await;
+        let message = failed.message.unwrap();
+        assert!(message.contains(evidence), "{message}");
+        assert!(!message.contains("内存不够"), "{message}");
         assert_version_cleanups(&fake, &layout, 0);
     }
 
@@ -4602,16 +4630,32 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     #[cfg(unix)]
     #[tokio::test]
     async fn local_install_reports_explicit_memory_evidence_and_log_path() {
-        let evidence = "ERR_PNPM_ENOMEM Cannot allocate memory";
-        let output = format!("{} {evidence}", "compiler-output ".repeat(12));
-        let (root, layout, failed) = local_install_failure_case(&output, "exit 1", false).await;
-        let message = failed.message.unwrap();
-        let log = layout.data_dir.join("logs/latest.log");
-        for expected in ["内存不够", evidence, "退出码 1", log.to_str().unwrap()] {
-            assert!(message.contains(expected), "{message}");
+        for evidence in [
+            "ERR_PNPM_ENOMEM mmap failed",
+            "Error: spawn /Applications/Tools Folder/node ENOMEM",
+        ] {
+            let output = format!("{} {evidence}", "compiler-output ".repeat(12));
+            let (root, layout, failed) = local_install_failure_case(&output, "exit 1", false).await;
+            let message = failed.message.unwrap();
+            let log = layout.data_dir.join("logs/latest.log");
+            for expected in ["内存不够", evidence, "退出码 1", log.to_str().unwrap()] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert!(layout.dir.join("install-evidence").is_file());
+            assert!(layout.store_dir.join("other-download").is_file());
+            std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_registry_error_keeps_enomem_as_a_package_name() {
+        let evidence = "ERR_PNPM_FETCH_404 GET https://registry.npmjs.org/enomem: Not Found";
+        let (root, layout, failed) = local_install_failure_case(evidence, "exit 1", false).await;
+        let message = failed.message.unwrap();
+        assert!(message.contains(evidence), "{message}");
+        assert!(!message.contains("内存不够"), "{message}");
         assert!(layout.dir.join("install-evidence").is_file());
-        assert!(layout.store_dir.join("other-download").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 
