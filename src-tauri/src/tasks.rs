@@ -1121,17 +1121,13 @@ async fn install_remote_from_npm<R: tauri::Runtime>(
             }
             RemoteCommandOutcome::Exited(0) => break,
             RemoteCommandOutcome::Exited(code) => Some(code),
-            RemoteCommandOutcome::Killed => None,
+            RemoteCommandOutcome::MissingExitCode => None,
         };
         if let Some(failure) = remote_pnpm_recovery(&output, failed_code, &log_path, layout) {
             return Err(failure);
         }
-        if !ordinary_exit_failure(failed_code) {
-            return Err(RemoteStepFailure::failed(remote_install_failure(
-                &output,
-                failed_code,
-                &log_path,
-            )));
+        if let Some(message) = remote_install_exit_diagnostic(&output, failed_code, &log_path) {
+            return Err(RemoteStepFailure::failed(message));
         }
 
         if mentions_ignored_builds(&output) {
@@ -1537,7 +1533,7 @@ impl RemoteStepFailure {
 
 enum RemoteCommandOutcome {
     Exited(i32),
-    Killed,
+    MissingExitCode,
     Cancelled,
 }
 
@@ -1545,7 +1541,7 @@ impl RemoteCommandOutcome {
     fn status(self, logs: &[String], log_path: &str) -> Result<i32, String> {
         match self {
             Self::Exited(code) => Ok(code),
-            Self::Killed => Err(remote_install_failure(logs, None, log_path)),
+            Self::MissingExitCode => Err(remote_install_failure(logs, None, log_path)),
             Self::Cancelled => Err("任务已取消".to_string()),
         }
     }
@@ -1561,7 +1557,7 @@ impl RemoteStepRun {
         let exit_code = match self.outcome {
             RemoteCommandOutcome::Exited(0) => return Ok(()),
             RemoteCommandOutcome::Exited(code) => Some(code),
-            RemoteCommandOutcome::Killed => None,
+            RemoteCommandOutcome::MissingExitCode => None,
             RemoteCommandOutcome::Cancelled => return Err(RemoteStepFailure::Cancelled),
         };
         Err(
@@ -1690,12 +1686,15 @@ async fn follow_remote_log<R: tauri::Runtime>(
                     ))
                 })?;
             pending.push_str(&last.text);
+            if !pending.is_empty() {
+                pending.push('\n');
+            }
             let status =
                 status.or(drain_log_lines(app, state, task_id, &mut pending, &mut output).await);
             return Ok((
                 match status {
                     Some(code) => RemoteCommandOutcome::Exited(code),
-                    None => RemoteCommandOutcome::Killed,
+                    None => RemoteCommandOutcome::MissingExitCode,
                 },
                 output,
             ));
@@ -1894,22 +1893,60 @@ pub(crate) fn inside(root: &Path, path: &Path) -> bool {
     !root.is_empty() && path.starts_with(&format!("{root}/"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RemoteInstallFailure {
-    OutOfMemory,
-    Network,
-    BuildScript,
-    Other,
+fn install_exit_diagnostic(
+    logs: &[String],
+    exit_code: Option<i32>,
+    status: &str,
+) -> Option<String> {
+    static OUT_OF_MEMORY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:out of memory|cannot allocate memory|(?:ERR_PNPM_)?ENOMEM|",
+            r"oom[- ]kill(?:er)?|memory allocation(?: of [0-9]+ bytes)? failed|std::bad_alloc)\b",
+        ))
+        .unwrap()
+    });
+    let memory = logs.iter().rev().find_map(|line| {
+        let line = line.trim();
+        let evidence = OUT_OF_MEMORY.find(line)?;
+        let excerpt = shorten_line(line);
+        Some(if excerpt.contains(evidence.as_str()) {
+            excerpt
+        } else {
+            shorten_line(&line[evidence.start()..])
+        })
+    });
+    if let Some(evidence) = memory {
+        return Some(format!("内存不够（{evidence}；{status}）"));
+    }
+
+    let killed = logs
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .find(|line| line.eq_ignore_ascii_case("Killed"));
+    if ordinary_exit_failure(exit_code) && killed.is_none() {
+        return None;
+    }
+    let evidence = killed.map_or_else(|| last_meaningful_lines(logs, 3), str::to_owned);
+    Some(if evidence.is_empty() {
+        format!("原因待确认（{status}）")
+    } else {
+        format!("原因待确认（{status}；{evidence}）")
+    })
 }
 
-const OUT_OF_MEMORY_WORDS: [&str; 6] = [
-    "out of memory",
-    "cannot allocate memory",
-    "enomem",
-    "oom-kill",
-    "allocation failed",
-    "killed",
-];
+fn remote_install_exit_diagnostic(
+    logs: &[String],
+    exit_code: Option<i32>,
+    log_path: &str,
+) -> Option<String> {
+    let status = match exit_code {
+        Some(code) => format!("退出码 {code}"),
+        None => "未记录退出码".to_string(),
+    };
+    install_exit_diagnostic(logs, exit_code, &status)
+        .map(|reason| format!("安装命令失败：{reason}。远端日志：{log_path}"))
+}
 
 const NETWORK_WORDS: [&str; 12] = [
     "enotfound",
@@ -1928,70 +1965,38 @@ const NETWORK_WORDS: [&str; 12] = [
 
 const BUILD_SCRIPT_WORDS: [&str; 3] = ["postinstall", "preinstall", "exited with exit status"];
 
-pub(crate) fn classify_remote_install_failure(
-    log: &str,
-    exit_code: Option<i32>,
-) -> RemoteInstallFailure {
-    let said = log.to_lowercase();
-    if OUT_OF_MEMORY_WORDS.iter().any(|word| said.contains(word)) {
-        return RemoteInstallFailure::OutOfMemory;
-    }
-    if NETWORK_WORDS.iter().any(|word| said.contains(word)) {
-        return RemoteInstallFailure::Network;
-    }
-    if BUILD_SCRIPT_WORDS.iter().any(|word| said.contains(word)) {
-        return RemoteInstallFailure::BuildScript;
-    }
-    match exit_code {
-        Some(137) | Some(134) | Some(139) => RemoteInstallFailure::OutOfMemory,
-        _ => RemoteInstallFailure::Other,
-    }
-}
-
 fn remote_install_failure(logs: &[String], exit_code: Option<i32>, log_path: &str) -> String {
-    let log = logs.join("\n");
-    let class = classify_remote_install_failure(&log, exit_code);
-    let cited = match class {
-        RemoteInstallFailure::OutOfMemory => failure_evidence(&log, &OUT_OF_MEMORY_WORDS),
-        RemoteInstallFailure::Network => failure_evidence(&log, &NETWORK_WORDS),
-        RemoteInstallFailure::BuildScript => failure_evidence(&log, &BUILD_SCRIPT_WORDS),
-        RemoteInstallFailure::Other => None,
-    };
+    if let Some(message) = remote_install_exit_diagnostic(logs, exit_code, log_path) {
+        return message;
+    }
     let where_to_look = format!("完整日志在那台机器的 {log_path}");
-    match class {
-        RemoteInstallFailure::OutOfMemory => format!(
-            "pnpm install 失败：那台机器的内存不够（{}）。给它加一块 swap、关掉别的吃内存的进程，\
-             或换一台内存更大的机器；{where_to_look}",
-            cited.unwrap_or_else(|| "安装进程被系统杀掉了".to_string())
-        ),
-        RemoteInstallFailure::Network => format!(
-            "pnpm install 失败：那台机器连不上 registry（{}）。确认它能访问 npm：在那台机器上跑一次 \
+    if let Some(evidence) = failure_evidence(logs, &NETWORK_WORDS) {
+        return format!(
+            "pnpm install 失败：那台机器连不上 registry（{evidence}）。确认它能访问 npm：在那台机器上跑一次 \
              npm ping，或者在主机记录里填一个它连得上的 registry；{where_to_look}",
-            cited.unwrap_or_else(|| "网络请求失败".to_string())
-        ),
-        RemoteInstallFailure::BuildScript => format!(
-            concat!(
-                "pnpm install 失败：依赖的构建脚本执行失败（{}）。这通常是那台机器上找不到 node，",
-                "或缺少编译工具链；{}"
-            ),
-            cited.unwrap_or_else(|| "构建脚本退出码非零".to_string()),
-            where_to_look
-        ),
-        RemoteInstallFailure::Other => {
-            let tail = last_meaningful_lines(&log, 3);
-            if tail.is_empty() {
-                format!("pnpm install 退出码 {}，那台机器没有输出任何日志；{where_to_look}", exit_code.unwrap_or(-1))
-            } else {
-                format!("pnpm install 失败：{tail}｜{where_to_look}")
-            }
-        }
+        );
+    }
+    if let Some(evidence) = failure_evidence(logs, &BUILD_SCRIPT_WORDS) {
+        return format!(
+            "pnpm install 失败：依赖的构建脚本执行失败（{evidence}）。这通常是那台机器上找不到 node，\
+             或缺少编译工具链；{where_to_look}",
+        );
+    }
+    let tail = last_meaningful_lines(logs, 3);
+    if tail.is_empty() {
+        format!(
+            "pnpm install 退出码 {}，那台机器没有输出任何日志；{where_to_look}",
+            exit_code.unwrap_or(-1)
+        )
+    } else {
+        format!("pnpm install 失败：{tail}｜{where_to_look}")
     }
 }
 
-fn failure_evidence(log: &str, words: &[&str]) -> Option<String> {
-    log.lines()
+fn failure_evidence(logs: &[String], words: &[&str]) -> Option<String> {
+    logs.iter()
         .rev()
-        .map(str::trim)
+        .map(|line| line.trim())
         .find(|line| {
             !line.is_empty() && {
                 let said = line.to_lowercase();
@@ -2001,10 +2006,10 @@ fn failure_evidence(log: &str, words: &[&str]) -> Option<String> {
         .map(shorten_line)
 }
 
-fn last_meaningful_lines(log: &str, count: usize) -> String {
-    let mut lines: Vec<String> = log
-        .lines()
-        .map(str::trim)
+fn last_meaningful_lines(logs: &[String], count: usize) -> String {
+    let mut lines: Vec<String> = logs
+        .iter()
+        .map(|line| line.trim())
         .filter(|line| !line.is_empty())
         .rev()
         .take(count)
@@ -2170,7 +2175,7 @@ async fn recover_local_pnpm_failure<R: tauri::Runtime>(
     failure: &LocalCommandFailure,
     output: &[String],
 ) -> Option<String> {
-    match pnpm_failure_evidence(output, failure.exit_code)? {
+    match pnpm_failure_evidence(output, failure.exit_code())? {
         PnpmFailureEvidence::SharedStore(evidence) => Some(shared_store_diagnostic(
             evidence,
             &layout.store_dir,
@@ -2217,6 +2222,7 @@ async fn run_local_pnpm_step<R: tauri::Runtime>(
             app, state, task_id, layout, &failure, &output,
         )
         .await
+        .or_else(|| failure.install_diagnostic(&output, what, &layout.data_dir))
         .unwrap_or(failure.message)),
     }
 }
@@ -2257,11 +2263,15 @@ async fn install_via_pnpm<R: tauri::Runtime>(
             Ok(()) => break,
             Err(failure) => {
                 if let Some(message) =
-                    recover_local_pnpm_failure(app, state, task_id, layout, &failure, &output).await
+                    recover_local_pnpm_failure(app, state, task_id, layout, &failure, &output)
+                        .await
+                        .or_else(|| {
+                            failure.install_diagnostic(&output, "pnpm install", &layout.data_dir)
+                        })
                 {
                     return Err(message);
                 }
-                if !ordinary_exit_failure(failure.exit_code) {
+                if !ordinary_exit_failure(failure.exit_code()) {
                     return Err(failure.message);
                 }
                 let e = failure.message;
@@ -2430,9 +2440,16 @@ async fn install_version_from_repo<R: tauri::Runtime>(
             .arg(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("CI", "true");
-        run_streamed_command(app, state, task_id, cmd, "git clone")
+        let mut output = Vec::new();
+        run_streamed_command_collecting(app, state, task_id, cmd, "git clone", &mut output)
             .await
-            .map_err(|e| {
+            .map_err(|failure| {
+                if let Some(message) =
+                    failure.install_diagnostic(&output, "git clone", &layout.data_dir)
+                {
+                    return message;
+                }
+                let e = failure.message;
                 if e.contains("程序") || e.contains("program") || e.contains("not found") {
                     format!("源码构建需要安装 Git：{e}")
                 } else {
@@ -2765,29 +2782,32 @@ fn emit_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, id: &str, line: &str) 
     );
 }
 
-pub(crate) async fn run_streamed_command<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    state: &State<'_, AppState>,
-    task_id: &str,
-    cmd: tokio::process::Command,
-    what: &str,
-) -> Result<(), String> {
-    let mut ignored = Vec::new();
-    run_streamed_command_collecting(app, state, task_id, cmd, what, &mut ignored)
-        .await
-        .map_err(|failure| failure.message)
-}
-
 struct LocalCommandFailure {
     message: String,
-    exit_code: Option<i32>,
+    status: Option<std::process::ExitStatus>,
+}
+
+impl LocalCommandFailure {
+    fn exit_code(&self) -> Option<i32> {
+        self.status.and_then(|status| status.code())
+    }
+
+    fn install_diagnostic(&self, logs: &[String], what: &str, data_dir: &Path) -> Option<String> {
+        let status = self.status?;
+        let code = status.code();
+        let raw = code.map_or_else(|| status.to_string(), |code| format!("退出码 {code}"));
+        install_exit_diagnostic(logs, code, &raw).map(|reason| {
+            let log_path = data_dir.join("logs/latest.log");
+            format!("{what} 失败：{reason}。本机日志：{}", log_path.display())
+        })
+    }
 }
 
 impl From<String> for LocalCommandFailure {
     fn from(message: String) -> Self {
         Self {
             message,
-            exit_code: None,
+            status: None,
         }
     }
 }
@@ -2950,7 +2970,7 @@ async fn run_streamed_command_collecting<R: tauri::Runtime>(
         crate::log_warn!("{what} 失败（{status}）: {summary}");
         return Err(LocalCommandFailure {
             message: format!("{what} 失败: {summary}"),
-            exit_code: status.code(),
+            status: Some(status),
         });
     }
     crate::log_debug!("run_streamed_command[{what}]: 完成");
@@ -3337,8 +3357,13 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             .answering(FakeAnswer::stdout(marked(r#"{"replaced":true}"#)))
             .answering(FakeAnswer::Pid(4242))
             .answering(FakeAnswer::stdout(
-                crate::remote::testing::tail_stdout_after_exit(log, 0),
+                crate::remote::testing::tail_stdout_after_exit(log, log.len() as u64),
             ));
+        if !log.contains("<<<DSH-EXIT>>>") {
+            fake.answering(FakeAnswer::stdout(
+                crate::remote::testing::tail_stdout_after_exit("", log.len() as u64),
+            ));
+        }
     }
 
     #[tokio::test]
@@ -3916,10 +3941,61 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
 
     #[tokio::test]
     async fn remote_install_preserves_the_version_after_unexplained_termination() {
-        let log = "Killed\n<<<DSH-EXIT>>>137<<<DSH-END>>>\n";
+        for (case, log, expected) in [
+            (
+                "killed-with-status",
+                "Killed\n<<<DSH-EXIT>>>137<<<DSH-END>>>\n",
+                "退出码 137",
+            ),
+            (
+                "status-137",
+                "<<<DSH-EXIT>>>137<<<DSH-END>>>\n",
+                "退出码 137",
+            ),
+            (
+                "status-134",
+                "<<<DSH-EXIT>>>134<<<DSH-END>>>\n",
+                "退出码 134",
+            ),
+            (
+                "status-139",
+                "<<<DSH-EXIT>>>139<<<DSH-END>>>\n",
+                "退出码 139",
+            ),
+            (
+                "killed-wrapped",
+                "Killed\n<<<DSH-EXIT>>>1<<<DSH-END>>>\n",
+                "退出码 1",
+            ),
+            ("killed-without-status", "Killed", "未记录退出码"),
+        ] {
+            let (fake, layout, failed) =
+                remote_install_failure_case(case, log, true, 1, false).await;
+            let message = failed.message.unwrap();
+            let log_path = format!("{REMOTE_DATA_DIR}/logs/install-{}-npm-1.log", failed.id);
+            for expected in ["原因待确认", expected, &log_path] {
+                assert!(message.contains(expected), "{message}");
+            }
+            if log.starts_with("Killed") {
+                assert!(message.contains("Killed"), "{message}");
+            }
+            assert!(!message.contains("内存不够"), "{message}");
+            assert_version_cleanups(&fake, &layout, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_install_reports_explicit_memory_evidence_and_log_path() {
+        let evidence =
+            "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
+        let log = format!("{evidence}\nKilled\n<<<DSH-EXIT>>>134<<<DSH-END>>>\n");
         let (fake, layout, failed) =
-            remote_install_failure_case("terminated", log, true, 1, false).await;
-        assert!(failed.message.unwrap().contains("-npm-1.log"));
+            remote_install_failure_case("memory", &log, true, 1, false).await;
+        let message = failed.message.unwrap();
+        let log_path = format!("{REMOTE_DATA_DIR}/logs/install-{}-npm-1.log", failed.id);
+        for expected in ["内存不够", evidence, "退出码 134", &log_path] {
+            assert!(message.contains(expected), "{message}");
+        }
         assert_version_cleanups(&fake, &layout, 0);
     }
 
@@ -4454,7 +4530,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     #[tokio::test]
     async fn local_install_preserves_the_version_after_an_ordinary_failure() {
         let (root, layout, failed) =
-            local_install_failure_case("fixture permission denied", 1, false).await;
+            local_install_failure_case("fixture permission denied", "exit 1", false).await;
         assert!(failed
             .message
             .unwrap()
@@ -4469,7 +4545,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     async fn local_install_cleans_only_the_new_version_with_rebuild_evidence() {
         let (root, layout, failed) = local_install_failure_case(
             "ERR_PNPM_UNEXPECTED_STORE Unexpected store location",
-            1,
+            "exit 1",
             false,
         )
         .await;
@@ -4488,7 +4564,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     async fn local_install_preserves_existing_versions_even_with_rebuild_evidence() {
         let (root, layout, failed) = local_install_failure_case(
             "ERR_PNPM_UNEXPECTED_STORE Unexpected store location",
-            1,
+            "exit 1",
             true,
         )
         .await;
@@ -4501,8 +4577,39 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     #[cfg(unix)]
     #[tokio::test]
     async fn local_install_preserves_the_version_after_unexplained_termination() {
-        let (root, layout, failed) = local_install_failure_case("Killed", 137, false).await;
-        assert!(failed.message.unwrap().contains("Killed"));
+        for (output, command, status) in [
+            ("Killed", "exit 137", "退出码 137"),
+            ("", "exit 134", "退出码 134"),
+            ("disk extent allocation failed", "exit 139", "退出码 139"),
+            ("process stopped", r#"kill -KILL "$$""#, "signal: 9"),
+        ] {
+            let (root, layout, failed) = local_install_failure_case(output, command, false).await;
+            let message = failed.message.unwrap();
+            let log = layout.data_dir.join("logs/latest.log");
+            for expected in ["原因待确认", status, log.to_str().unwrap()] {
+                assert!(message.contains(expected), "{message}");
+            }
+            if !output.is_empty() {
+                assert!(message.contains(output), "{message}");
+            }
+            assert!(!message.contains("内存不够"), "{message}");
+            assert!(layout.dir.join("install-evidence").is_file());
+            assert!(layout.store_dir.join("other-download").is_file());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_reports_explicit_memory_evidence_and_log_path() {
+        let evidence = "ERR_PNPM_ENOMEM Cannot allocate memory";
+        let output = format!("{} {evidence}", "compiler-output ".repeat(12));
+        let (root, layout, failed) = local_install_failure_case(&output, "exit 1", false).await;
+        let message = failed.message.unwrap();
+        let log = layout.data_dir.join("logs/latest.log");
+        for expected in ["内存不够", evidence, "退出码 1", log.to_str().unwrap()] {
+            assert!(message.contains(expected), "{message}");
+        }
         assert!(layout.dir.join("install-evidence").is_file());
         assert!(layout.store_dir.join("other-download").is_file());
         std::fs::remove_dir_all(root).unwrap();
@@ -4513,7 +4620,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     async fn local_install_reports_store_integrity_evidence_without_cleanup() {
         let (root, layout, failed) = local_install_failure_case(
             "Error: ERR_PNPM_UNEXPECTED_PKG_CONTENT_IN_STORE package checksum mismatch",
-            1,
+            "exit 1",
             false,
         )
         .await;
@@ -4539,7 +4646,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     #[cfg(unix)]
     async fn local_install_failure_case(
         evidence: &str,
-        exit_code: i32,
+        terminate: &str,
         existing: bool,
     ) -> (PathBuf, InstallLayout, TaskInfo) {
         let root = local_install_scratch("version-failure");
@@ -4559,7 +4666,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
 if [ "$1" = "--version" ]; then printf '12.11.2\n'; exit; fi
 printf 'diagnostic evidence\n' > "$3/install-evidence"
 echo '{evidence}' >&2
-exit {exit_code}
+{terminate}
 "#
             ),
         );
@@ -5144,20 +5251,7 @@ printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
     }
 
     #[test]
-    fn a_remote_install_that_ran_out_of_memory_is_told_apart_from_a_network_failure() {
-        let log = "Progress: resolved 213, reused 0, downloaded 44\nKilled\n";
-        let memory = remote_install_failure(
-            &log.lines().map(str::to_string).collect::<Vec<_>>(),
-            Some(137),
-            &format!("{REMOTE_DATA_DIR}/logs/install-t-1-npm-3.log"),
-        );
-        assert!(memory.contains("内存不够"), "{memory}");
-        assert!(
-            memory.contains("Killed"),
-            "理由要带上日志里的证据：{memory}"
-        );
-        assert!(memory.contains(REMOTE_DATA_DIR), "要说清日志在哪：{memory}");
-
+    fn a_remote_install_network_failure_keeps_the_reported_evidence() {
         let network = remote_install_failure(
             &[
                 "npm http fetch GET 200 https://registry.npmjs.org/@deepseek-ai%2fdsh".to_string(),
@@ -5171,22 +5265,10 @@ printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
             network.contains("ECONNREFUSED"),
             "理由要带上日志里的证据：{network}"
         );
-        assert_ne!(memory, network, "两种失败必须给得出不同的理由");
+    }
 
-        assert_eq!(
-            classify_remote_install_failure("", Some(137)),
-            RemoteInstallFailure::OutOfMemory
-        );
-        let killed = remote_install_failure(
-            &["Progress: resolved 213".to_string(), "Killed".to_string()],
-            None,
-            &format!("{REMOTE_DATA_DIR}/logs/install-t-1-npm-2.log"),
-        );
-        assert!(killed.contains("内存不够"), "{killed}");
-        assert_eq!(
-            classify_remote_install_failure("pnpm: unknown option", Some(1)),
-            RemoteInstallFailure::Other
-        );
+    #[test]
+    fn an_unclassified_remote_install_failure_keeps_the_reported_output() {
         let other = remote_install_failure(
             &["pnpm: unknown option".to_string()],
             Some(1),
