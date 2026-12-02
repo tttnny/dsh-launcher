@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ pub enum ToolSource {
     Manual,
     System,
     Fallback,
+    Unknown,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -192,7 +193,7 @@ pub(crate) fn source_of(
     if let Some((_, source)) = list.iter().find(|(exe, _)| same_file(exe, path)) {
         return *source;
     }
-    ToolSource::Fallback
+    ToolSource::Unknown
 }
 
 const PROBE_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -868,7 +869,7 @@ async fn local_runtime_status(state: &AppState, force: bool) -> RuntimeStatus {
         requirements: ToolchainRequirements::current(&managers),
         managers,
         system_env_shell: env.shell,
-        skipped_candidates: Vec::new(),
+        skipped_candidates: nvm_bin_dirs(&tool_home()).1.into_iter().collect(),
     }
 }
 
@@ -907,7 +908,8 @@ fn remote_status(tool: &crate::remote::RemoteToolStatus, manual: Option<&Path>) 
             source: Some(match tool.source.as_deref() {
                 Some("manual") => ToolSource::Manual,
                 Some("system") => ToolSource::System,
-                _ => ToolSource::Fallback,
+                Some("fallback") => ToolSource::Fallback,
+                _ => ToolSource::Unknown,
             }),
             manual_path,
         },
@@ -985,6 +987,14 @@ async fn validate_remote_manual_tool(
     if !path.starts_with('/') {
         return Err(format!(
             "远端路径要从 / 写起：{path}。远端没有本机文件选择器，请填那台机器上的绝对路径。"
+        ));
+    }
+    let directory = Path::new(path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty());
+    if directory.is_none_or(|dir| dir.to_string_lossy().contains(':')) {
+        return Err(format!(
+            "无法绑定远端 {program}「{path}」：其所在目录无法作为单个 PATH 条目。请选择其他目录中的可执行文件。"
         ));
     }
     match crate::remote::probe_manual_tool(transport, host, path).await {
@@ -1124,43 +1134,105 @@ fn fnm_bin_dirs(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+fn nvm_bin_dirs(home: &Path) -> (Vec<PathBuf>, Option<SkippedCandidate>) {
     let root = home.join(".nvm");
-    if !root.is_dir() {
-        return Vec::new();
-    }
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut versions: Vec<_> = std::fs::read_dir(root.join("versions/node"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = semver::Version::parse(name.to_str()?.strip_prefix('v')?).ok()?;
+            let bin = entry.path().join("bin");
+            bin.is_dir().then_some((version, bin))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
 
-    if let Ok(raw) = std::fs::read_to_string(root.join("alias").join("default")) {
-        let alias = raw.trim();
-        if semver::Version::parse(alias.strip_prefix('v').unwrap_or(alias)).is_ok() {
-            let bin = root.join("versions").join("node").join(alias).join("bin");
-            if bin.is_dir() {
-                dirs.push(bin);
-            }
-        }
+    let aliases = root.join("alias");
+    let default = aliases.join("default");
+    let mut skipped = None;
+    match read_nvm_alias(&default) {
+        Ok(alias) => match resolve_nvm_alias(&aliases, alias, &versions) {
+            Some(index) => versions[..=index].rotate_right(1),
+            None => skipped = Some(nvm_alias_skipped(&default)),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => skipped = Some(nvm_alias_skipped(&default)),
     }
+    (versions.into_iter().map(|(_, bin)| bin).collect(), skipped)
+}
 
-    if let Ok(rd) = std::fs::read_dir(root.join("versions").join("node")) {
-        let mut found: Vec<(semver::Version, PathBuf)> = rd
-            .filter_map(|e| {
-                let e = e.ok()?;
-                let name = e.file_name().to_string_lossy().into_owned();
-                let ver = name
-                    .strip_prefix('v')
-                    .and_then(|s| semver::Version::parse(s).ok())?;
-                Some((ver, e.path()))
-            })
-            .collect();
-        found.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, p) in found {
-            let bin = p.join("bin");
-            if bin.is_dir() && !dirs.contains(&bin) {
-                dirs.push(bin);
-            }
+fn resolve_nvm_alias(
+    aliases: &Path,
+    mut target: String,
+    versions: &[(semver::Version, PathBuf)],
+) -> Option<usize> {
+    let mut seen = HashSet::new();
+    loop {
+        let name = target.trim();
+        if !seen.insert(name.to_owned()) {
+            return None;
         }
+        let leaf = name.strip_prefix("lts/").unwrap_or(name);
+        if leaf.is_empty() || leaf.contains(['/', '#']) || matches!(leaf, "." | "..") {
+            return None;
+        }
+        match read_nvm_alias(&aliases.join(name)) {
+            Ok(alias) => {
+                target = alias;
+                continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        if name == "node" {
+            return versions
+                .iter()
+                .position(|(version, bin)| version.pre.is_empty() && has_nvm_node(bin));
+        }
+        if let Ok(exact) = semver::Version::parse(name.strip_prefix('v').unwrap_or(name)) {
+            return versions
+                .iter()
+                .position(|(version, bin)| *version == exact && has_nvm_node(bin));
+        }
+        let requirement =
+            semver::VersionReq::parse(&format!("={}", name.strip_prefix('v').unwrap_or(name)))
+                .ok()?;
+        return versions
+            .iter()
+            .position(|(version, bin)| requirement.matches(version) && has_nvm_node(bin));
     }
-    dirs
+}
+
+fn read_nvm_alias(path: &Path) -> std::io::Result<String> {
+    if !path.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    std::fs::read_to_string(path)
+}
+
+fn has_nvm_node(bin: &Path) -> bool {
+    let Ok(metadata) = bin.join("node").metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
+}
+
+fn nvm_alias_skipped(path: &Path) -> SkippedCandidate {
+    SkippedCandidate {
+        tool: "node".into(),
+        path: path.to_string_lossy().into_owned(),
+        version: String::new(),
+        reason: "nvm-alias-unresolved".into(),
+        major: None,
+    }
 }
 
 fn pnpm_bin_dirs(home: &Path) -> Vec<PathBuf> {
@@ -1191,12 +1263,16 @@ fn pnpm_bin_dirs(home: &Path) -> Vec<PathBuf> {
 
 pub(crate) const PROBE_CWD: &str = "/";
 
-fn tool_fallback_bins() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
+fn tool_home() -> PathBuf {
+    std::env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn tool_fallback_bins() -> Vec<PathBuf> {
+    let home = tool_home();
     let mut dirs = fnm_bin_dirs(&home);
-    for d in nvm_bin_dirs(&home) {
+    for d in nvm_bin_dirs(&home).0 {
         if !dirs.contains(&d) {
             dirs.push(d);
         }
@@ -1307,26 +1383,62 @@ mod tests {
         std::fs::create_dir_all(home.join(".nvm/versions/node/v20.11.0/bin")).unwrap();
         std::fs::create_dir_all(home.join(".nvm/versions/node/v24.16.0/bin")).unwrap();
 
-        let dirs = nvm_bin_dirs(&home);
+        let dirs = nvm_bin_dirs(&home).0;
         assert_eq!(dirs[0], home.join(".nvm/versions/node/v24.16.0/bin"));
 
         std::fs::create_dir_all(home.join(".nvm/alias")).unwrap();
+        fake_exe(
+            &home.join(".nvm/versions/node/v20.11.0/bin"),
+            "node",
+            "v20.11.0",
+        );
         std::fs::write(home.join(".nvm/alias/default"), "v20.11.0\n").unwrap();
-        let dirs = nvm_bin_dirs(&home);
+        let dirs = nvm_bin_dirs(&home).0;
         assert_eq!(dirs[0], home.join(".nvm/versions/node/v20.11.0/bin"));
 
         std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]
-    fn nvm_dirs_ignore_indirect_alias_and_missing_root() {
+    fn nvm_dirs_follow_lts_and_named_aliases() {
         let home = tmp_home("nvm-test");
-        std::fs::create_dir_all(home.join(".nvm/alias")).unwrap();
-        std::fs::write(home.join(".nvm/alias/default"), "lts/*\n").unwrap();
-        assert!(nvm_bin_dirs(&home).is_empty());
+        let lts = home.join(".nvm/versions/node/v22.14.0/bin");
+        let newest = home.join(".nvm/versions/node/v25.1.0/bin");
+        std::fs::create_dir_all(&lts).unwrap();
+        std::fs::create_dir_all(&newest).unwrap();
+        fake_exe(&lts, "node", "v22.14.0");
+        fake_exe(&newest, "node", "v25.1.0");
+        let aliases = home.join(".nvm/alias");
+        std::fs::create_dir_all(aliases.join("lts")).unwrap();
+        std::fs::write(aliases.join("lts/*"), "lts/jod\n").unwrap();
+        std::fs::write(aliases.join("lts/jod"), "v22.14.0\n").unwrap();
+        std::fs::write(aliases.join("work node"), "lts/*\n").unwrap();
+        for alias in ["lts/*", "work node"] {
+            std::fs::write(aliases.join("default"), alias).unwrap();
+            assert_eq!(nvm_bin_dirs(&home).0, vec![lts.clone(), newest.clone()]);
+        }
+        std::fs::write(aliases.join("default"), "node\n").unwrap();
+        let (dirs, skipped) = nvm_bin_dirs(&home);
+        assert_eq!(dirs, vec![newest.clone(), lts.clone()]);
+        assert!(skipped.is_none());
+
+        std::fs::write(aliases.join("loop"), "default").unwrap();
+        std::fs::create_dir(aliases.join("not-a-file")).unwrap();
+        for alias in [
+            "v99.0.0",
+            "lts/missing",
+            "loop",
+            "lts/../default",
+            "not-a-file",
+        ] {
+            std::fs::write(aliases.join("default"), alias).unwrap();
+            let (dirs, skipped) = nvm_bin_dirs(&home);
+            assert_eq!(dirs, vec![newest.clone(), lts.clone()]);
+            assert_eq!(skipped.unwrap().reason, "nvm-alias-unresolved");
+        }
 
         let bare = tmp_home("nvm-bare");
-        assert!(nvm_bin_dirs(&bare).is_empty());
+        assert!(nvm_bin_dirs(&bare).0.is_empty());
         std::fs::remove_dir_all(&home).ok();
         std::fs::remove_dir_all(&bare).ok();
     }
@@ -1483,11 +1595,19 @@ mod tests {
             ToolSource::Manual,
             "the same file as the pick is still the pick"
         );
-        assert_eq!(
-            source_of("node", Path::new("/nowhere/bin/node"), Some(&picked), &[]),
-            ToolSource::Fallback,
-            "a file nothing in the list names is the launcher's own find"
+        let old_binding = fake_exe(&alias_dir, "old-node", "v22.14.0");
+        let status = status_from(
+            "node",
+            &Some(crate::config::BoundTool {
+                path: old_binding.clone(),
+                version: "v22.14.0".into(),
+            }),
+            Some(&picked),
+            &[],
         );
+        assert!(status.installed);
+        assert_eq!(status.path.as_deref(), old_binding.to_str());
+        assert_eq!(status.source, Some(ToolSource::Unknown));
 
         std::fs::remove_dir_all(&picked_dir).ok();
         std::fs::remove_dir_all(&alias_dir).ok();
@@ -1521,7 +1641,7 @@ mod tests {
                 Some(&manual),
                 &system_dirs
             ),
-            ToolSource::Fallback
+            ToolSource::Unknown
         );
 
         std::fs::remove_dir_all(&manual_dir).ok();
@@ -1738,8 +1858,11 @@ mod tests {
         assert_eq!(status.node.source, Some(ToolSource::Manual));
         assert!(status.node_below_recommended, "低版本要如实提示");
         assert!(
-            status.skipped_candidates.is_empty(),
-            "本机不跳过任何候选：{:?}",
+            status
+                .skipped_candidates
+                .iter()
+                .all(|candidate| candidate.reason != "below-minimum"),
+            "本机不因版本门槛跳过候选：{:?}",
             status.skipped_candidates
         );
     }
@@ -2008,7 +2131,11 @@ mod tests {
             ))
             .answering(crate::remote::testing::FakeAnswer::stdout(
                 crate::remote::testing::environment_stdout(
-                    crate::remote::testing::remote_tool("/opt/pick/node", "v22.14.0", "manual"),
+                    crate::remote::testing::remote_tool(
+                        "/opt/tool space/node",
+                        "v22.14.0",
+                        "manual",
+                    ),
                     crate::remote::testing::remote_tool_missing(vec![]),
                     &[],
                 ),
@@ -2032,17 +2159,47 @@ mod tests {
         assert!(err.contains("pnpm 9") && err.contains("ssh lab "), "{err}");
         assert!(nothing_written(&state, &remote_id), "被拒绝的指定不能落库");
 
-        let status =
-            set_toolchain_override_for(&state, "node", Some("/opt/pick/node"), Some(&remote_id))
-                .await
-                .unwrap();
+        let status = set_toolchain_override_for(
+            &state,
+            "node",
+            Some("/opt/tool space/node"),
+            Some(&remote_id),
+        )
+        .await
+        .unwrap();
         assert_eq!(status.node.source, Some(ToolSource::Manual));
         assert_eq!(
             persisted(&state, &remote_id)
                 .toolchain_overrides
                 .node
                 .as_deref(),
-            Some(Path::new("/opt/pick/node"))
+            Some(Path::new("/opt/tool space/node"))
+        );
+        let (host, target) = env_host(&state, Some(&remote_id)).unwrap();
+        let EnvHost::Remote(target) = target else {
+            panic!("expected remote host")
+        };
+        let (node, dirs) = remote_spawn_tools(&state, &host, &target).await.unwrap();
+        assert_eq!(node, Path::new("/opt/tool space/node"));
+        assert_eq!(dirs, vec!["/opt/tool space"]);
+        let err = set_toolchain_override_for(
+            &state,
+            "node",
+            Some("/opt/bad:path/node"),
+            Some(&remote_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("PATH") && err.contains("/opt/bad:path/node"),
+            "{err}"
+        );
+        assert_eq!(
+            persisted(&state, &remote_id)
+                .toolchain_overrides
+                .node
+                .as_deref(),
+            Some(Path::new("/opt/tool space/node"))
         );
     }
 

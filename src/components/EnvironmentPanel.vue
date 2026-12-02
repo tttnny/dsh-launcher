@@ -107,14 +107,19 @@ function commandDesc(id: ToolId): string {
 }
 
 function sourceLabel(tool: ToolRow): string {
-  if (!tool.ok) return '系统环境变量里没有，常用安装目录里也没有'
   if (tool.source === 'system') return '来自系统环境变量'
   if (tool.source === 'fallback') return '启动器在常用安装目录里找到的'
   if (tool.source === 'manual') return '你手动指定的路径'
-  return ''
+  return '来源未知'
 }
 
 function skippedReason(candidate: SkippedCandidate): string {
+  if (candidate.reason === 'invalid-path-directory') {
+    return candidate.path + ' 的所在目录无法加入 PATH，已跳过'
+  }
+  if (candidate.reason === 'nvm-alias-unresolved') {
+    return '无法解析 nvm 默认别名：' + candidate.path
+  }
   if (candidate.reason === 'below-minimum') {
     return (
       candidate.path +
@@ -290,6 +295,12 @@ onUnmounted(() => {
                 >{{ tool.version }}</span
               >
               <span v-else-if="!detecting" class="tag tag--danger">未安装</span>
+            </div>
+            <div v-if="tool.ok" class="field-hint">
+              {{ sourceLabel(tool) }}
+              <div v-if="tool.path" class="env-path mono" :title="tool.path">
+                {{ tool.path }}
+              </div>
             </div>
             <div v-if="tool.broken" class="error-text">
               指定的路径已不可用，已改回自动检测

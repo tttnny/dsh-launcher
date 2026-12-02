@@ -165,7 +165,7 @@ export interface InstanceStatus {
   exit_code: number | null
 }
 
-export type ToolSource = 'manual' | 'system' | 'fallback'
+export type ToolSource = 'manual' | 'system' | 'fallback' | 'unknown'
 
 export interface ToolStatus {
   installed: boolean

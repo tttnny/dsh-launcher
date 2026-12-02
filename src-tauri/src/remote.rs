@@ -1046,6 +1046,15 @@ dsh_pick() {
   dsh_sep=
 
   while read -r dsh_source dsh_path; do
+    case "${dsh_path%/*}" in
+      *:*)
+        if [ "$dsh_source" = manual ]; then
+          dsh_skipped="$dsh_skipped$dsh_sep{\"path\":\"$(dsh_esc "$dsh_path")\",\"version\":\"\",\"reason\":\"invalid-path-directory\"}"
+          dsh_sep=,
+        fi
+        continue
+        ;;
+    esac
     dsh_version=$(dsh_version_of "$dsh_path") || {
       if [ "$dsh_source" = manual ]; then
         dsh_skipped="$dsh_skipped$dsh_sep{\"path\":\"$(dsh_esc "$dsh_path")\",\"version\":\"\",\"reason\":\"unusable\"}"
@@ -4760,6 +4769,18 @@ const wait = setInterval(() => {
         assert_eq!(env.node.skipped.len(), 1);
         assert_eq!(env.node.skipped[0].path, missing.to_string_lossy());
         assert_eq!(env.node.skipped[0].reason, "unusable");
+
+        let old_pick = fake_tool(&home, "old:tools/node", "v24.0.0");
+        let env = run_probe(&home, &path, old_pick.to_str(), &[]);
+        assert_eq!(env.node.path.as_deref(), good.to_str());
+        assert_eq!(env.node.source.as_deref(), Some("system"));
+        assert_eq!(env.node.skipped[0].path, old_pick.to_string_lossy());
+        assert_eq!(env.node.skipped[0].reason, "invalid-path-directory");
+
+        let spaced = fake_tool(&home, "tool bin/node", "v24.0.0");
+        let env = run_probe(&home, &path, spaced.to_str(), &[]);
+        assert_eq!(env.node.path.as_deref(), spaced.to_str());
+        assert_eq!(env.node.source.as_deref(), Some("manual"));
     }
 
     #[test]
