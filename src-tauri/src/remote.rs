@@ -4,7 +4,7 @@ use crate::ssh::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const MARK: &str = "<<<DSH-JSON>>>";
@@ -541,6 +541,8 @@ pub(crate) struct InstallClaim {
     complete: String,
     owner: String,
     bin_probe: String,
+    versions_dir: PathBuf,
+    version_dir: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -571,6 +573,8 @@ impl InstallClaim {
                 .into_owned(),
             owner: task_id.to_string(),
             bin_probe: cli_layout_probe(version_dir),
+            versions_dir: data_dir.join("versions"),
+            version_dir: version_dir.to_path_buf(),
         }
     }
 
@@ -601,6 +605,38 @@ impl InstallClaim {
         let out = self
             .run(transport, host, "run", &self.complete_argv())
             .await?;
+        decode_ack(&out)
+    }
+
+    pub(crate) async fn remove_version(
+        &self,
+        transport: &dyn HostTransport,
+        host: &RemoteHost,
+    ) -> Result<(), HostError> {
+        let dir = &self.version_dir;
+        if dir.parent() != Some(self.versions_dir.as_path())
+            || dir
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || !dir.is_absolute()
+            || self
+                .versions_dir
+                .parent()
+                .is_none_or(|data_dir| data_dir.parent().is_none())
+        {
+            return Err(HostError::remote_command(format!(
+                "拒绝删除远端版本目录之外的路径 {}",
+                dir.display()
+            )));
+        }
+        let dir = dir.to_string_lossy();
+        let versions = quote(&self.versions_dir.to_string_lossy());
+        let version = quote(&dir);
+        let remove = remove_dir_script(&dir);
+        let script = format!(
+            "if [ -L {versions} ] || [ -L {version} ]; then printf '%s\n' '版本目录路径含符号链接，已保留现场' >&2; exit 3; fi\n{remove}"
+        );
+        let out = self.run_owned(transport, host, script).await?;
         decode_ack(&out)
     }
 
