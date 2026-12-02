@@ -88,6 +88,7 @@ test('toolchain and file-opening calls send the keys declared by Rust', () => {
     'open_launcher_directory',
     'open_launcher_log',
     'open_instance_log',
+    'open_instance_directory',
   ]
   for (const name of relevant) {
     const [, module] = registered.find((entry) => entry[2] === name)

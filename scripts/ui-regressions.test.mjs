@@ -1194,6 +1194,53 @@ test(
       )
 
       await runScenario(
+        '63 preview uses hostId and ignores host_id when reading runtime status',
+        async () => {
+          await goto('host-parameter-contract')
+          const samples = await evaluate(`await (async () => {
+            const { api } = await import('/api/index.ts')
+            const { call } = await import('/api/tauri.ts')
+            const remote = await api.getRuntimeStatus(false, 'host-aliyun')
+            const misspelled = await call('get_runtime_status', { host_id: 'host-aliyun' })
+            return [remote, misspelled].map(({ host_id, node }) => [host_id, node.path])
+          })()`)
+          assert.deepEqual(samples, [
+            ['host-aliyun', '/home/demo/.nvm/versions/node/v22.14.0/bin/node'],
+            ['host-local', '/usr/local/bin/node'],
+          ])
+        },
+      )
+
+      await runScenario(
+        '63 preview opens the instance directory only for a valid local instanceId',
+        async () => {
+          await goto('instance-directory-contract')
+          const openDirectory = (id) =>
+            `await (await import('/api/index.ts')).api.openInstanceDirectory(${JSON.stringify(id)})`
+          assert.equal(
+            await evaluate(openDirectory('i-main')),
+            '/Users/demo/Library/Application Support/dsh-launcher',
+          )
+          await assert.rejects(
+            evaluate(openDirectory('i-remote')),
+            /DSH_HOME 目录不在本机/,
+          )
+          for (const args of [undefined, { instance_id: 'i-main' }]) {
+            await assert.rejects(
+              evaluate(
+                `await (await import('/api/tauri.ts')).call('open_instance_directory', ${JSON.stringify(args)})`,
+              ),
+              /instanceId/,
+            )
+          }
+          await assert.rejects(
+            evaluate(openDirectory('missing-instance')),
+            /实例不存在/,
+          )
+        },
+      )
+
+      await runScenario(
         'preview downloads report progress through the public API',
         async () => {
           await goto('download-contract')

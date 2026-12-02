@@ -1584,10 +1584,14 @@ export async function mockCall<T>(
     case 'open_instance_log':
       fail('仅桌面支持')
     case 'open_instance_directory': {
-      const inst = db.instances.find((i) => i.id === String(args?.instanceId))
-      const home = db.homes.find((h) => h.id === inst?.home_id)
+      const instanceId = args?.instanceId
+      if (typeof instanceId !== 'string') fail('缺少有效的 instanceId 参数')
+      const inst = db.instances.find((i) => i.id === instanceId)
+      if (!inst) fail('实例不存在')
+      const home = db.homes.find((h) => h.id === inst.home_id)
+      if (!home) fail('DSH_HOME 不存在')
       refuseRemotePathTouches(
-        hostOf(db, home?.host_id ?? LOCAL_HOST_ID),
+        hostOf(db, home.host_id ?? LOCAL_HOST_ID),
         'DSH_HOME 目录',
       )
       return LOCAL_DATA_DIR as T
