@@ -68,6 +68,7 @@ export interface DshVersion {
   id: string
   version: string
   dir: string
+  dedicated_home_users?: string[]
   dedicated_home: string
   host_id?: string
   bin_ready: boolean
@@ -126,6 +127,13 @@ export interface DoctorReport {
   profile: string
   findings: DoctorFinding[]
 }
+
+export type WindowAction =
+  | { kind: 'navigate'; value: string }
+  | { kind: 'deep_link'; value: string }
+  | { kind: 'health'; value: DoctorReport }
+  | { kind: 'open_help' }
+  | { kind: 'check_update' }
 
 export interface FullDiskAccessStatus {
   supported: boolean
@@ -259,6 +267,7 @@ export interface PluginView {
 }
 
 export interface ChangeOutcome {
+  instanceId?: string | null
   changed: boolean
   application: string
   stage: string

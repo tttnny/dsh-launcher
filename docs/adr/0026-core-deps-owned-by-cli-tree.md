@@ -22,10 +22,11 @@ Profile 也可以有自己的 `dependencies`。如果 Profile 的 `node_modules`
   的原生管理（ADR-0001），启动器不代它改依赖。
 - 启动本机实例前做一次依赖树预检（`doctor::inspect`），看两件事：
   1. 所选版本与 CLI 树里 `@deepseek-ai/dsh` 的版本不一致，或者读不到这份信息 → 提示级。
-  2. Profile 的 `node_modules` 里出现核心包 → 提示级；这一份的版本与 CLI 树里的不同代
+  2. Profile 的 `node_modules` 里出现独立的核心包副本 → 提示级；这一份的版本与 CLI 树里的不同代
      → 错误级（就是背景里那个静默失败）。
+     指向 CLI 同一包目录的链接可以借用。核心包目录读不到时提示无法完成检查。
 - 报告是建议性的：只上报、记日志、在界面上显示，**不阻止启动**，不改依赖，也不替用户修
-  （`doctor::log_report` 与 `instance://health` 事件）。
+  （`doctor::log_report`、主窗口操作队列与托盘启动汇总）。
 - 只查本机实例：版本树与 Profile 在实例所属的那台机器上，而本机的 `fs` 读远端路径会读到
   这台 Mac 上同名的地方（ADR-0006）。远端实例跳过，给一份空报告，而不是报一个错的。
 - 诊断入口与启动前的检查是同一份实现：`check_instance_health` 命令和 `start_instance`
@@ -33,8 +34,7 @@ Profile 也可以有自己的 `dependencies`。如果 Profile 的 `node_modules`
 
 ## 后果
 
-- 核心包的解析必须维持同一来源。Profile 里出现核心包这件事本身就要报，哪怕版本与 CLI 树
-  一样——它不是版本问题，是「不该有」。
+- 核心包的解析必须维持同一来源。Profile 中有独立副本就要报告，即使版本号与 CLI 树相同。
 - 普通工具库不按核心包处理：`cosmokit`、`schemastery` 这类插件常用库不参与 DSH 的调度
   与单例状态，报它们只会制造噪音。
 - 结论分两级：重复核心包（同代）是提示，混代是错误。前者可疑，后者一定会坏，页面上要分开。

@@ -4,21 +4,27 @@ import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import { useLauncherStore } from '@/stores/launcher'
 import { api } from '@/api'
-import { LOCAL_HOST_ID, type DshInstance, type ThemeMode } from '@/api/types'
 import {
-  MENU_NAVIGATE_EVENTS,
+  LOCAL_HOST_ID,
+  type DshInstance,
+  type InstanceStatus,
+  type ThemeMode,
+} from '@/api/types'
+import {
   handleAppKeydown,
   resolveMenuRoute,
   type ShortcutRoute,
 } from '@/shortcuts'
 import AppRail from '@/components/AppRail.vue'
 import DlIcon from '@/components/DlIcon.vue'
+import { preferredProfile, useProfiles } from '@/composables/useProfiles'
 import { useLauncherUpdate } from '@/composables/useLauncherUpdate'
 import launcherIcon from '../src-tauri/icons/128x128@2x.png'
 
 const route = useRoute()
 const router = useRouter()
 const store = useLauncherStore()
+const { loadForHome, profilesError, refreshLoadedProfiles } = useProfiles()
 const isTauri = api.isTauri
 const contentEl = ref<HTMLElement | null>(null)
 const {
@@ -62,6 +68,7 @@ function onSystemThemeChange() {
 
 onMounted(async () => {
   await store.init()
+  if (windowActionsDisposed) return
   if (store.initErrors.length) {
     Message.error(`启动时有数据读取失败：${store.initErrors.join('；')}`)
   }
@@ -69,9 +76,8 @@ onMounted(async () => {
   themeMedia.addEventListener('change', onSystemThemeChange)
   void checkUpdate(false)
 
-  await setupLaunchDeepLink()
   window.addEventListener('keydown', onAppKeydown)
-  await setupMenuListeners()
+  await setupWindowActions()
 })
 
 function goShortcut(name: ShortcutRoute) {
@@ -90,6 +96,7 @@ async function refreshAll() {
     store.refreshInstances(),
     store.loadHostResources(store.currentHostId),
     store.checkRuntime(),
+    refreshLoadedProfiles(),
   ])
 }
 
@@ -110,22 +117,72 @@ function backShortcut() {
   router.back()
 }
 
-let unlistenMenu: (() => void)[] = []
+let unlistenWindowActions: (() => void) | undefined
+let windowActionsDisposed = false
+let windowActionsPending = false
+let drainingWindowActions = false
 
-async function setupMenuListeners() {
+async function setupWindowActions() {
   if (!isTauri) return
   try {
-    const { listen } = await import('@tauri-apps/api/event')
-    for (const name of MENU_NAVIGATE_EVENTS) {
-      const un = await listen<unknown>(name, (event) => {
-        const target = resolveMenuRoute(event.payload)
-        if (target) goShortcut(target)
-      })
-      unlistenMenu.push(un)
+    const unlisten = await api.subscribeWindowActions(requestWindowActions)
+    if (windowActionsDisposed) {
+      unlisten()
+      return
     }
-    unlistenMenu.push(await listen('check-update', () => void checkUpdate()))
-    unlistenMenu.push(await listen('open-help', () => void onMenuOpenHelp()))
-  } catch {}
+    unlistenWindowActions = unlisten
+    requestWindowActions()
+  } catch (error) {
+    Message.error(`无法接收菜单操作和启动请求：${error}`)
+  }
+}
+
+function requestWindowActions() {
+  windowActionsPending = true
+  if (!drainingWindowActions) void drainWindowActions()
+}
+
+async function drainWindowActions() {
+  drainingWindowActions = true
+  try {
+    while (windowActionsPending && !windowActionsDisposed) {
+      windowActionsPending = false
+      const action = await api.takeWindowAction()
+      if (!action || windowActionsDisposed) continue
+      windowActionsPending = true
+      switch (action.kind) {
+        case 'navigate': {
+          const target = resolveMenuRoute(action.value)
+          if (target) goShortcut(target)
+          break
+        }
+        case 'open_help':
+          void onMenuOpenHelp()
+          break
+        case 'check_update':
+          void checkUpdate()
+          break
+        case 'deep_link':
+          handleDeepLink(action.value)
+          break
+        case 'health': {
+          const { instance_id, profile, findings } = action.value
+          const name = store.instanceById(instance_id)?.name ?? instance_id
+          const message = `实例「${name}」的 Profile「${profile}」依赖自检：${findings.map((finding) => finding.message).join('；')}`
+          if (findings.some((finding) => finding.level === 'error')) {
+            Message.error(message)
+          } else {
+            Message.warning(message)
+          }
+          break
+        }
+      }
+    }
+  } catch (error) {
+    Message.error(`读取菜单操作和启动请求失败：${error}`)
+  } finally {
+    drainingWindowActions = false
+  }
 }
 
 async function onMenuOpenHelp() {
@@ -134,18 +191,6 @@ async function onMenuOpenHelp() {
   } catch (e) {
     Message.error(String(e))
   }
-}
-
-let unlistenDeepLink: (() => void) | undefined
-
-async function setupLaunchDeepLink() {
-  if (!isTauri) return
-  const pending = await api.pendingDeepLink()
-  if (pending) handleDeepLink(pending)
-  const { listen } = await import('@tauri-apps/api/event')
-  unlistenDeepLink = await listen<string>('deep-link', (event) =>
-    handleDeepLink(event.payload),
-  )
 }
 
 function handleDeepLink(raw: string) {
@@ -171,40 +216,60 @@ async function launchFromDeepLink(u: URL) {
     return
   }
   try {
-    const state = store.statusOf(inst.id).state
-    if (state !== 'running' && state !== 'starting') {
-      const profile =
-        u.searchParams.get('profile') || inst.default_profile || 'web'
+    const previous = store.statusById[inst.id]
+    if (previous?.state !== 'running' && previous?.state !== 'starting') {
+      const requested = u.searchParams.get('profile')
+      let profile = requested || undefined
+      if (!profile) {
+        const profiles = await loadForHome(inst.home_id, true)
+        if (!profiles)
+          throw new Error(profilesError[inst.home_id] ?? '读取 Profile 失败')
+        const current = store.instanceById(inst.id)
+        if (!current || current.home_id !== inst.home_id)
+          throw new Error('实例的数据目录已更改，请重新打开启动链接')
+        profile = preferredProfile(current, profiles, { bootstrapWeb: true })
+        if (!profile)
+          throw new Error(
+            '请在启动链接中指定 Profile，或先为实例设置默认 Profile',
+          )
+      }
       await api.startInstance(inst.id, profile)
     }
-    await openBrowserWhenReady(inst.id)
+    await openBrowserWhenReady(inst.id, previous)
   } catch (e) {
     Message.error(String(e))
   }
 }
 
-async function openBrowserWhenReady(id: string) {
+async function openBrowserWhenReady(id: string, previous?: InstanceStatus) {
   const deadline = Date.now() + 120_000
-  for (;;) {
-    const st = store.statusOf(id)
-    if (st.state === 'running' && st.url) {
+  while (Date.now() < deadline) {
+    const status = store.statusById[id]
+    if (status?.state === 'running' && (status.url || status.remote_url)) {
       await api.openInstanceWindow(id)
       return
     }
-    if (st.state === 'exited' || Date.now() > deadline) {
-      await api.openInstanceWindow(id)
-      return
+    if (status && status !== previous) {
+      if (status.state === 'exited') {
+        const code =
+          status.exit_code == null ? '' : `（退出码 ${status.exit_code}）`
+        throw new Error(`实例在可以打开之前已退出${code}`)
+      }
+      if (status.state === 'stopped')
+        throw new Error('实例在可以打开之前已停止')
+      if (status.state === 'unreachable')
+        throw new Error('实例所在的主机无法连接')
     }
-    await new Promise((r) => setTimeout(r, 500))
+    await new Promise((resolve) => setTimeout(resolve, 500))
   }
+  throw new Error('等待实例可以打开超时，请查看实例状态和日志')
 }
 
 onUnmounted(() => {
   themeMedia.removeEventListener('change', onSystemThemeChange)
   window.removeEventListener('keydown', onAppKeydown)
-  unlistenDeepLink?.()
-  unlistenMenu.forEach((un) => un())
-  unlistenMenu = []
+  windowActionsDisposed = true
+  unlistenWindowActions?.()
   store.dispose()
 })
 

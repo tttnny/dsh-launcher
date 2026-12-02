@@ -22,6 +22,7 @@ import type {
   TaskInfo,
   TaskLog,
   TaskProgress,
+  WindowAction,
 } from './types'
 import type { Listener } from './mock'
 import {
@@ -30,6 +31,7 @@ import {
   subscribeTauriInstanceStatus,
   subscribeTauriTaskProgress,
   subscribeTauriTaskLog,
+  subscribeTauriWindowActions,
 } from './tauri'
 
 let fullDiskAccessPanelQueue: Promise<unknown> = Promise.resolve()
@@ -80,8 +82,18 @@ export const api = {
     call<DshVersion[]>('list_versions', { hostId }),
   fetchAvailableVersions: (hostId?: string) =>
     call<RemoteVersion[]>('fetch_available_versions', { hostId }),
-  removeVersion: (id: string, hostId?: string) =>
-    call<void>('remove_version', { id, hostId }),
+  removeVersion: (
+    id: string,
+    hostId?: string,
+    expectedDedicatedHome?: string,
+    keepDedicatedHome?: boolean,
+  ) =>
+    call<void>('remove_version', {
+      id,
+      hostId,
+      expectedDedicatedHome,
+      keepDedicatedHome,
+    }),
   setVersionPathLink: (id: string | null, hostId?: string) =>
     call<void>('set_version_path_link', { id, hostId }),
   startInstallVersionTask: (version: string, hostId?: string) =>
@@ -125,7 +137,9 @@ export const api = {
     call<void>('clear_instance_icon', { instanceId }),
   readInstanceIcon: (instanceId: string) =>
     call<string | null>('read_instance_icon', { instanceId }),
-  pendingDeepLink: () => call<string | null>('pending_deep_link'),
+  takeWindowAction: () => call<WindowAction | null>('take_window_action'),
+  subscribeWindowActions: (cb: () => void) =>
+    isTauri ? subscribeTauriWindowActions(cb) : Promise.resolve(() => {}),
 
   startInstance: (id: string, profile: string) =>
     call<void>('start_instance', { id, profile }),

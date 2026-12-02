@@ -1,12 +1,6 @@
 export type ShortcutRoute =
   'instances' | 'install' | 'data' | 'machines' | 'settings'
 
-export const MENU_NAVIGATE_EVENTS = [
-  'menu-navigate',
-  'navigate',
-  'app-navigate',
-] as const
-
 export interface ShortcutDoc {
   label: string
   keys: string[]

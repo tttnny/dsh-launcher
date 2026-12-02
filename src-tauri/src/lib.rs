@@ -1,5 +1,6 @@
 mod app_menu;
 mod applog;
+mod bounded_http;
 mod commands;
 mod config;
 mod doctor;
@@ -20,18 +21,27 @@ mod toolchain;
 mod tray;
 mod tunnel;
 mod update;
+mod window_actions;
 mod windows;
+
+#[cfg(test)]
+fn test_scratch_path(tag: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tmp")
+        .join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4()))
+}
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 pub struct AppState {
     pub config_path: std::path::PathBuf,
     pub data_dir: std::path::PathBuf,
     pub config: StdMutex<config::Config>,
     pub running: tokio::sync::Mutex<HashMap<String, process::RunningInstance>>,
+    pub(crate) lifecycle: process::Lifecycle,
     pub tasks: tokio::sync::Mutex<HashMap<String, tasks::TaskInfo>>,
     pub host_transport: Arc<dyn ssh::HostTransport>,
     pub forwards: tunnel::Forwards,
@@ -75,26 +85,52 @@ pub(crate) fn deep_link_from_args(args: &[String]) -> Option<String> {
         .cloned()
 }
 
-#[tauri::command]
-fn pending_deep_link() -> Option<String> {
-    deep_link_from_args(&std::env::args().collect::<Vec<_>>())
+fn is_launch_deep_link(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .is_ok_and(|url| url.scheme() == "dsh-launcher" && url.host_str() == Some("launch"))
+}
+
+fn deliver_deep_link(app: &tauri::AppHandle, url: String) {
+    crate::log_info!("收到启动器深链接");
+    let silent = is_launch_deep_link(&url);
+    let action = window_actions::WindowAction::DeepLink(url);
+    if silent {
+        app.state::<window_actions::WindowActions>().push(action);
+        windows::ensure_main_hidden_if_created(app);
+        window_actions::notify(app);
+    } else {
+        window_actions::show_and_enqueue(app, action);
+    }
+}
+
+fn finish_shutdown(app: &tauri::AppHandle, code: i32, restart: bool) {
+    let state = app.state::<AppState>();
+    if !state.lifecycle.begin_shutdown() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        process::kill_all(&app.state::<AppState>()).await;
+        if restart {
+            app.request_restart();
+        } else {
+            app.exit(code);
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(window_actions::WindowActions::default())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let link = deep_link_from_args(&argv);
-            let is_launch = link
-                .as_deref()
-                .map(|u| u.starts_with("dsh-launcher://launch"))
-                .unwrap_or(false);
-            if !is_launch {
-                windows::show_or_create_main(app);
-            }
-            if let Some(url) = link {
-                crate::log_info!("单实例转发 deep link: {url}");
-                let _ = app.emit("deep-link", url);
+            let handle = app.clone();
+            if let Err(e) = app.run_on_main_thread(move || match link {
+                Some(url) => deliver_deep_link(&handle, url),
+                None => windows::show_or_create_main(&handle),
+            }) {
+                crate::log_warn!("处理单实例转发失败：{e}");
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -115,18 +151,19 @@ pub fn run() {
                 let handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
-                        crate::log_info!("收到 deep link: {url}");
-                        let _ = handle.emit("deep-link", url.to_string());
+                        if url.scheme() == "dsh-launcher" {
+                            deliver_deep_link(&handle, url.to_string());
+                        }
                     }
                 });
             }
-            if deep_link_from_args(&std::env::args().collect::<Vec<_>>())
-                .map(|u| u.starts_with("dsh-launcher://launch"))
-                .unwrap_or(false)
-            {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
+            if let Some(url) = deep_link_from_args(&std::env::args().collect::<Vec<_>>()) {
+                if is_launch_deep_link(&url) {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
                 }
+                window_actions::enqueue(app.handle(), window_actions::WindowAction::DeepLink(url));
             }
             runtime::ensure_macos_paths();
             let data_dir = app.path().app_data_dir()?;
@@ -151,6 +188,7 @@ pub fn run() {
                 data_dir: data_dir.clone(),
                 config: StdMutex::new(cfg),
                 running: tokio::sync::Mutex::new(HashMap::new()),
+                lifecycle: Default::default(),
                 tasks: tokio::sync::Mutex::new(HashMap::new()),
                 host_transport: Arc::new(ssh::SshTransport::new()),
                 host_statuses: StdMutex::new(HashMap::new()),
@@ -259,7 +297,7 @@ pub fn run() {
             permissions::show_full_disk_access_drag_panel,
             permissions::close_full_disk_access_drag_panel,
             permissions::reveal_app_bundle,
-            pending_deep_link,
+            window_actions::take_window_action,
             icons::set_instance_icon,
             icons::clear_instance_icon,
             icons::read_instance_icon,
@@ -284,9 +322,19 @@ pub fn run() {
             } => {
                 api.prevent_exit();
             }
+            tauri::RunEvent::ExitRequested {
+                code: Some(code),
+                api,
+                ..
+            } => {
+                let state = app_handle.state::<AppState>();
+                if !state.lifecycle.shutdown_finished() {
+                    api.prevent_exit();
+                    finish_shutdown(app_handle, code, false);
+                }
+            }
             tauri::RunEvent::Exit => {
                 let state = app_handle.state::<AppState>();
-                process::kill_all(&state);
                 tunnel::close_all_blocking(&state);
                 update::relaunch_after_exit();
             }

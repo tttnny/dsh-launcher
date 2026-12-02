@@ -2,7 +2,9 @@ use tauri::menu::{
     AboutMetadataBuilder, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID,
     WINDOW_SUBMENU_ID,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
+
+use crate::window_actions::{show_and_enqueue, WindowAction};
 
 const ID_PREFERENCES: &str = "appmenu-preferences";
 const ID_QUIT: &str = "appmenu-quit";
@@ -14,10 +16,6 @@ const ID_VIEW_SETTINGS: &str = "appmenu-view-settings";
 const ID_SHOW_MAIN: &str = "appmenu-show-main";
 const ID_CHECK_UPDATE: &str = "appmenu-check-update";
 const ID_OPEN_HELP: &str = "appmenu-open-help";
-
-pub const EVT_MENU_NAVIGATE: &str = "menu-navigate";
-pub const EVT_CHECK_UPDATE: &str = "check-update";
-pub const EVT_OPEN_HELP: &str = "open-help";
 
 pub fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let about_meta = AboutMetadataBuilder::new()
@@ -139,38 +137,23 @@ pub fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 pub(crate) fn request_update_check(app: &AppHandle) {
-    let had_window = app.get_webview_window("main").is_some();
-    crate::windows::show_or_create_main(app);
-    if had_window {
-        if let Err(e) = app.emit(EVT_CHECK_UPDATE, ()) {
-            crate::log_warn!("菜单事件 `check-update` 转发失败: {e}");
-        }
-    }
+    show_and_enqueue(app, WindowAction::CheckUpdate);
 }
 
 pub fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
-    let show_and_emit = |app: &AppHandle, route: &str| {
-        crate::windows::show_or_create_main(app);
-        let _ = app.emit(EVT_MENU_NAVIGATE, route.to_string());
+    let navigate = |route: &str| {
+        show_and_enqueue(app, WindowAction::Navigate(route.into()));
     };
     match event.id().as_ref() {
         ID_SHOW_MAIN => crate::windows::show_or_create_main(app),
-        ID_VIEW_HOME => show_and_emit(app, "/"),
-        ID_VIEW_INSTALL => show_and_emit(app, "/install"),
-        ID_VIEW_DATA => show_and_emit(app, "/data"),
-        ID_VIEW_MACHINES => show_and_emit(app, "/machines"),
-        ID_VIEW_SETTINGS | ID_PREFERENCES => show_and_emit(app, "/settings"),
+        ID_VIEW_HOME => navigate("/"),
+        ID_VIEW_INSTALL => navigate("/install"),
+        ID_VIEW_DATA => navigate("/data"),
+        ID_VIEW_MACHINES => navigate("/machines"),
+        ID_VIEW_SETTINGS | ID_PREFERENCES => navigate("/settings"),
         ID_CHECK_UPDATE => request_update_check(app),
-        ID_OPEN_HELP => {
-            if let Err(e) = app.emit(EVT_OPEN_HELP, ()) {
-                crate::log_warn!("菜单事件 `open-help` 转发失败: {e}");
-            }
-        }
-        ID_QUIT => {
-            let state = app.state::<crate::AppState>();
-            crate::process::kill_all(&state);
-            app.exit(0);
-        }
+        ID_OPEN_HELP => show_and_enqueue(app, WindowAction::OpenHelp),
+        ID_QUIT => app.exit(0),
         _ => {}
     }
 }

@@ -1,8 +1,6 @@
 use serde::Serialize;
 use std::path::Path;
 
-pub const HEALTH_EVENT: &str = "instance://health";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FindingLevel {
@@ -45,23 +43,22 @@ fn is_core_package(name: &str) -> bool {
     short == "dsh" || short.starts_with("dsh-") || short == "cordis" || short.starts_with("cordis-")
 }
 
-fn cli_package_version(version_dir: &Path, pkg_name: &str) -> Option<String> {
+fn cli_package_path(version_dir: &Path, pkg_name: &str) -> Option<std::path::PathBuf> {
     let short = pkg_name.strip_prefix("@deepseek-ai/").unwrap_or(pkg_name);
-
-    if let Some(v) = package_version(
-        &version_dir
+    let direct = [
+        version_dir
             .join("node_modules")
             .join("@deepseek-ai")
             .join(short),
-    ) {
-        return Some(v);
-    }
-
-    if let Some(v) = package_version(&version_dir.join("packages").join(short)) {
-        return Some(v);
-    }
-    if let Some(v) = package_version(&version_dir.join("apps").join(short)) {
-        return Some(v);
+        version_dir.join("packages").join(short),
+        version_dir.join("apps").join(short),
+    ];
+    if let Some(path) = direct
+        .into_iter()
+        .chain((short == "dsh").then(|| version_dir.join("apps").join("cli")))
+        .find(|path| package_version(path).is_some())
+    {
+        return Some(path);
     }
 
     let pnpm_dir = version_dir.join("node_modules").join(".pnpm");
@@ -75,36 +72,42 @@ fn cli_package_version(version_dir: &Path, pkg_name: &str) -> Option<String> {
                     .join("node_modules")
                     .join("@deepseek-ai")
                     .join(short);
-                if let Some(v) = package_version(&pkg_path) {
-                    return Some(v);
+                if package_version(&pkg_path).is_some() {
+                    return Some(pkg_path);
                 }
             }
         }
     }
 
-    if short == "dsh" || short.starts_with("dsh-") {
-        return cli_core_version(version_dir);
-    }
-
     None
 }
 
-fn profile_core_copies(profile_dir: &Path) -> Vec<(String, Option<String>)> {
+fn profile_core_paths(profile_dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
     let scope = profile_dir.join("node_modules").join("@deepseek-ai");
-    let Ok(entries) = std::fs::read_dir(&scope) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(&scope) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&scope) {
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new())
+                }
+                _ => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
     };
-    let mut out: Vec<(String, Option<String>)> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .filter(|e| is_core_package(&e.file_name().to_string_lossy()))
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            (format!("@deepseek-ai/{name}"), package_version(&e.path()))
-        })
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if is_core_package(&entry.file_name().to_string_lossy()) {
+            let kind = entry.file_type()?;
+            if kind.is_dir() || kind.is_symlink() {
+                paths.push(entry.path());
+            }
+        }
+    }
+    paths.sort();
+    Ok(paths)
 }
 
 pub fn inspect(
@@ -136,8 +139,45 @@ pub fn inspect(
         _ => {}
     }
 
-    for (pkg, version) in profile_core_copies(profile_dir) {
-        let cli_pkg_ver = cli_package_version(version_dir, &pkg);
+    let paths = profile_core_paths(profile_dir).unwrap_or_else(|error| {
+        findings.push(DoctorFinding {
+            level: FindingLevel::Warn,
+            code: "profile-core-unreadable".to_string(),
+            message: format!("无法检查 Profile「{profile}」的核心依赖：{error}"),
+        });
+        Vec::new()
+    });
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let pkg = format!("@deepseek-ai/{name}");
+        let cli_path = cli_package_path(version_dir, &pkg);
+        let target = match std::fs::canonicalize(&path) {
+            Ok(target) => target,
+            Err(error) => {
+                findings.push(DoctorFinding {
+                    level: FindingLevel::Warn,
+                    code: "profile-core-unreadable".to_string(),
+                    message: format!("无法检查 Profile「{profile}」的核心包 {pkg}：{error}"),
+                });
+                continue;
+            }
+        };
+        if !target.is_dir()
+            || cli_path
+                .as_ref()
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .is_some_and(|cli_target| cli_target == target)
+        {
+            continue;
+        }
+        let version = package_version(&target);
+        let cli_pkg_ver = cli_path
+            .and_then(|path| package_version(&path))
+            .or_else(|| {
+                (name == "dsh" || name.starts_with("dsh-"))
+                    .then(|| cli_core.clone())
+                    .flatten()
+            });
         let mixed = match (&version, &cli_pkg_ver) {
             (Some(v), Some(core)) => v != core,
             _ => false,
@@ -204,7 +244,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("dsh-doctor-{}", uuid::Uuid::new_v4()));
+            let root = crate::test_scratch_path("doctor");
             let version_dir = root.join("versions").join("0.1.1-rc.2");
             let profile_dir = root.join("home").join("profiles").join("web");
             std::fs::create_dir_all(&version_dir).unwrap();
@@ -307,6 +347,52 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].code, "profile-core-mixed");
         assert_eq!(report.findings[0].level, FindingLevel::Error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_links_borrowing_the_cli_are_healthy_but_separate_copies_are_reported() {
+        use std::os::unix::fs::symlink;
+
+        let fx = Fixture::new();
+        fx.cli_core("0.1.1-rc.2");
+        let scope = fx.profile_dir.join("node_modules/@deepseek-ai");
+        std::fs::create_dir_all(&scope).unwrap();
+        let link = scope.join("dsh");
+        symlink(fx.version_dir.join("node_modules/@deepseek-ai/dsh"), &link).unwrap();
+        assert!(fx.run("0.1.1-rc.2").findings.is_empty());
+
+        std::fs::remove_file(&link).unwrap();
+        let private_copy = fx.profile_dir.join("node_modules/.pnpm/dsh");
+        fx.write_pkg(&private_copy, "@deepseek-ai/dsh", "0.1.0-rc.8");
+        symlink("../.pnpm/dsh", &link).unwrap();
+        let report = fx.run("0.1.1-rc.2");
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].code, "profile-core-mixed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_can_borrow_the_cli_package_from_a_source_checkout() {
+        let fx = Fixture::new();
+        let cli = fx.version_dir.join("apps/cli");
+        fx.write_pkg(&cli, "@deepseek-ai/dsh", "0.1.1-rc.2");
+        let scope = fx.profile_dir.join("node_modules/@deepseek-ai");
+        std::fs::create_dir_all(&scope).unwrap();
+        std::os::unix::fs::symlink(cli, scope.join("dsh")).unwrap();
+        assert!(fx.run("0.1.1-rc.2").findings.is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_scope_is_reported_instead_of_treated_as_empty() {
+        let fx = Fixture::new();
+        fx.cli_core("0.1.1-rc.2");
+        let node_modules = fx.profile_dir.join("node_modules");
+        std::fs::create_dir_all(&node_modules).unwrap();
+        std::fs::write(node_modules.join("@deepseek-ai"), "not a directory").unwrap();
+        let report = fx.run("0.1.1-rc.2");
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].code, "profile-core-unreadable");
     }
 
     #[test]

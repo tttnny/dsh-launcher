@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::launch;
 
 pub const MARKER: &str = "# dsh-launcher path link: ";
+static LINK_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
@@ -72,6 +73,7 @@ pub fn linked_to(state: &LinkState, versions: &[&Path]) -> Option<PathBuf> {
 }
 
 pub fn register(home: &Path, version_dir: &Path, versions: &[&Path]) -> Result<(), String> {
+    let _mutation = LINK_MUTATION.lock().unwrap();
     let state = inspect(home);
     ensure_replaceable(&state, versions)?;
 
@@ -86,21 +88,43 @@ pub fn register(home: &Path, version_dir: &Path, versions: &[&Path]) -> Result<(
     }
 
     let link = link_path(home);
-    if let Some(parent) = link.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("建立 {} 失败：{e}", parent.display()))?;
-    }
-    if fs::symlink_metadata(&link).is_ok() {
-        fs::remove_file(&link).map_err(|e| format!("替换 {} 失败：{e}", link.display()))?;
-    }
+    replace_link(&link, |staged| {
+        if executable(&target) {
+            symlink(&target, staged)?;
+        } else {
+            write_script(staged, version_dir, &target)?;
+        }
+        ensure_replaceable(&inspect(home), versions)
+    })
+}
 
-    if executable(&target) {
-        symlink(&target, &link)
-    } else {
-        write_script(&link, version_dir, &target)
+fn replace_link(
+    link: &Path,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = link.parent().ok_or("无法定位 dsh 命令目录")?;
+    fs::create_dir_all(parent).map_err(|e| format!("建立 {} 失败：{e}", parent.display()))?;
+    let staging = parent.join(format!(".dsh-launcher-link-{}", uuid::Uuid::new_v4()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder
+        .create(&staging)
+        .map_err(|e| format!("准备 dsh 命令失败：{e}"))?;
+    let staged = staging.join("dsh");
+    let result = prepare(&staged).and_then(|()| {
+        fs::rename(&staged, link).map_err(|e| format!("替换 {} 失败：{e}", link.display()))
+    });
+    let _ = fs::remove_file(staged);
+    let _ = fs::remove_dir(staging);
+    result
 }
 
 pub fn unregister(home: &Path, versions: &[&Path]) -> Result<(), String> {
+    let _mutation = LINK_MUTATION.lock().unwrap();
     let state = inspect(home);
     match state {
         LinkState::Absent => Ok(()),
@@ -116,6 +140,7 @@ pub fn unregister(home: &Path, versions: &[&Path]) -> Result<(), String> {
 }
 
 pub fn unlink_version(home: &Path, version_dir: &Path) -> Result<(), String> {
+    let _mutation = LINK_MUTATION.lock().unwrap();
     let state = inspect(home);
     let ours = match &state {
         LinkState::Symlink(target) => target.starts_with(version_dir),
@@ -204,7 +229,7 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dsh-pathlink-{tag}-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_scratch_path(&format!("pathlink-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -221,6 +246,53 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn failed_preparation_preserves_the_previous_command_and_cleans_up() {
+        let home = scratch("failed-switch");
+        let version = version_dir(&home, "v1", true);
+        register(&home, &version, &[&version]).unwrap();
+        let before = inspect(&home);
+        let link = link_path(&home);
+        let result = replace_link(&link, |staged| {
+            fs::write(staged, "incomplete command").unwrap();
+            assert_eq!(inspect(&home), before);
+            Err("preparation failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "preparation failed");
+        assert_eq!(inspect(&home), before);
+        assert_eq!(fs::read_dir(link.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_version_switches_keep_the_command_present() {
+        let home = scratch("concurrent-switch");
+        let first = version_dir(&home, "first", true);
+        let second = version_dir(&home, "second", false);
+        let versions = [first.as_path(), second.as_path()];
+        register(&home, &first, &versions).unwrap();
+        let begin = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for version in versions {
+                let home = &home;
+                let begin = &begin;
+                scope.spawn(move || {
+                    begin.wait();
+                    for _ in 0..40 {
+                        register(home, version, &versions).unwrap();
+                    }
+                });
+            }
+            begin.wait();
+            for _ in 0..160 {
+                assert!(fs::symlink_metadata(link_path(&home)).is_ok());
+            }
+        });
+        assert!(linked_to(&inspect(&home), &versions).is_some());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

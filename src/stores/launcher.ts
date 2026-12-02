@@ -11,15 +11,8 @@ import type {
   RemoteVersion,
   RuntimeStatus,
   TaskInfo,
+  TaskProgress,
 } from '@/api/types'
-
-function installLedger(tasks: TaskInfo[]): Record<string, TaskInfo> {
-  return Object.fromEntries(
-    tasks
-      .filter((t) => t.kind === 'install-version' && t.state === 'running')
-      .map((t) => [installKey(t.host_id, t.version), t]),
-  )
-}
 
 export function installKey(
   hostId: string | undefined,
@@ -30,6 +23,8 @@ export function installKey(
 
 let disposers: (() => void)[] = []
 let initRun: Promise<void> | null = null
+let taskRead = 0
+let hostRead = 0
 
 interface LauncherState {
   hosts: HostWithStatus[]
@@ -39,17 +34,14 @@ interface LauncherState {
   homeErrors: Record<string, string>
   versionsByHost: Record<string, DshVersion[]>
   versionErrors: Record<string, string>
+  resourceReadsByHost: Record<string, number>
   instances: DshInstance[]
   settings: LauncherSettings
   statusById: Record<string, InstanceStatus>
   installingVersions: Record<string, TaskInfo>
-  pendingInstallTasks: Record<
-    string,
-    { hostId: string; version: string } | null
-  >
   remoteVersionsByHost: Record<string, RemoteVersion[]>
   remoteErrors: Record<string, string>
-  remoteLoading: boolean
+  remoteReadsByHost: Record<string, number>
   runtime: RuntimeStatus | null
   loaded: boolean
   initErrors: string[]
@@ -64,6 +56,7 @@ export const useLauncherStore = defineStore('launcher', {
     homeErrors: {},
     versionsByHost: {},
     versionErrors: {},
+    resourceReadsByHost: {},
     instances: [],
     settings: {
       minimize_to_tray: true,
@@ -80,10 +73,9 @@ export const useLauncherStore = defineStore('launcher', {
     },
     statusById: {},
     installingVersions: {},
-    pendingInstallTasks: {},
     remoteVersionsByHost: {},
     remoteErrors: {},
-    remoteLoading: false,
+    remoteReadsByHost: {},
     runtime: null,
     loaded: false,
     initErrors: [],
@@ -100,6 +92,7 @@ export const useLauncherStore = defineStore('launcher', {
     homeError: (s) => s.homeErrors[s.currentHostId] ?? '',
     versionError: (s) => s.versionErrors[s.currentHostId] ?? '',
     remoteVersions: (s) => s.remoteVersionsByHost[s.currentHostId] ?? [],
+    remoteLoading: (s) => !!s.remoteReadsByHost[s.currentHostId],
     remoteError: (s) => s.remoteErrors[s.currentHostId] ?? '',
     versionById: (s) => (id: string) =>
       Object.values(s.versionsByHost)
@@ -148,6 +141,7 @@ export const useLauncherStore = defineStore('launcher', {
     },
 
     dispose() {
+      taskRead += 1
       for (const un of disposers) un()
       disposers = []
       initRun = null
@@ -157,10 +151,10 @@ export const useLauncherStore = defineStore('launcher', {
       const pending: InstanceStatus[] = []
       let live = false
       const applyStatus = (st: InstanceStatus) => {
-        if (st.state === 'stopped' || st.state === 'exited') {
-          delete this.statusById[st.id]
-        } else {
-          this.statusById[st.id] = st
+        this.statusById[st.id] = st
+        if (st.profile && (st.state === 'starting' || st.state === 'running')) {
+          const instance = this.instanceById(st.id)
+          if (instance) instance.last_profile = st.profile
         }
       }
       const unInstanceStatus = await api.onInstanceStatus((st) => {
@@ -169,6 +163,23 @@ export const useLauncherStore = defineStore('launcher', {
       })
       disposers.push(unInstanceStatus)
 
+      const unTaskProgress = await api.onTaskProgress((progress) => {
+        void this.applyTaskProgress(progress)
+      })
+      disposers.push(unTaskProgress)
+      const unTaskLog = await api.onTaskLog(({ id, line }) => {
+        const entry = Object.entries(this.installingVersions).find(
+          ([, task]) => task.id === id,
+        )
+        if (!entry) return
+        const [key, task] = entry
+        this.installingVersions[key] = {
+          ...task,
+          logs: [...task.logs.slice(-49), line],
+        }
+      })
+      disposers.push(unTaskLog)
+
       const [hosts, instances, settings, statuses, runtime, tasks] =
         await Promise.allSettled([
           api.listHosts(),
@@ -176,7 +187,7 @@ export const useLauncherStore = defineStore('launcher', {
           api.getSettings(),
           api.listInstanceStatus(),
           api.getRuntimeStatus(),
-          api.listTasks(),
+          this.refreshInstallTasks(),
         ])
       const initErrors: string[] = []
       if (hosts.status === 'fulfilled') {
@@ -212,9 +223,7 @@ export const useLauncherStore = defineStore('launcher', {
       } else {
         initErrors.push(`读取运行环境失败：${String(runtime.reason)}`)
       }
-      if (tasks.status === 'fulfilled') {
-        this.installingVersions = installLedger(tasks.value)
-      } else {
+      if (tasks.status === 'rejected') {
         initErrors.push(`读取任务列表失败：${String(tasks.reason)}`)
       }
       this.initErrors = initErrors
@@ -226,88 +235,45 @@ export const useLauncherStore = defineStore('launcher', {
       for (const host of this.hosts) {
         if (host.id !== this.currentHostId) void this.loadHostResources(host.id)
       }
+    },
 
-      const unTaskProgress = await api.onTaskProgress((p) => {
-        const claim = this.pendingInstallTasks[p.id]
-        if (claim !== undefined) delete this.pendingInstallTasks[p.id]
-        const known = Object.values(this.installingVersions).find(
-          (t) => t.id === p.id,
+    async applyTaskProgress(progress: TaskProgress) {
+      const entry = Object.entries(this.installingVersions).find(
+        ([, task]) => task.id === progress.id,
+      )
+      if (entry) {
+        const [key, task] = entry
+        if (task.state === 'running') {
+          this.installingVersions[key] = { ...task, ...progress }
+        }
+      }
+      if (progress.state === 'running') return
+      await this.refreshInstallTasks().catch(() => undefined)
+      if (progress.instance_id) {
+        await this.refreshInstances().catch(() => undefined)
+      }
+      const task =
+        entry?.[1] ??
+        Object.values(this.installingVersions).find(
+          (candidate) => candidate.id === progress.id,
         )
-        const hostId = known?.host_id ?? claim?.hostId
-        const version = known?.version ?? claim?.version
-        if (hostId == null || version == null) {
-          if (p.state === 'running') {
-            if (claim === undefined) this.pendingInstallTasks[p.id] = null
-          } else {
-            delete this.pendingInstallTasks[p.id]
-          }
-          if (p.state !== 'running' && p.instance_id) {
-            void this.refreshInstances()
-            void this.loadHostResources(this.currentHostId)
-          }
-          return
-        }
-        const key = installKey(hostId, version)
-        const previous = this.installingVersions[key]
-        if (p.state === 'running') {
-          this.installingVersions[key] = {
-            id: p.id,
-            kind: 'install-version',
-            label: version,
-            version,
-            host_id: hostId,
-            state: 'running',
-            percent: p.percent,
-            created_at: previous?.created_at ?? Date.now(),
-            message: p.message,
-            instance_id: p.instance_id ?? previous?.instance_id ?? null,
-            instance_name: previous?.instance_name ?? null,
-            logs: previous?.logs ?? [],
-          }
-          return
-        }
-        if (p.state === 'done') {
-          delete this.installingVersions[key]
-        } else {
-          this.installingVersions[key] = {
-            ...(previous ?? {
-              id: p.id,
-              kind: 'install-version',
-              label: version,
-              version,
-              host_id: hostId,
-              created_at: Date.now(),
-              instance_name: null,
-              logs: [],
-            }),
-            state: p.state,
-            percent: p.percent,
-            message: p.message,
-            instance_id: p.instance_id ?? previous?.instance_id ?? null,
-            logs: [],
-          }
-        }
-        void this.loadHostResources(hostId)
-        if (p.instance_id) void this.refreshInstances()
-      })
-      disposers.push(unTaskProgress)
-
-      const unTaskLog = await api.onTaskLog((l) => {
-        const existing = Object.values(this.installingVersions).find(
-          (t) => t.id === l.id,
-        )
-        if (!existing) return
-        if (existing.logs.length >= 1000) existing.logs.shift()
-        existing.logs.push(l.line)
-      })
-      disposers.push(unTaskLog)
+      const instance = progress.instance_id
+        ? this.instanceById(progress.instance_id)
+        : undefined
+      const hostId =
+        task?.host_id ?? (instance && (instance.host_id ?? LOCAL_HOST_ID))
+      if (hostId) await this.loadHostResources(hostId)
     },
 
     async loadHostResources(hostId: string) {
+      const request = ++hostRead
+      this.resourceReadsByHost[hostId] = request
       const [homes, versions] = await Promise.allSettled([
         api.listHomes(hostId),
         api.listVersions(hostId),
       ])
+      if (this.resourceReadsByHost[hostId] !== request) return
+      delete this.resourceReadsByHost[hostId]
       if (homes.status === 'fulfilled') {
         this.homesByHost[hostId] = homes.value
         delete this.homeErrors[hostId]
@@ -337,6 +303,8 @@ export const useLauncherStore = defineStore('launcher', {
     },
 
     dropHostCache(hostId: string) {
+      delete this.resourceReadsByHost[hostId]
+      delete this.remoteReadsByHost[hostId]
       delete this.homesByHost[hostId]
       delete this.versionsByHost[hostId]
       delete this.remoteVersionsByHost[hostId]
@@ -397,17 +365,33 @@ export const useLauncherStore = defineStore('launcher', {
       await this.loadHostResources(hostId ?? this.currentHostId)
     },
     async refreshInstallTasks() {
-      this.installingVersions = installLedger(await api.listTasks())
-    },
-
-    async watchInstallTask(taskId: string, hostId: string, version: string) {
+      const request = ++taskRead
+      const before = { ...this.installingVersions }
       const tasks = await api.listTasks()
-      const task = tasks.find((t) => t.id === taskId)
-      if (task) {
-        this.installingVersions[installKey(hostId, version)] = task
-        return
+      if (request !== taskRead) return
+      const latest: Record<string, TaskInfo> = {}
+      for (const task of tasks) {
+        if (task.kind !== 'install-version') continue
+        const key = installKey(task.host_id, task.version)
+        if (!latest[key] || latest[key].created_at < task.created_at)
+          latest[key] = task
       }
-      this.pendingInstallTasks[taskId] = { hostId, version }
+      for (const [key, current] of Object.entries(this.installingVersions)) {
+        const incoming = latest[key]
+        if (incoming?.id === current.id) {
+          if (
+            (incoming.state === 'running' && current.state !== 'running') ||
+            (incoming.state === current.state && current !== before[key])
+          )
+            latest[key] = current
+        } else if (
+          current !== before[key] &&
+          (!incoming || current.created_at > incoming.created_at)
+        ) {
+          latest[key] = current
+        }
+      }
+      this.installingVersions = latest
     },
 
     async checkRuntime(force = false) {
@@ -417,16 +401,22 @@ export const useLauncherStore = defineStore('launcher', {
     async refreshRemoteVersions(force = false) {
       const hostId = this.currentHostId
       if (!force && this.remoteVersionsByHost[hostId]) return
-      this.remoteLoading = true
+      if (this.remoteReadsByHost[hostId]) return
+      const request = ++hostRead
+      this.remoteReadsByHost[hostId] = request
       try {
         const list = await api.fetchAvailableVersions(hostId)
+        if (this.remoteReadsByHost[hostId] !== request) return
         this.remoteVersionsByHost[hostId] = list
-        if (this.currentHostId === hostId) delete this.remoteErrors[hostId]
+        delete this.remoteErrors[hostId]
       } catch (e) {
+        if (this.remoteReadsByHost[hostId] !== request) return
         delete this.remoteVersionsByHost[hostId]
         this.remoteErrors[hostId] = String(e)
       } finally {
-        this.remoteLoading = false
+        if (this.remoteReadsByHost[hostId] === request) {
+          delete this.remoteReadsByHost[hostId]
+        }
       }
     },
   },

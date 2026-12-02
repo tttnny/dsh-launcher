@@ -39,3 +39,10 @@ export async function subscribeTauriTaskLog(
   const { listen } = await import('@tauri-apps/api/event')
   return listen<TaskLog>('task://log', (e) => cb(e.payload))
 }
+
+export async function subscribeTauriWindowActions(
+  cb: () => void,
+): Promise<() => void> {
+  const { listen } = await import('@tauri-apps/api/event')
+  return listen('window-actions-ready', () => cb())
+}

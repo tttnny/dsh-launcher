@@ -19,6 +19,15 @@ const store = useLauncherStore()
 
 const hostId = computed(() => String(route.params.id ?? ''))
 const host = computed<HostWithStatus | null>(() => store.hostById(hostId.value))
+const localDataDir = ref('')
+watch(
+  () => host.value?.builtin,
+  async (builtin) => {
+    if (builtin)
+      localDataDir.value = await api.getLauncherDirectory().catch(() => '')
+  },
+  { immediate: true },
+)
 const loading = ref(!store.loaded)
 
 watch(
@@ -307,7 +316,11 @@ function askDelete() {
               >启动器在这台机器上放版本、日志与运行记录的地方。</span
             >
           </div>
-          <span class="conn-value mono">{{ host.data_dir || '默认目录' }}</span>
+          <span class="conn-value mono">{{
+            host.builtin
+              ? localDataDir || '启动器数据目录'
+              : host.data_dir || '默认目录'
+          }}</span>
         </div>
         <div class="field-row">
           <div class="field-row-info">

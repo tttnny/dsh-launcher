@@ -27,6 +27,15 @@ pub(crate) fn registry_mirror() -> Option<String> {
         .filter(|r| !r.is_empty())
 }
 
+pub(crate) fn registry_for_host(host: &crate::config::Host) -> Option<String> {
+    host.registry
+        .as_deref()
+        .map(str::trim)
+        .filter(|registry| !registry.is_empty())
+        .map(str::to_string)
+        .or_else(registry_mirror)
+}
+
 pub(crate) fn store_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(".pnpm-store")
 }
@@ -43,10 +52,6 @@ pub(crate) fn apply_pnpm_network_env(cmd: &mut tokio::process::Command) {
     for (key, value) in pnpm_network_env() {
         cmd.env(key, value);
     }
-}
-
-pub(crate) fn pnpm_store_flags(store_dir: &Path, loglevel: &str) -> Vec<String> {
-    pnpm_store_flags_with(store_dir, loglevel, registry_mirror().as_deref())
 }
 
 pub(crate) fn pnpm_store_flags_with(
@@ -92,7 +97,16 @@ pub(crate) async fn resolve_pnpm(
     manual: Option<&Path>,
     note: &mut (dyn FnMut(String) + Send),
 ) -> Option<(PathBuf, String)> {
-    let candidates = crate::runtime::tool_candidates("pnpm", manual).await;
+    if let Some(manual) = manual {
+        let candidate = vec![(manual.to_path_buf(), crate::runtime::ToolSource::Manual)];
+        if let Some(picked) = resolve_pnpm_from(candidate, note).await {
+            return Some(picked);
+        }
+    }
+    let mut candidates = crate::runtime::tool_candidates("pnpm", None).await;
+    if let Some(manual) = manual {
+        candidates.retain(|(candidate, _)| !crate::config::paths_equal(candidate, manual));
+    }
     resolve_pnpm_from(candidates, note).await
 }
 
@@ -184,6 +198,7 @@ pub(crate) async fn ensure_pnpm_for_task<R: tauri::Runtime>(
 
 pub(crate) struct PnpmForTask {
     pub path: PathBuf,
+    pub node: Option<PathBuf>,
     pub path_dirs: Vec<String>,
 }
 
@@ -201,6 +216,7 @@ pub(crate) async fn ensure_pnpm_for_task_on<R: tauri::Runtime>(
         let path = ensure_pnpm_for_task(app, state, task_id).await?;
         return Ok(PnpmForTask {
             path,
+            node: None,
             path_dirs: Vec::new(),
         });
     }
@@ -243,6 +259,7 @@ pub(crate) async fn ensure_pnpm_for_task_on<R: tauri::Runtime>(
             .await;
             Ok(PnpmForTask {
                 path: bound.path,
+                node: tools.env.node.path.map(PathBuf::from),
                 path_dirs,
             })
         }
@@ -370,7 +387,7 @@ mod tests {
     #[test]
     fn store_flags_carry_store_and_loglevel_always() {
         let store = Path::new("/data/.pnpm-store");
-        let flags = pnpm_store_flags(store, "http");
+        let flags = pnpm_store_flags_with(store, "http", registry_mirror().as_deref());
         assert!(flags.iter().any(|a| a == "--store-dir"));
         assert!(flags.iter().any(|a| a == "/data/.pnpm-store"));
         assert!(flags.iter().any(|a| a == "--config.loglevel=http"));
@@ -378,7 +395,7 @@ mod tests {
 
     #[test]
     fn store_flags_never_carry_network_flags() {
-        let flags = pnpm_store_flags(Path::new("/s"), "warn");
+        let flags = pnpm_store_flags_with(Path::new("/s"), "warn", registry_mirror().as_deref());
         assert!(flags.iter().any(|a| a == "--config.loglevel=warn"));
         assert!(!flags.iter().any(|a| a.starts_with("--config.fetch-")));
     }

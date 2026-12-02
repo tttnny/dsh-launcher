@@ -29,7 +29,20 @@ const versionId = ref<string | undefined>(undefined)
 const homeId = ref<string | undefined>(undefined)
 const name = ref('')
 
-const host = computed(() => store.hostById(hostId.value))
+const loadingHost = ref<string | null>(null)
+const loading = computed(() => loadingHost.value === hostId.value)
+let resourceRequest = 0
+
+async function loadHost() {
+  const id = hostId.value
+  const request = ++resourceRequest
+  loadingHost.value = id
+  try {
+    await store.loadHostResources(id)
+  } finally {
+    if (request === resourceRequest) loadingHost.value = null
+  }
+}
 const versions = computed(() => store.versionsByHost[hostId.value] ?? [])
 const homes = computed(() => store.homesByHost[hostId.value] ?? [])
 const hostError = computed(
@@ -49,64 +62,53 @@ function uniqueName(base: string): string {
   return `${base} ${n}`
 }
 
-function reset() {
-  hostId.value = props.preset?.hostId ?? store.currentHostId
+function chooseHost(id: string) {
+  if (hostId.value === id) return
+  hostId.value = id
+  versionId.value = versions.value[0]?.id
+  homeId.value = homes.value[0]?.id
+  name.value = uniqueName('新实例')
+  loadIfNeeded()
+}
+
+function loadIfNeeded() {
   if (
-    !store.versionsByHost[hostId.value] &&
-    !store.versionErrors[hostId.value]
+    !hostError.value &&
+    (!store.versionsByHost[hostId.value] || !store.homesByHost[hostId.value])
   ) {
-    void store.loadHostResources(hostId.value)
-  }
-  versionId.value = props.preset?.versionId ?? versions.value[0]?.id
-  homeId.value = props.preset?.homeId ?? homes.value[0]?.id
-  name.value = props.preset
-    ? uniqueName(`${props.preset.name} 副本`)
-    : uniqueName('新实例')
-  if (!props.preset) {
-    window.setTimeout(() => {
-      if (!homeId.value) homeId.value = homes.value[0]?.id
-    }, 0)
+    void loadHost()
   }
 }
 
 watch(
   () => props.visible,
-  (v) => {
-    if (v) reset()
+  (visible) => {
+    if (!visible) return
+    const preset = props.preset
+    hostId.value = preset?.hostId ?? store.currentHostId
+    versionId.value = preset?.versionId ?? versions.value[0]?.id
+    homeId.value = preset?.homeId ?? homes.value[0]?.id
+    name.value = uniqueName(preset ? `${preset.name} 副本` : '新实例')
+    loadIfNeeded()
   },
+  { immediate: true },
 )
 
-watch(hostId, () => {
-  versionId.value = versions.value[0]?.id
-  homeId.value = homes.value[0]?.id
-  name.value = uniqueName('新实例')
-  if (
-    !store.versionsByHost[hostId.value] &&
-    !store.versionErrors[hostId.value]
-  ) {
-    void store.loadHostResources(hostId.value)
-  }
-})
-
 watch(versions, (list) => {
-  if (!versionId.value || !list.some((v) => v.id === versionId.value)) {
-    versionId.value = list[0]?.id
-  }
+  if (!versionId.value) versionId.value = list[0]?.id
 })
 
 watch(homes, (list) => {
-  if (!homeId.value || !list.some((h) => h.id === homeId.value)) {
-    homeId.value = list[0]?.id
-  }
+  if (!homeId.value) homeId.value = list[0]?.id
 })
 
 const valid = computed(
   () =>
     !!name.value.trim() &&
-    !!versionId.value &&
-    !!homeId.value &&
-    !noVersions.value &&
-    !noHomes.value,
+    !loading.value &&
+    !hostError.value &&
+    versions.value.some((version) => version.id === versionId.value) &&
+    homes.value.some((home) => home.id === homeId.value),
 )
 
 const createAction = useAction(
@@ -154,31 +156,36 @@ function goData() {
     title="新建实例"
     @update:visible="(v) => emit('update:visible', v)"
   >
-    <div v-if="hostError" class="notice notice--warn">
+    <div v-if="store.hosts.length > 1" class="field">
+      <label class="field-label">机器</label>
+      <a-select
+        :model-value="hostId"
+        style="width: 100%"
+        @change="(value) => chooseHost(String(value))"
+      >
+        <a-option v-for="h in store.hosts" :key="h.id" :value="h.id">
+          {{ h.display_name }}
+        </a-option>
+      </a-select>
+    </div>
+
+    <div v-if="hostError && !loading" class="notice notice--warn">
       <div class="notice-body">
         <div class="notice-title">读不到这台机器的资源</div>
         <div>{{ hostError }}</div>
         <div style="margin-top: 8px">
-          <button
-            class="btn btn--quiet btn--sm"
-            @click="store.loadHostResources(hostId)"
-          >
+          <button class="btn btn--quiet btn--sm" @click="loadHost">
             重新读取
           </button>
         </div>
       </div>
     </div>
 
-    <template v-else>
-      <div v-if="store.hosts.length > 1" class="field">
-        <label class="field-label">机器</label>
-        <a-select v-model="hostId" style="width: 100%">
-          <a-option v-for="h in store.hosts" :key="h.id" :value="h.id">
-            {{ h.display_name }}
-          </a-option>
-        </a-select>
-      </div>
+    <div v-if="loading" class="notice notice--info">
+      正在读取这台机器的资源…
+    </div>
 
+    <template v-else-if="!hostError">
       <div v-if="noVersions" class="notice notice--info">
         <div class="notice-body">
           <div class="notice-title">这台机器还没有安装 DSH 版本</div>
@@ -247,7 +254,7 @@ function goData() {
       <div class="dialog-footer">
         <button class="btn btn--quiet" @click="close">取消</button>
         <button
-          v-if="!noVersions && !noHomes"
+          v-if="!loading && !hostError && !noVersions && !noHomes"
           class="btn btn--primary"
           :disabled="!valid || !!createAction.busy['*']"
           @click="onCreate"

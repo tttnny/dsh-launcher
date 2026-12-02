@@ -351,6 +351,8 @@ async fn remote_env(
     force: bool,
 ) -> Result<crate::remote::RemoteEnvironment, String> {
     if !force {
+        let cfg = state.config.lock().unwrap();
+        check_toolchain_probe(&cfg, &host.id, Some(&host.target), overrides)?;
         let cached = remote_env_cache()
             .lock()
             .unwrap()
@@ -377,6 +379,8 @@ async fn remote_env(
     )
     .await
     .map_err(|e| e.message)?;
+    let cfg = state.config.lock().unwrap();
+    check_toolchain_probe(&cfg, &host.id, Some(&host.target), overrides)?;
     remote_env_cache()
         .lock()
         .unwrap()
@@ -475,7 +479,15 @@ pub(crate) async fn refresh_local_binding(
         }
     };
     let binding = crate::config::ToolchainBinding { node, pnpm };
-    write_host_binding(state, crate::config::LOCAL_HOST_ID, &binding);
+    if let Err(e) = write_host_binding(
+        state,
+        crate::config::LOCAL_HOST_ID,
+        None,
+        &overrides,
+        &binding,
+    ) {
+        crate::log_warn!("保存本机工具链探测结果失败: {e}");
+    }
     binding
 }
 
@@ -499,7 +511,13 @@ async fn remote_probe(
     force: bool,
 ) -> Result<crate::remote::RemoteEnvironment, String> {
     let env = remote_env(state, target, &host.toolchain_overrides, force).await?;
-    write_host_binding(state, &host.id, &binding_of_remote(&env));
+    write_host_binding(
+        state,
+        &host.id,
+        Some(&target.target),
+        &host.toolchain_overrides,
+        &binding_of_remote(&env),
+    )?;
     Ok(env)
 }
 
@@ -567,18 +585,46 @@ pub(crate) fn skipped_candidate_note(tool: &str, skipped: &crate::remote::Remote
     format!("那台机器上的 {tool} 候选 {} 被跳过：{why}", skipped.path)
 }
 
-fn write_host_binding(state: &AppState, host_id: &str, binding: &crate::config::ToolchainBinding) {
-    let mut cfg = state.config.lock().unwrap();
-    let Some(host) = cfg.hosts.iter_mut().find(|host| host.id == host_id) else {
-        return;
-    };
-    if binding_matches(&host.toolchain, binding) {
-        return;
+fn check_toolchain_probe<'a>(
+    cfg: &'a crate::config::Config,
+    host_id: &str,
+    ssh_target: Option<&str>,
+    overrides: &crate::config::ToolchainOverrides,
+) -> Result<&'a crate::config::Host, String> {
+    let host = crate::config::resolve_host(cfg, Some(host_id))?;
+    if ssh_target.is_some_and(|target| host.ssh_target.trim() != target)
+        || &host.toolchain_overrides != overrides
+    {
+        return Err("主机的 SSH 目标或工具路径已更新，请重新探测。".to_string());
     }
-    host.toolchain = binding.clone();
-    if let Err(e) = crate::config::save_config(&state.config_path, &cfg) {
+    Ok(host)
+}
+
+fn write_host_binding(
+    state: &AppState,
+    host_id: &str,
+    ssh_target: Option<&str>,
+    overrides: &crate::config::ToolchainOverrides,
+    binding: &crate::config::ToolchainBinding,
+) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    let host = check_toolchain_probe(&cfg, host_id, ssh_target, overrides)?;
+    if binding_matches(&host.toolchain, binding) {
+        return Ok(());
+    }
+    let result = crate::config::commit(&state.config_path, &mut cfg, |next| {
+        let host = next
+            .hosts
+            .iter_mut()
+            .find(|host| host.id == host_id)
+            .ok_or_else(|| format!("主机不存在: {host_id}"))?;
+        host.toolchain = binding.clone();
+        Ok(())
+    });
+    if let Err(e) = result {
         crate::log_warn!("保存工具链绑定失败: {e}");
     }
+    Ok(())
 }
 
 fn bound_from(status: ToolStatus) -> Option<crate::config::BoundTool> {
@@ -653,6 +699,33 @@ pub(crate) async fn node_for_spawn_checked_for(
             }
         }
     }
+}
+
+pub(crate) async fn local_npm_command(state: &AppState) -> Result<tokio::process::Command, String> {
+    let node = node_for_spawn_checked_for(state, None).await?;
+    let npm_name = crate::process::npm();
+    let sibling = node.parent().map(|dir| dir.join(npm_name));
+    let npm = match sibling.filter(|path| path.is_file()) {
+        Some(path) => path,
+        None => tool_candidates(npm_name, None)
+            .await
+            .into_iter()
+            .map(|(path, _)| path)
+            .find(|path| path.is_file())
+            .ok_or_else(|| "未找到 npm，请检查 Node.js 安装和环境设置".to_string())?,
+    };
+    let mut cmd = tokio::process::Command::new(npm);
+    let path = node
+        .parent()
+        .into_iter()
+        .map(Path::to_path_buf)
+        .chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ))
+        .collect::<Vec<_>>();
+    let path = std::env::join_paths(path).map_err(|e| format!("无法设置 npm 的 PATH: {e}"))?;
+    cmd.env("PATH", path);
+    Ok(cmd)
 }
 
 pub(crate) async fn remote_spawn_tools(
@@ -731,33 +804,37 @@ pub(crate) async fn set_toolchain_override_for(
 
     {
         let mut cfg = state.config.lock().unwrap();
-        let Some(record) = cfg.hosts.iter_mut().find(|record| record.id == host.id) else {
-            return Err(format!("主机不存在: {}", host.id));
-        };
-        let is_node = program == "node";
-        let slot = if is_node {
-            &mut record.toolchain_overrides.node
-        } else {
-            &mut record.toolchain_overrides.pnpm
-        };
-        let changed = match (slot.as_deref(), manual.as_deref()) {
-            (Some(a), Some(b)) => !host.paths_equal(a, b),
-            (None, None) => false,
-            _ => true,
-        };
-        if changed {
-            *slot = manual;
-            if is_node {
-                record.toolchain.node = None;
-            } else {
-                record.toolchain.pnpm = None;
+        crate::config::commit(&state.config_path, &mut cfg, |cfg| {
+            let Some(record) = cfg.hosts.iter_mut().find(|record| record.id == host.id) else {
+                return Err(format!("主机不存在: {}", host.id));
+            };
+            if record.ssh_target != host.ssh_target {
+                return Err("主机的 SSH 目标已更新，请重新设置工具路径。".to_string());
             }
-        }
-        crate::config::save_config(&state.config_path, &cfg)
-            .map_err(|e| format!("保存设置失败: {e}"))?;
+            let is_node = program == "node";
+            let slot = if is_node {
+                &mut record.toolchain_overrides.node
+            } else {
+                &mut record.toolchain_overrides.pnpm
+            };
+            let changed = match (slot.as_deref(), manual.as_deref()) {
+                (Some(a), Some(b)) => !host.paths_equal(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                *slot = manual;
+                if is_node {
+                    record.toolchain.node = None;
+                } else {
+                    record.toolchain.pnpm = None;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("保存设置失败: {e}"))?;
+        forget_host_env(&host.id);
     }
-
-    forget_host_env(&host.id);
     runtime_status_for(state, Some(&host.id), false).await
 }
 
@@ -1545,6 +1622,7 @@ mod tests {
                 ..Default::default()
             }),
             running: Default::default(),
+            lifecycle: Default::default(),
             tasks: Default::default(),
             host_transport: transport,
             host_statuses: Default::default(),
@@ -1589,6 +1667,39 @@ mod tests {
                 host.toolchain_overrides.node.is_none() && host.toolchain_overrides.pnpm.is_none()
             })
             .unwrap_or(true)
+    }
+
+    #[test]
+    fn a_probe_for_the_previous_ssh_target_cannot_update_tools() {
+        let data = Scratch::new("runtime-previous-ssh-target");
+        let original = remote_host("host-runtime-previous-target");
+        let mut current = original.clone();
+        current.ssh_target = "fixture-new-target".into();
+        let state = app_state(
+            data.path(),
+            vec![crate::config::Host::local(), current],
+            crate::remote::testing::idle(),
+        );
+        let binding = crate::config::ToolchainBinding {
+            node: Some(crate::config::BoundTool {
+                path: "/synthetic/old/bin/node".into(),
+                version: "v26.0.0".into(),
+            }),
+            pnpm: None,
+        };
+        assert!(write_host_binding(
+            &state,
+            &original.id,
+            Some(&original.ssh_target),
+            &original.toolchain_overrides,
+            &binding,
+        )
+        .is_err());
+        assert!(state.config.lock().unwrap().hosts[1]
+            .toolchain
+            .node
+            .is_none());
+        assert!(!state.config_path.exists());
     }
 
     fn fake_exe(dir: &Path, name: &str, version: &str) -> PathBuf {

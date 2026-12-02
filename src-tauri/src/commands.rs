@@ -1,8 +1,10 @@
 use crate::config::{
-    new_id, DshHome, DshInstance, Host, HostStatus, LauncherSettings, RemoteVersion, SettingsPatch,
+    new_id, Config, DshHome, DshInstance, DshVersion, Host, HostStatus, LauncherSettings,
+    RemoteVersion, SettingsPatch,
 };
 use crate::{process, AppState};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, State};
 
 pub(crate) use crate::config::dedicated_home_path;
@@ -60,66 +62,115 @@ pub(crate) fn create_host_record(state: &AppState, input: HostInput) -> Result<H
         toolchain: Default::default(),
         toolchain_overrides: Default::default(),
     };
-    let mut cfg = state.config.lock().unwrap();
-    if let Some(existing) = cfg.hosts.iter().find(|h| h.ssh_target == host.ssh_target) {
-        return Err(format!(
-            "已经有一台主机用这个 ssh 目标：{}",
-            existing.display_name
-        ));
-    }
-    cfg.hosts.push(host.clone());
-    crate::config::save_config(&state.config_path, &cfg)?;
-    Ok(host)
+    commit_config(state, |cfg| {
+        check_unique_target(cfg, &host.id, &host.ssh_target)?;
+        cfg.hosts.push(host.clone());
+        Ok(host)
+    })
 }
 
 #[tauri::command]
-pub fn update_host(
+pub async fn update_host(
     state: State<'_, AppState>,
     id: String,
     input: HostInput,
 ) -> Result<Host, String> {
-    update_host_record(&state, &id, input)
+    update_host_record(&state, &id, input).await
 }
 
-pub(crate) fn update_host_record(
-    state: &AppState,
-    id: &str,
-    input: HostInput,
-) -> Result<Host, String> {
+async fn update_host_record(state: &AppState, id: &str, input: HostInput) -> Result<Host, String> {
+    let _lifecycle = process::lock_lifecycle(state).await?;
     let name = checked_name(&input.display_name)?;
+    let busy = state
+        .tasks
+        .lock()
+        .await
+        .values()
+        .any(|task| task.host_id == id && task.holds_install_slot());
     let mut cfg = state.config.lock().unwrap();
     let pos = cfg
         .hosts
         .iter()
         .position(|h| h.id == id)
         .ok_or_else(|| format!("主机不存在: {id}"))?;
-    let builtin = cfg.hosts[pos].builtin;
-    let toolchain = cfg.hosts[pos].toolchain.clone();
-    let toolchain_overrides = cfg.hosts[pos].toolchain_overrides.clone();
-    let target = if builtin {
-        String::new()
-    } else {
-        checked_target(&input.ssh_target)?
-    };
-    cfg.hosts[pos] = Host {
-        id: id.to_string(),
-        display_name: name,
-        ssh_target: target,
-        registry: cleaned(input.registry),
-        extra_env: input.extra_env,
-        data_dir: cleaned_path(input.data_dir),
-        builtin,
-        toolchain,
-        toolchain_overrides,
-    };
-    let updated = cfg.hosts[pos].clone();
-    crate::config::save_config(&state.config_path, &cfg)?;
+    let old = &cfg.hosts[pos];
+    let mut updated = old.clone();
+    updated.display_name = name;
+    updated.registry = cleaned(input.registry);
+    updated.extra_env = input.extra_env;
+    if !old.builtin {
+        updated.ssh_target = checked_target(&input.ssh_target)?;
+        updated.data_dir = cleaned_path(input.data_dir);
+    }
+    if updated.ssh_target != old.ssh_target {
+        check_unique_target(&cfg, id, &updated.ssh_target)?;
+        let has_resources = cfg.versions.iter().any(|v| v.host_id == id)
+            || cfg.homes.iter().any(|h| h.host_id == id)
+            || cfg.instances.iter().any(|i| i.host_id == id)
+            || old.toolchain.node.is_some()
+            || old.toolchain.pnpm.is_some()
+            || old.toolchain_overrides.node.is_some()
+            || old.toolchain_overrides.pnpm.is_some();
+        if busy || has_resources {
+            return Err("这台主机已有资源或正在安装。请为新的 SSH 目标添加一台主机。".to_string());
+        }
+    }
+    let connection_changed = !old.same_connection_settings(&updated);
+    if busy && connection_changed {
+        return Err("安装进行中，暂时不能修改主机的连接设置。".to_string());
+    }
+    check_instance_data_dir(&cfg, old, updated.data_dir.as_deref())?;
+    crate::config::commit(&state.config_path, &mut cfg, |next| {
+        next.hosts[pos] = updated.clone();
+        Ok(())
+    })?;
+    if connection_changed {
+        state.forget_host_status(id);
+        crate::runtime::forget_host_env(id);
+    }
     Ok(updated)
 }
 
-pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(), String> {
+fn check_instance_data_dir(cfg: &Config, host: &Host, next: Option<&Path>) -> Result<(), String> {
+    if !host.builtin
+        && host.data_dir.as_deref().is_some_and(Path::is_absolute)
+        && host.data_dir.as_deref() != next
+        && cfg
+            .instances
+            .iter()
+            .any(|instance| instance.host_id == host.id)
     {
-        let cfg = state.config.lock().unwrap();
+        return Err("这台主机仍有实例，修改数据目录会丢失停机查证所需的运行记录。请先删除这些实例，再修改数据目录。".to_string());
+    }
+    Ok(())
+}
+
+fn check_unique_target(cfg: &crate::config::Config, id: &str, target: &str) -> Result<(), String> {
+    if let Some(existing) = cfg
+        .hosts
+        .iter()
+        .find(|h| h.id != id && h.ssh_target.trim() == target)
+    {
+        return Err(format!(
+            "已经有一台主机用这个 ssh 目标：{}",
+            existing.display_name
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(), String> {
+    let _lifecycle = process::lock_lifecycle(state).await?;
+    if state
+        .tasks
+        .lock()
+        .await
+        .values()
+        .any(|task| task.host_id == id && task.holds_install_slot())
+    {
+        return Err("安装进行中，暂时不能删除该主机。".to_string());
+    }
+    commit_config(state, |cfg| {
         let pos = cfg
             .hosts
             .iter()
@@ -128,7 +179,20 @@ pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(),
         if cfg.hosts[pos].builtin {
             return Err("本机是内置的，不能删除".to_string());
         }
-    }
+        cfg.hosts.remove(pos);
+        let last_belongs_to_host = cfg.settings.last_instance_id.as_ref().is_some_and(|last| {
+            cfg.instances
+                .iter()
+                .any(|i| &i.id == last && i.host_id == id)
+        });
+        if last_belongs_to_host {
+            cfg.settings.last_instance_id = None;
+        }
+        cfg.instances.retain(|i| i.host_id != id);
+        cfg.homes.retain(|h| h.host_id != id);
+        cfg.versions.retain(|v| v.host_id != id);
+        Ok(())
+    })?;
 
     let released = crate::process::release_host_runs(state, id).await;
     crate::tunnel::withdraw_host(state, id).await;
@@ -138,30 +202,6 @@ pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(),
     crate::runtime::forget_host_env(id);
     state.forget_host_status(id);
 
-    let mut cfg = state.config.lock().unwrap();
-    let Some(pos) = cfg.hosts.iter().position(|h| h.id == id) else {
-        return Ok(());
-    };
-    cfg.hosts.remove(pos);
-
-    let dropped: Vec<String> = cfg
-        .instances
-        .iter()
-        .filter(|i| i.host_id == id)
-        .map(|i| i.id.clone())
-        .collect();
-    cfg.instances.retain(|i| i.host_id != id);
-    cfg.homes.retain(|h| h.host_id != id);
-    cfg.versions.retain(|v| v.host_id != id);
-    if cfg
-        .settings
-        .last_instance_id
-        .as_ref()
-        .is_some_and(|last| dropped.contains(last))
-    {
-        cfg.settings.last_instance_id = None;
-    }
-    crate::config::save_config(&state.config_path, &cfg)?;
     Ok(())
 }
 
@@ -188,20 +228,18 @@ pub(crate) async fn test_host_connection_for(
     state: &AppState,
     id: &str,
 ) -> Result<crate::remote::ConnectionTest, String> {
-    let host = {
+    let (host, target, probe_id) = {
         let cfg = state.config.lock().unwrap();
-        cfg.hosts
-            .iter()
-            .find(|h| h.id == id)
-            .cloned()
-            .ok_or_else(|| format!("主机不存在: {id}"))?
+        let host = crate::config::resolve_host(&cfg, Some(id))?.clone();
+        if host.builtin {
+            return Err("本机就在这台 Mac 上，不需要测试连接".to_string());
+        }
+        let target = crate::ssh::RemoteHost::of(&host, &state.data_dir).map_err(|e| e.message)?;
+        let status = HostStatus::connecting();
+        let probe_id = status.probe_id;
+        state.set_host_status(id, status);
+        (host, target, probe_id)
     };
-    if host.builtin {
-        return Err("本机就在这台 Mac 上，不需要测试连接".to_string());
-    }
-    state.set_host_status(id, HostStatus::connecting());
-
-    let target = crate::ssh::RemoteHost::of(&host, &state.data_dir).map_err(|e| e.message)?;
     let configured = host
         .data_dir
         .as_ref()
@@ -210,6 +248,25 @@ pub(crate) async fn test_host_connection_for(
         crate::remote::connection_test(&*state.host_transport, &target, configured.as_deref())
             .await;
 
+    let _lifecycle = process::lock_lifecycle(state).await?;
+    publish_connection_test(state, &host, probe_id, &test)?;
+    Ok(test)
+}
+
+fn publish_connection_test(
+    state: &AppState,
+    snapshot: &Host,
+    probe_id: Option<uuid::Uuid>,
+    test: &crate::remote::ConnectionTest,
+) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    let id = &snapshot.id;
+    let current = crate::config::resolve_host(&cfg, Some(id))?;
+    if !snapshot.same_connection_settings(current)
+        || state.host_status(id).and_then(|status| status.probe_id) != probe_id
+    {
+        return Err("主机连接设置或状态已更新，请重新测试。".to_string());
+    }
     state.set_host_status(
         id,
         if test.ok {
@@ -219,25 +276,22 @@ pub(crate) async fn test_host_connection_for(
         },
     );
     if test.ok {
-        if let Some(dir) = test.data_dir.clone() {
-            remember_data_dir(state, id, &dir);
+        if let Some(dir) = test.data_dir.as_deref().map(Path::new) {
+            if current.data_dir.as_deref() != Some(dir) {
+                check_instance_data_dir(&cfg, current, Some(dir))?;
+                crate::config::commit(&state.config_path, &mut cfg, |next| {
+                    let host = next
+                        .hosts
+                        .iter_mut()
+                        .find(|host| host.id == *id)
+                        .ok_or_else(|| format!("主机不存在: {id}"))?;
+                    host.data_dir = Some(dir.to_path_buf());
+                    Ok(())
+                })?;
+            }
         }
     }
-    Ok(test)
-}
-
-fn remember_data_dir(state: &AppState, id: &str, dir: &str) {
-    let mut cfg = state.config.lock().unwrap();
-    let Some(host) = cfg.hosts.iter_mut().find(|h| h.id == id) else {
-        return;
-    };
-    if host.data_dir.as_deref() == Some(std::path::Path::new(dir)) {
-        return;
-    }
-    host.data_dir = Some(std::path::PathBuf::from(dir));
-    if let Err(e) = crate::config::save_config(&state.config_path, &cfg) {
-        crate::log_warn!("记住主机 {id} 的远端数据目录失败：{e}");
-    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -315,7 +369,12 @@ async fn adopt_user_dsh_home(
         path: std::path::PathBuf::from(&answer.dsh_home),
         host_id: host.id.clone(),
     };
+    let _lifecycle = process::lock_lifecycle(state).await?;
     let mut cfg = state.config.lock().unwrap();
+    let current = crate::config::resolve_host(&cfg, Some(&host.id))?;
+    if !host.same_connection_settings(current) {
+        return Err("主机连接设置已更新，请重新读取 DSH_HOME。".to_string());
+    }
     if cfg
         .homes
         .iter()
@@ -323,8 +382,10 @@ async fn adopt_user_dsh_home(
     {
         return Ok(());
     }
-    cfg.homes.push(home);
-    crate::config::save_config(&state.config_path, &cfg)
+    crate::config::commit(&state.config_path, &mut cfg, |next| {
+        next.homes.push(home);
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -348,6 +409,7 @@ pub(crate) async fn create_home_record_in(
         return Err("名称不能为空".to_string());
     }
 
+    let _lifecycle = process::lock_lifecycle(state).await?;
     let (host, target) = crate::runtime::env_host(state, host_id)?;
     let path = match target {
         crate::runtime::EnvHost::Local => {
@@ -363,15 +425,13 @@ pub(crate) async fn create_home_record_in(
         }
     };
 
-    let existing = {
-        let cfg = state.config.lock().unwrap();
-        cfg.homes
-            .iter()
-            .find(|h| h.host_id == host.id && host.paths_equal(&h.path, &path))
-            .cloned()
-    };
-    if let Some(existing) = existing {
-        return Ok(existing);
+    let mut cfg = state.config.lock().unwrap();
+    if let Some(existing) = cfg
+        .homes
+        .iter()
+        .find(|h| h.host_id == host.id && host.paths_equal(&h.path, &path))
+    {
+        return Ok(existing.clone());
     }
 
     let home = DshHome {
@@ -380,10 +440,10 @@ pub(crate) async fn create_home_record_in(
         path,
         host_id: host.id,
     };
-    let mut cfg = state.config.lock().unwrap();
-    cfg.homes.push(home.clone());
-    crate::config::save_config(&state.config_path, &cfg)?;
-    Ok(home)
+    crate::config::commit(&state.config_path, &mut cfg, |next| {
+        next.homes.push(home.clone());
+        Ok(home)
+    })
 }
 
 #[tauri::command]
@@ -400,38 +460,52 @@ pub fn default_dedicated_home_path(
         .to_string())
 }
 
-pub(crate) fn remove_dedicated_home(
-    data_dir: &std::path::Path,
-    version: &str,
-) -> Result<(), String> {
-    let home = dedicated_home_path(data_dir, version);
-    match std::fs::remove_dir_all(&home) {
-        Ok(()) => {
-            crate::log_info!("已删除版本 {} 的专属 DSH_HOME {}", version, home.display());
-            Ok(())
-        }
+fn remove_local_version_dir(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("删除专属 DSH_HOME 失败: {e}")),
+        Err(e) => Err(format!("删除目录 {} 失败: {e}", path.display())),
     }
 }
 
-pub(crate) fn remove_dedicated_home_record(
-    cfg: &mut crate::config::Config,
-    host: &Host,
-    data_dir: &std::path::Path,
-    version: &str,
-) {
-    let home = dedicated_home_path(data_dir, version);
-    cfg.homes
-        .retain(|h| !(h.host_id == host.id && host.paths_equal(&h.path, &home)));
+fn same_home_for_removal(host: &Host, a: &Path, b: &Path) -> bool {
+    if host.paths_equal(a, b) {
+        return true;
+    }
+    #[cfg(unix)]
+    if host.builtin {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    false
+}
+
+fn dedicated_home_users<'a>(
+    cfg: &'a Config,
+    host: &'a Host,
+    version_id: &'a str,
+    dedicated: &'a Path,
+) -> impl Iterator<Item = &'a DshInstance> + 'a {
+    cfg.instances.iter().filter(move |instance| {
+        instance.host_id == host.id
+            && instance.version_id != version_id
+            && cfg.homes.iter().any(|home| {
+                home.host_id == host.id
+                    && home.id == instance.home_id
+                    && same_home_for_removal(host, &home.path, dedicated)
+            })
+    })
 }
 
 #[tauri::command]
-pub fn remove_home(
+pub async fn remove_home(
     state: State<'_, AppState>,
     id: String,
     host_id: Option<String>,
 ) -> Result<(), String> {
+    let _lifecycle = process::lock_lifecycle(&state).await?;
     remove_home_record(&state, &id, host_id.as_deref())
 }
 
@@ -440,17 +514,18 @@ pub(crate) fn remove_home_record(
     id: &str,
     host_id: Option<&str>,
 ) -> Result<(), String> {
-    let mut cfg = state.config.lock().unwrap();
-    let host = crate::config::resolve_host(&cfg, host_id)?.clone();
-    if cfg.instances.iter().any(|i| i.home_id == id) {
-        return Err("该 DSH_HOME 仍被实例引用，无法删除".to_string());
-    }
-    let before = cfg.homes.len();
-    cfg.homes.retain(|h| !(h.id == id && h.host_id == host.id));
-    if cfg.homes.len() == before {
-        return Err("该主机下没有这个 DSH_HOME".to_string());
-    }
-    save_state(state, &cfg)
+    commit_config(state, |cfg| {
+        let host = crate::config::resolve_host(cfg, host_id)?.id.clone();
+        if cfg.instances.iter().any(|i| i.home_id == id) {
+            return Err("该 DSH_HOME 仍被实例引用，无法删除".to_string());
+        }
+        let before = cfg.homes.len();
+        cfg.homes.retain(|h| !(h.id == id && h.host_id == host));
+        if cfg.homes.len() == before {
+            return Err("该主机下没有这个 DSH_HOME".to_string());
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -459,6 +534,7 @@ pub struct DshVersionView {
     pub version: String,
     pub dir: std::path::PathBuf,
     pub dedicated_home: String,
+    pub dedicated_home_users: Vec<String>,
     pub host_id: String,
     pub bin_ready: bool,
     pub path_linked: bool,
@@ -488,6 +564,7 @@ pub(crate) async fn set_version_path_link_at(
     id: Option<String>,
     host_id: Option<&str>,
 ) -> Result<(), String> {
+    let _lifecycle = process::lock_lifecycle(state).await?;
     let (host, versions) = {
         let cfg = state.config.lock().unwrap();
         let host = crate::config::resolve_host(&cfg, host_id)?.clone();
@@ -549,38 +626,29 @@ pub(crate) async fn set_version_path_link_at(
     .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn unlink_version_registration(
+async fn unlink_version_registration(
     state: &AppState,
     host: &Host,
+    local_home: Option<&Path>,
     version_dir: &std::path::Path,
     versions: &[std::path::PathBuf],
-) {
+) -> Result<(), String> {
     let dir = version_dir.to_string_lossy().to_string();
     if host.builtin {
-        if let Ok(home) = crate::pathlink::home_dir() {
-            if let Err(e) = crate::pathlink::unlink_version(&home, version_dir) {
-                crate::log_warn!("删除版本 {dir} 的 dsh 登记失败，忽略: {e}");
-            }
+        if let Some(home) = local_home {
+            crate::pathlink::unlink_version(home, version_dir)?;
         }
-        return;
+        return Ok(());
     }
-    let target = match crate::ssh::RemoteHost::of(host, &state.data_dir) {
-        Ok(target) => target,
-        Err(e) => {
-            crate::log_warn!("删除远端版本 {dir} 的 dsh 登记失败：{}", e.message);
-            return;
-        }
-    };
+    let target = crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
     let dirs: Vec<String> = versions
         .iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
-    if let Err(e) =
-        crate::remote::path_link(&*state.host_transport, &target, "unlink", Some(&dir), &dirs).await
-    {
-        crate::log_warn!("删除远端版本 {dir} 的 dsh 登记失败，忽略: {e}");
-    }
+    crate::remote::path_link(&*state.host_transport, &target, "unlink", Some(&dir), &dirs)
+        .await
+        .map_err(|e| format!("删除远端版本 {dir} 的 dsh 登记失败：{e}"))
 }
 
 pub(crate) async fn list_versions_for(
@@ -596,33 +664,32 @@ pub(crate) async fn list_versions_for_at(
     host_id: Option<&str>,
     home: Option<&std::path::Path>,
 ) -> Result<Vec<DshVersionView>, String> {
-    let (host, data_dir, records) = {
+    let (host, data_dir, mut listed) = {
         let cfg = state.config.lock().unwrap();
         let host = crate::config::resolve_host(&cfg, host_id)?.clone();
         let data_dir = host.data_dir(&state.data_dir)?;
-        let records: Vec<crate::config::DshVersion> = cfg
+        let listed: Vec<DshVersionView> = cfg
             .versions
             .iter()
             .filter(|v| v.host_id == host.id)
-            .cloned()
+            .map(|v| {
+                let dedicated = dedicated_home_path(&data_dir, &v.version);
+                DshVersionView {
+                    id: v.id.clone(),
+                    version: v.version.clone(),
+                    dir: v.dir.clone(),
+                    dedicated_home: as_text(&dedicated),
+                    dedicated_home_users: dedicated_home_users(&cfg, &host, &v.id, &dedicated)
+                        .map(|instance| instance.name.clone())
+                        .collect(),
+                    host_id: v.host_id.clone(),
+                    bin_ready: false,
+                    path_linked: false,
+                }
+            })
             .collect();
-        (host, data_dir, records)
+        (host, data_dir, listed)
     };
-
-    let mut listed: Vec<DshVersionView> = records
-        .iter()
-        .map(|v| DshVersionView {
-            id: v.id.clone(),
-            version: v.version.clone(),
-            dir: v.dir.clone(),
-            dedicated_home: dedicated_home_path(&data_dir, &v.version)
-                .to_string_lossy()
-                .to_string(),
-            host_id: v.host_id.clone(),
-            bin_ready: false,
-            path_linked: false,
-        })
-        .collect();
 
     if host.builtin {
         for view in &mut listed {
@@ -706,8 +773,7 @@ pub(crate) fn versions_from_npm(
     versions_json: &str,
     time_json: &str,
 ) -> Result<Vec<RemoteVersion>, String> {
-    let versions: Vec<String> =
-        serde_json::from_str(versions_json).map_err(|e| format!("解析版本列表失败: {e}"))?;
+    let versions = npm_version_list(versions_json)?;
     let time_map: BTreeMap<String, serde_json::Value> =
         match serde_json::from_str::<BTreeMap<String, serde_json::Value>>(time_json) {
             Ok(map) => map,
@@ -744,9 +810,9 @@ pub async fn fetch_available_versions(
     };
     let mut out = match versions_source(&host) {
         VersionsSource::Local { registry } => {
-            let versions_json =
-                run_npm_view("@deepseek-ai/dsh", "versions", registry.as_deref()).await?;
-            let time_json = run_npm_view("@deepseek-ai/dsh", "time", registry.as_deref()).await?;
+            let registry = registry.or_else(crate::toolchain::registry_mirror);
+            let versions_json = run_npm_view(&state, "versions", registry.as_deref()).await?;
+            let time_json = run_npm_view(&state, "time", registry.as_deref()).await?;
             versions_from_npm(&versions_json, &time_json)?
         }
         VersionsSource::Remote { registry } => {
@@ -809,17 +875,19 @@ async fn fetch_github_tag_versions() -> Result<Vec<RemoteVersion>, String> {
     Ok(out)
 }
 
-async fn run_npm_view(pkg: &str, field: &str, registry: Option<&str>) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(process::npm());
+pub(crate) async fn run_npm_view(
+    state: &AppState,
+    field: &str,
+    registry: Option<&str>,
+) -> Result<String, String> {
+    let mut cmd = crate::runtime::local_npm_command(state).await?;
     crate::proxy::apply_to_command(&mut cmd);
-    cmd.args(["view", pkg, field, "--json"]);
-    if let Some(registry) = registry
-        .map(str::to_string)
-        .or_else(crate::toolchain::registry_mirror)
-    {
-        cmd.args(["--registry", &registry]);
+    cmd.args(["view", "@deepseek-ai/dsh", field, "--json"]);
+    if let Some(registry) = registry {
+        cmd.args(["--registry", registry]);
     }
     let output = crate::process::hide_console(&mut cmd)
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("npm 执行失败: {e}"))?;
@@ -832,115 +900,226 @@ async fn run_npm_view(pkg: &str, field: &str, registry: Option<&str>) -> Result<
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+pub(crate) fn npm_version_list(raw: &str) -> Result<Vec<String>, String> {
+    serde_json::from_str(raw).map_err(|e| format!("解析版本列表失败: {e}"))
+}
+
 #[tauri::command]
 pub async fn remove_version(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     host_id: Option<String>,
+    expected_dedicated_home: Option<String>,
+    keep_dedicated_home: Option<bool>,
 ) -> Result<(), String> {
-    let (version, instance_ids, host, data_dir) = {
+    remove_version_in(
+        &app,
+        &state,
+        &id,
+        host_id.as_deref(),
+        expected_dedicated_home.as_deref(),
+        keep_dedicated_home.unwrap_or(false),
+    )
+    .await
+}
+
+async fn remove_version_in<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    id: &str,
+    host_id: Option<&str>,
+    expected_home: Option<&str>,
+    keep_home: bool,
+) -> Result<(), String> {
+    let _lifecycle = process::lock_lifecycle(state).await?;
+    let removal = {
         let cfg = state.config.lock().unwrap();
-        let host = crate::config::resolve_host(&cfg, host_id.as_deref())?.clone();
-        let data_dir = host.data_dir(&state.data_dir)?;
-        let Some(version) = cfg
+        VersionRemoval::prepare(&cfg, &state.data_dir, id, host_id, expected_home, keep_home)?
+    };
+    let conflicting_install = state.tasks.lock().await.values().any(|task| {
+        task.holds_install_slot()
+            && task.host_id == removal.host.id
+            && (task.version == removal.version.version
+                || removal
+                    .home
+                    .as_ref()
+                    .zip(task.reserved_home_path.as_ref())
+                    .is_some_and(|(home, reserved)| {
+                        same_home_for_removal(&removal.host, home, reserved)
+                    }))
+    });
+    if conflicting_install {
+        return Err(
+            "有安装任务正在使用这个版本或 DSH_HOME，请等安装任务结束后再删除版本。".to_string(),
+        );
+    }
+    for id in &removal.instance_ids {
+        process::stop_instance_for_removal(app, state, &removal.host.id, id)
+            .await
+            .map_err(|e| format!("无法确认实例 {id} 已停止，保留版本记录：{e}"))?;
+    }
+    let local_home = removal
+        .host
+        .builtin
+        .then(|| crate::pathlink::home_dir().ok())
+        .flatten();
+    removal.finish(state, local_home.as_deref()).await?;
+    drop(_lifecycle);
+    crate::tray::rebuild_tray_menu(app).await;
+    Ok(())
+}
+
+struct VersionRemoval {
+    host: Host,
+    data_dir: PathBuf,
+    version: DshVersion,
+    version_dirs: Vec<PathBuf>,
+    instance_ids: Vec<String>,
+    home: Option<PathBuf>,
+    home_ids: Vec<String>,
+}
+
+impl VersionRemoval {
+    fn prepare(
+        cfg: &Config,
+        launcher_dir: &Path,
+        id: &str,
+        host_id: Option<&str>,
+        expected_home: Option<&str>,
+        keep_home: bool,
+    ) -> Result<Self, String> {
+        let host = crate::config::resolve_host(cfg, host_id)?.clone();
+        let data_dir = host.data_dir(launcher_dir)?;
+        let version = cfg
             .versions
             .iter()
             .find(|v| v.id == id && v.host_id == host.id)
             .cloned()
-        else {
-            return Err("版本不存在".to_string());
-        };
-        let inst_ids: Vec<String> = cfg
-            .instances
+            .ok_or_else(|| "版本不存在".to_string())?;
+        let dedicated = dedicated_home_path(&data_dir, &version.version);
+        if expected_home.is_some_and(|expected| Path::new(expected) != dedicated) {
+            return Err("版本的专属 DSH_HOME 路径已改变，请刷新列表后重新确认删除。".to_string());
+        }
+        let home = (!keep_home
+            && dedicated_home_users(cfg, &host, id, &dedicated)
+                .next()
+                .is_none())
+        .then_some(dedicated);
+        let home_ids = cfg
+            .homes
             .iter()
-            .filter(|i| i.version_id == id)
-            .map(|i| i.id.clone())
+            .filter(|h| {
+                h.host_id == host.id && home.as_ref().is_some_and(|p| host.paths_equal(&h.path, p))
+            })
+            .map(|h| h.id.clone())
             .collect();
-        (version, inst_ids, host, data_dir)
-    };
-
-    for inst_id in &instance_ids {
-        if state.running.lock().await.contains_key(inst_id) {
-            process::stop_instance_process(&app, &state, inst_id)
-                .await
-                .map_err(|e| format!("实例 {inst_id} 没能停下来，版本没有删：{e}"))?;
-        }
-    }
-
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.instances.retain(|i| i.version_id != id);
-        if let Some(last_id) = &cfg.settings.last_instance_id {
-            if !cfg.instances.iter().any(|i| &i.id == last_id) {
-                cfg.settings.last_instance_id = None;
-            }
-        }
-        cfg.versions.retain(|v| v.id != id);
-        remove_dedicated_home_record(&mut cfg, &host, &data_dir, &version.version);
-        save_state(&state, &cfg)?;
-    }
-
-    let others: Vec<std::path::PathBuf> = {
-        let cfg = state.config.lock().unwrap();
-        cfg.versions
+        let version_dirs = cfg
+            .versions
             .iter()
             .filter(|v| v.host_id == host.id)
             .map(|v| v.dir.clone())
-            .collect()
-    };
-    unlink_version_registration(&state, &host, &version.dir, &others).await;
+            .collect();
+        let instance_ids = cfg
+            .instances
+            .iter()
+            .filter(|i| i.host_id == host.id && i.version_id == id)
+            .map(|i| i.id.clone())
+            .collect();
+        Ok(Self {
+            host,
+            data_dir,
+            version,
+            version_dirs,
+            instance_ids,
+            home,
+            home_ids,
+        })
+    }
 
-    if !host.builtin {
-        match host.dedicated_home_path(&state.data_dir, &version.version) {
-            Ok(home) => {
-                remove_remote_version_dirs(&state, &host, &data_dir, &[&version.dir, &home]).await
-            }
-            Err(e) => crate::log_warn!("无法确定版本 {} 的专属 DSH_HOME：{e}", version.version),
+    async fn finish(&self, state: &AppState, local_home: Option<&Path>) -> Result<(), String> {
+        let home = self.home.as_deref().filter(|path| {
+            let cfg = state.config.lock().unwrap();
+            let unused = dedicated_home_users(&cfg, &self.host, &self.version.id, path)
+                .next()
+                .is_none();
+            unused
+        });
+        let paths: Vec<&Path> = std::iter::once(self.version.dir.as_path())
+            .chain(home)
+            .collect();
+        if !self.host.builtin {
+            check_remote_version_dirs(&self.data_dir, &paths)?;
         }
-        return Ok(());
+        unlink_version_registration(
+            state,
+            &self.host,
+            local_home,
+            &self.version.dir,
+            &self.version_dirs,
+        )
+        .await
+        .map_err(|e| format!("撤销 dsh 登记失败，保留版本记录，可重试：{e}"))?;
+        let result = if self.host.builtin {
+            paths
+                .iter()
+                .try_for_each(|path| remove_local_version_dir(path))
+        } else {
+            remove_remote_version_dirs(state, &self.host, &paths).await
+        };
+        result.map_err(|e| format!("删除版本未完成，保留版本记录，可重试：{e}"))?;
+        commit_config(state, |cfg| {
+            cfg.instances.retain(|i| !self.instance_ids.contains(&i.id));
+            if cfg
+                .settings
+                .last_instance_id
+                .as_ref()
+                .is_some_and(|id| self.instance_ids.contains(id))
+            {
+                cfg.settings.last_instance_id = None;
+            }
+            cfg.versions
+                .retain(|v| v.id != self.version.id || v.host_id != self.host.id);
+            if home.is_some() {
+                cfg.homes
+                    .retain(|h| h.host_id != self.host.id || !self.home_ids.contains(&h.id));
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("目录已清理，但保存版本删除结果失败，可重试：{e}"))?;
+        for id in &self.instance_ids {
+            crate::icons::forget_icon(id);
+        }
+        Ok(())
     }
-
-    let _ = std::fs::remove_dir_all(&version.dir);
-
-    if let Err(e) = remove_dedicated_home(&data_dir, &version.version) {
-        crate::log_warn!(
-            "删除版本 {} 的专属 DSH_HOME 失败，忽略: {e}",
-            version.version
-        );
-    }
-    Ok(())
 }
 
 async fn remove_remote_version_dirs(
     state: &AppState,
     host: &Host,
-    data_dir: &std::path::Path,
-    paths: &[&std::path::Path],
-) {
-    let target = match crate::ssh::RemoteHost::of(host, &state.data_dir) {
-        Ok(target) => target,
-        Err(e) => {
-            crate::log_warn!("删除远端版本目录失败：{}", e.message);
-            return;
-        }
-    };
+    paths: &[&Path],
+) -> Result<(), String> {
+    let target = crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
     for path in paths {
-        if !crate::tasks::inside(data_dir, path) {
-            crate::log_warn!(
-                "拒绝删除远端数据目录之外的路径 {}（{}）",
-                path.display(),
-                data_dir.display()
-            );
-            continue;
-        }
-        if let Err(e) =
-            crate::remote::remove_dir(&*state.host_transport, &target, &path.to_string_lossy())
-                .await
-        {
-            crate::log_warn!("删除远端目录 {} 失败，忽略: {e}", path.display());
-        }
+        crate::remote::remove_dir(&*state.host_transport, &target, &as_text(path))
+            .await
+            .map_err(|e| format!("删除远端目录 {} 失败：{e}", path.display()))?;
     }
+    Ok(())
+}
+
+fn check_remote_version_dirs(data_dir: &Path, paths: &[&Path]) -> Result<(), String> {
+    if let Some(path) = paths
+        .iter()
+        .find(|path| !crate::tasks::inside(data_dir, path))
+    {
+        return Err(format!(
+            "拒绝删除远端数据目录 {} 之外的路径 {}",
+            data_dir.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -992,6 +1171,7 @@ pub(crate) async fn create_instance_in(
     if name.is_empty() {
         return Err("实例名称不能为空".to_string());
     }
+    let _lifecycle = process::lock_lifecycle(state).await?;
     let (host, version, home) = {
         let cfg = state.config.lock().unwrap();
         let host = crate::config::resolve_host(&cfg, host_id)?.clone();
@@ -1022,14 +1202,6 @@ pub(crate) async fn create_instance_in(
             .await?;
     }
 
-    let mut cfg = state.config.lock().unwrap();
-    if cfg
-        .instances
-        .iter()
-        .any(|i| i.name == name && i.host_id == host.id)
-    {
-        return Err("同名实例已存在".to_string());
-    }
     let inst = DshInstance {
         id: new_id("i"),
         name,
@@ -1042,9 +1214,24 @@ pub(crate) async fn create_instance_in(
         icon: None,
         port: None,
     };
-    cfg.instances.push(inst.clone());
-    save_state(state, &cfg)?;
-    Ok(inst)
+    commit_config(state, |cfg| {
+        if cfg
+            .instances
+            .iter()
+            .any(|i| i.name == inst.name && i.host_id == inst.host_id)
+        {
+            return Err("同名实例已存在".to_string());
+        }
+        if !cfg
+            .homes
+            .iter()
+            .any(|home| home.id == home_id && home.host_id == inst.host_id)
+        {
+            return Err("DSH_HOME 不存在".to_string());
+        }
+        cfg.instances.push(inst.clone());
+        Ok(inst)
+    })
 }
 
 #[tauri::command]
@@ -1054,15 +1241,32 @@ pub async fn delete_instance(
     id: String,
     host_id: Option<String>,
 ) -> Result<(), String> {
-    if state.running.lock().await.contains_key(&id) {
-        process::stop_instance_process(&app, &state, &id)
-            .await
-            .map_err(|e| format!("实例没能停下来，记录没有删：{e}"))?;
-    }
+    delete_instance_in(&app, &state, &id, host_id.as_deref()).await
+}
 
-    let icon_scope = {
-        let mut cfg = state.config.lock().unwrap();
-        let host = crate::config::resolve_host(&cfg, host_id.as_deref())?.clone();
+async fn delete_instance_in<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    id: &str,
+    host_id: Option<&str>,
+) -> Result<(), String> {
+    let _lifecycle = process::lock_lifecycle(state).await?;
+    let host = {
+        let cfg = state.config.lock().unwrap();
+        let host = crate::config::resolve_host(&cfg, host_id)?.clone();
+        if !cfg
+            .instances
+            .iter()
+            .any(|i| i.id == id && i.host_id == host.id)
+        {
+            return Err("实例不存在".to_string());
+        }
+        host
+    };
+    process::stop_instance_for_removal(app, state, &host.id, id)
+        .await
+        .map_err(|e| format!("无法确认实例已停止，保留实例记录：{e}"))?;
+    let icon_scope = commit_config(state, |cfg| {
         let Some(pos) = cfg
             .instances
             .iter()
@@ -1071,72 +1275,133 @@ pub async fn delete_instance(
             return Err("实例不存在".to_string());
         };
         let inst = cfg.instances.remove(pos);
-        if cfg.settings.last_instance_id.as_deref() == Some(id.as_str()) {
+        if cfg.settings.last_instance_id.as_deref() == Some(id) {
             cfg.settings.last_instance_id = None;
         }
-        let icon_scope = if inst.icon.as_deref() == Some("local") {
+        let icon_scope = inst.icon.as_deref().and_then(|icon| {
             cfg.homes
                 .iter()
-                .find(|h| h.id == inst.home_id)
-                .map(|h| (host, h.path.clone()))
-        } else {
-            None
-        };
-        save_state(&state, &cfg.clone())?;
-        icon_scope
-    };
-    crate::icons::forget_icon(&id);
-    if let Some((host, home)) = icon_scope {
-        crate::icons::remove_icon_file(&state, &host, &home, &id).await;
+                .find(|h| h.id == inst.home_id && h.host_id == host.id)
+                .and_then(|home| crate::icons::local_icon_path(&home.path, id, icon))
+        });
+        Ok(icon_scope)
+    })?;
+    crate::icons::forget_icon(id);
+    if let Some(path) = icon_scope {
+        crate::icons::remove_icon_file(state, &host, &path).await;
     }
+    drop(_lifecycle);
+    crate::tray::rebuild_tray_menu(app).await;
     Ok(())
 }
 
 #[tauri::command]
-pub fn update_instance(
+pub async fn update_instance(
     state: State<'_, AppState>,
     input: DshInstance,
     host_id: Option<String>,
 ) -> Result<DshInstance, String> {
-    let name = input.name.trim().to_string();
-    if name.is_empty() {
+    update_instance_in(&state, input, host_id.as_deref()).await
+}
+
+async fn update_instance_in(
+    state: &AppState,
+    mut updated: DshInstance,
+    host_id: Option<&str>,
+) -> Result<DshInstance, String> {
+    updated.name = updated.name.trim().to_string();
+    if updated.name.is_empty() {
         return Err("实例名称不能为空".to_string());
     }
-    let mut cfg = state.config.lock().unwrap();
-    let host = crate::config::resolve_host(&cfg, host_id.as_deref())?.clone();
+    let _lifecycle = process::lock_lifecycle(state).await?;
+    let (host, home_changed, old_icon) = {
+        let cfg = state.config.lock().unwrap();
+        let (host, pos, new_home) = validate_instance_update(&cfg, &updated, host_id)?;
+        let before = &cfg.instances[pos];
+        let home_changed = before.home_id != updated.home_id;
+        updated.icon = before.icon.clone();
+        let old_icon = match updated.icon.as_deref() {
+            Some(marker) if home_changed && crate::icons::is_file_icon(marker) => {
+                let old_home = cfg
+                    .homes
+                    .iter()
+                    .find(|h| h.id == before.home_id && h.host_id == host.id)
+                    .ok_or_else(|| {
+                        "找不到原 DSH_HOME 中的头像，请重新选择或移除当前头像后再改绑。".to_string()
+                    })?;
+                crate::icons::local_icon_path(&old_home.path, &updated.id, marker)
+                    .map(|source| (source, new_home.path.clone()))
+            }
+            _ => None,
+        };
+        (host.clone(), home_changed, old_icon)
+    };
+    updated.host_id = host.id.clone();
+    updated.port = updated.port.filter(|p| *p > 0);
+    if home_changed {
+        process::ensure_instance_rebindable(state, &updated.id).await?;
+    }
+    let copied = if let Some((source, new_home)) = &old_icon {
+        let (marker, path) =
+            crate::icons::copy_icon_to_home(state, &host, source, new_home, &updated.id)
+                .await
+                .map_err(|e| format!("无法迁移头像，实例仍使用原 DSH_HOME：{e}"))?;
+        updated.icon = Some(marker);
+        Some(path)
+    } else {
+        None
+    };
+    let result = commit_config(state, |cfg| {
+        let (_, pos, _) = validate_instance_update(cfg, &updated, host_id)?;
+        cfg.instances[pos] = updated.clone();
+        Ok(())
+    });
+    if let Err(err) = result {
+        if let Some(path) = copied {
+            crate::icons::remove_icon_file(state, &host, &path).await;
+        }
+        return Err(err);
+    }
+    if home_changed {
+        crate::icons::forget_icon(&updated.id);
+    }
+    if let Some((path, _)) = old_icon {
+        crate::icons::remove_icon_file(state, &host, &path).await;
+    }
+    Ok(updated)
+}
+
+fn validate_instance_update<'a>(
+    cfg: &'a Config,
+    updated: &DshInstance,
+    host_id: Option<&str>,
+) -> Result<(&'a Host, usize, &'a DshHome), String> {
+    let host = crate::config::resolve_host(cfg, host_id)?;
+    let pos = cfg
+        .instances
+        .iter()
+        .position(|i| i.id == updated.id && i.host_id == host.id)
+        .ok_or_else(|| "实例不存在".to_string())?;
     if cfg
         .instances
         .iter()
-        .any(|i| i.name == name && i.id != input.id && i.host_id == host.id)
+        .any(|i| i.name == updated.name && i.id != updated.id && i.host_id == host.id)
     {
         return Err("同名实例已存在".to_string());
     }
-    let Some(version) = cfg.versions.iter().find(|v| v.id == input.version_id) else {
-        return Err("DSH 版本不存在".to_string());
-    };
-    if version.host_id != host.id {
-        return Err("DSH 版本不属于该主机".to_string());
+    if !cfg
+        .versions
+        .iter()
+        .any(|v| v.id == updated.version_id && v.host_id == host.id)
+    {
+        return Err("该主机没有这个 DSH 版本".to_string());
     }
-    let Some(home) = cfg.homes.iter().find(|h| h.id == input.home_id) else {
-        return Err("DSH_HOME 不存在".to_string());
-    };
-    if home.host_id != host.id {
-        return Err("DSH_HOME 不属于该主机".to_string());
-    }
-    let mut updated = input;
-    updated.name = name;
-    let Some(pos) = cfg.instances.iter().position(|i| i.id == updated.id) else {
-        return Err("实例不存在".to_string());
-    };
-    if cfg.instances[pos].host_id != host.id {
-        return Err("实例不属于该主机".to_string());
-    }
-    updated.icon = cfg.instances[pos].icon.clone();
-    updated.host_id = cfg.instances[pos].host_id.clone();
-    updated.port = updated.port.filter(|p| (1..=65535).contains(p));
-    cfg.instances[pos] = updated.clone();
-    save_state(&state, &cfg)?;
-    Ok(updated)
+    let home = cfg
+        .homes
+        .iter()
+        .find(|h| h.id == updated.home_id && h.host_id == host.id)
+        .ok_or_else(|| "该主机没有这个 DSH_HOME".to_string())?;
+    Ok((host, pos, home))
 }
 
 struct HomeOn {
@@ -1175,9 +1440,28 @@ impl HomeOn {
         crate::profile::profile_dir(&self.home.path, name)
     }
 
+    async fn ensure_profile_mutable(&self, state: &AppState, name: &str) -> Result<(), String> {
+        if self.remote.is_some() {
+            let cfg = state.config.lock().unwrap();
+            if cfg
+                .instances
+                .iter()
+                .any(|inst| inst.home_id == self.home.id)
+                && state
+                    .remote_scan
+                    .lock()
+                    .unwrap()
+                    .contains(&self.home.host_id)
+            {
+                return Err("正在确认远端实例的运行状态，请稍后再修改 Profile。".to_string());
+            }
+        }
+        process::ensure_profile_not_running(state, &self.home.id, name).await
+    }
+
     async fn list_profiles(&self) -> Result<Vec<String>, String> {
         let Some(target) = self.remote.as_ref() else {
-            return Ok(list_profile_dirs(&self.profiles_dir()));
+            return list_profile_dirs(&self.profiles_dir());
         };
         crate::remote::list_profiles(&*self.transport, target, &as_text(&self.profiles_dir()))
             .await
@@ -1224,11 +1508,11 @@ impl HomeOn {
             return Err(format!("「{name}」为保留名称，不能删除"));
         }
         let Some(target) = self.remote.as_ref() else {
-            if !target_dir.is_dir() {
-                return Err(format!("Profile「{name}」不存在"));
-            }
-            return std::fs::remove_dir_all(&target_dir)
-                .map_err(|e| format!("删除 Profile 失败: {e}"));
+            return match std::fs::remove_dir_all(&target_dir) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!("删除 Profile 失败: {err}")),
+            };
         };
         crate::remote::delete_profile(&*self.transport, target, &as_text(&target_dir))
             .await
@@ -1240,21 +1524,30 @@ fn as_text(path: &std::path::Path) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn list_profile_dirs(profiles_dir: &std::path::Path) -> Vec<String> {
+fn list_profile_dirs(profiles_dir: &Path) -> Result<Vec<String>, String> {
+    let read_error = |e| format!("读取 Profile 目录 {} 失败: {e}", profiles_dir.display());
+    let entries = match std::fs::read_dir(profiles_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(read_error(err)),
+    };
+    std::fs::metadata(profiles_dir.join(".")).map_err(read_error)?;
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(profiles_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "node_modules" || name == "__temp__" {
-                continue;
-            }
-            if entry.path().is_dir() {
-                out.push(name);
-            }
+    for entry in entries {
+        let entry = entry.map_err(read_error)?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "node_modules" || name == "__temp__" {
+            continue;
+        }
+        match std::fs::metadata(entry.path()) {
+            Ok(metadata) if metadata.is_dir() => out.push(name),
+            Ok(_) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(read_error(err)),
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1288,6 +1581,7 @@ pub(crate) async fn create_profile_for(
     home_id: &str,
     name: &str,
 ) -> Result<String, String> {
+    let _lifecycle = process::lock_lifecycle(state).await?;
     let (home_path, is_user_default, host, data_dir) = {
         let cfg = state.config.lock().unwrap();
         let home = cfg
@@ -1378,6 +1672,7 @@ pub(crate) async fn copy_profile_for(
     source: &str,
     name: &str,
 ) -> Result<String, String> {
+    let _lifecycle = process::lock_lifecycle(state).await?;
     HomeOn::of(state, home_id)?
         .copy_profile(source, name)
         .await?;
@@ -1402,23 +1697,18 @@ pub(crate) async fn rename_profile_for(
     old_name: &str,
     new_name: &str,
 ) -> Result<String, String> {
-    HomeOn::of(state, home_id)?
-        .rename_profile(old_name, new_name)
-        .await?;
-
-    let mut cfg = state.config.lock().unwrap();
-    for inst in cfg.instances.iter_mut() {
-        if inst.home_id == home_id {
-            if inst.default_profile.as_deref() == Some(old_name) {
-                inst.default_profile = Some(new_name.to_string());
-            }
-            if inst.last_profile.as_deref() == Some(old_name) {
-                inst.last_profile = Some(new_name.to_string());
-            }
+    let _lifecycle = process::lock_lifecycle(state).await?;
+    let home = HomeOn::of(state, home_id)?;
+    home.ensure_profile_mutable(state, old_name).await?;
+    home.rename_profile(old_name, new_name).await?;
+    if let Err(error) = update_profile_references(state, home_id, old_name, Some(new_name)) {
+        if let Err(rollback) = home.rename_profile(new_name, old_name).await {
+            return Err(format!(
+                "保存 Profile 改名失败：{error}。恢复原目录名失败：{rollback}"
+            ));
         }
+        return Err(error);
     }
-    save_state(state, &cfg)?;
-
     Ok(new_name.to_string())
 }
 
@@ -1436,65 +1726,137 @@ pub(crate) async fn delete_profile_for(
     home_id: &str,
     name: &str,
 ) -> Result<(), String> {
-    HomeOn::of(state, home_id)?.delete_profile(name).await?;
+    let _lifecycle = process::lock_lifecycle(state).await?;
+    let home = HomeOn::of(state, home_id)?;
+    home.ensure_profile_mutable(state, name).await?;
+    home.delete_profile(name).await?;
+    update_profile_references(state, home_id, name, None)
+        .map_err(|e| format!("Profile 目录已删除，但保存实例设置失败，可重试删除：{e}"))
+}
 
-    let mut cfg = state.config.lock().unwrap();
-    for inst in cfg.instances.iter_mut() {
-        if inst.home_id == home_id {
-            if inst.default_profile.as_deref() == Some(name) {
-                inst.default_profile = None;
+fn update_profile_references(
+    state: &AppState,
+    home_id: &str,
+    old: &str,
+    new: Option<&str>,
+) -> Result<(), String> {
+    commit_config(state, |cfg| {
+        for inst in cfg
+            .instances
+            .iter_mut()
+            .filter(|inst| inst.home_id == home_id)
+        {
+            if inst.default_profile.as_deref() == Some(old) {
+                inst.default_profile = new.map(str::to_owned);
             }
-            if inst.last_profile.as_deref() == Some(name) {
-                inst.last_profile = None;
+            if inst.last_profile.as_deref() == Some(old) {
+                inst.last_profile = new.map(str::to_owned);
             }
         }
-    }
-    save_state(state, &cfg)?;
+        Ok(())
+    })
+}
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dst)?;
+    if let Err(error) = copy_dir_contents(src, dst) {
+        if let Err(cleanup) = std::fs::remove_dir_all(dst) {
+            return Err(std::io::Error::other(format!(
+                "{error}；清理未完成的副本失败: {cleanup}"
+            )));
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir_recursive(&from, &to)?;
+            std::fs::create_dir(&to)?;
+            copy_dir_contents(&from, &to)?;
         } else if ty.is_file() {
             std::fs::copy(&from, &to)?;
+        } else if ty.is_symlink() {
+            let target = std::fs::read_link(&from)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, to)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{symlink_dir, symlink_file, FileTypeExt};
+                if ty.is_symlink_dir() {
+                    symlink_dir(target, to)?;
+                } else {
+                    symlink_file(target, to)?;
+                }
+            }
+        } else {
+            return Err(std::io::Error::other(format!(
+                "不支持复制文件: {}",
+                from.display()
+            )));
         }
     }
     Ok(())
 }
 
-fn resolve_instance_paths(
-    state: &State<'_, AppState>,
+fn inspect_instance_health(
+    state: &AppState,
     instance_id: &str,
-) -> Result<(std::path::PathBuf, std::path::PathBuf, String), String> {
-    let cfg = state.config.lock().unwrap();
-    let inst = cfg
-        .instances
-        .iter()
-        .find(|i| i.id == instance_id)
-        .ok_or_else(|| "实例不存在".to_string())?;
-    let home = cfg
-        .homes
-        .iter()
-        .find(|h| h.id == inst.home_id)
-        .ok_or_else(|| "DSH_HOME 不存在".to_string())?;
-    let version = cfg
-        .versions
-        .iter()
-        .find(|v| v.id == inst.version_id)
-        .ok_or_else(|| "版本不存在".to_string())?;
-    Ok((
-        home.path.clone(),
-        version.dir.clone(),
-        version.version.clone(),
-    ))
+    profile: &str,
+) -> Result<crate::doctor::DoctorReport, String> {
+    let (home_path, version_dir, version) = {
+        let cfg = state.config.lock().unwrap();
+        let inst = cfg
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or("实例不存在")?;
+        if !crate::config::resolve_host(&cfg, Some(&inst.host_id))?.builtin {
+            return Ok(crate::doctor::DoctorReport {
+                instance_id: instance_id.into(),
+                profile: profile.into(),
+                findings: Vec::new(),
+            });
+        }
+        let home = cfg
+            .homes
+            .iter()
+            .find(|h| h.id == inst.home_id)
+            .ok_or("DSH_HOME 不存在")?;
+        let version = cfg
+            .versions
+            .iter()
+            .find(|v| v.id == inst.version_id)
+            .ok_or("版本不存在")?;
+        (
+            home.path.clone(),
+            version.dir.clone(),
+            version.version.clone(),
+        )
+    };
+    let profile_dir = crate::profile::profile_dir(&home_path, profile)?;
+    let report = crate::doctor::inspect(instance_id, profile, &version_dir, &version, &profile_dir);
+    crate::doctor::log_report(&report);
+    Ok(report)
+}
+
+pub(crate) fn startup_health_report(
+    state: &AppState,
+    id: &str,
+    profile: &str,
+) -> Option<crate::doctor::DoctorReport> {
+    match inspect_instance_health(state, id, profile) {
+        Ok(report) => (!report.findings.is_empty()).then_some(report),
+        Err(error) => {
+            crate::log_warn!("实例 {id} 的启动预检未完成：{error}");
+            None
+        }
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1503,29 +1865,7 @@ pub fn check_instance_health(
     instance_id: String,
     profile: String,
 ) -> Result<crate::doctor::DoctorReport, String> {
-    let (home_path, version_dir, version) = resolve_instance_paths(&state, &instance_id)?;
-    if !instance_is_local(&state, &instance_id)? {
-        return Ok(crate::doctor::DoctorReport {
-            instance_id,
-            profile,
-            findings: Vec::new(),
-        });
-    }
-    let profile_dir = crate::profile::profile_dir(&home_path, &profile)?;
-    let report =
-        crate::doctor::inspect(&instance_id, &profile, &version_dir, &version, &profile_dir);
-    crate::doctor::log_report(&report);
-    Ok(report)
-}
-
-fn instance_is_local(state: &State<'_, AppState>, instance_id: &str) -> Result<bool, String> {
-    let cfg = state.config.lock().unwrap();
-    let inst = cfg
-        .instances
-        .iter()
-        .find(|i| i.id == instance_id)
-        .ok_or_else(|| "实例不存在".to_string())?;
-    Ok(crate::config::resolve_host(&cfg, Some(&inst.host_id))?.builtin)
+    inspect_instance_health(&state, &instance_id, &profile)
 }
 
 #[tauri::command]
@@ -1535,29 +1875,10 @@ pub async fn start_instance(
     id: String,
     profile: String,
 ) -> Result<(), String> {
-    if instance_is_local(&state, &id).unwrap_or(true) {
-        if let Ok((home_path, version_dir, version)) = resolve_instance_paths(&state, &id) {
-            let report = crate::doctor::inspect(
-                &id,
-                &profile,
-                &version_dir,
-                &version,
-                &crate::profile::profile_dir(&home_path, &profile)?,
-            );
-            crate::doctor::log_report(&report);
-            if !report.findings.is_empty() {
-                use tauri::Emitter;
-                let _ = app.emit(crate::doctor::HEALTH_EVENT, &report);
-            }
-        }
+    if let Some(report) = startup_health_report(&state, &id, &profile) {
+        crate::window_actions::enqueue(&app, crate::window_actions::WindowAction::Health(report));
     }
-
-    process::start_instance_process(&app, &state, &id, &profile).await?;
-    let mut cfg = state.config.lock().unwrap();
-    if let Some(inst) = cfg.instances.iter_mut().find(|i| i.id == id) {
-        inst.last_profile = Some(profile);
-    }
-    save_state(&state, &cfg)
+    process::start_instance_process(&app, &state, &id, &profile).await
 }
 
 #[tauri::command]
@@ -1615,11 +1936,11 @@ pub async fn refresh_instance_status(
 
 #[tauri::command]
 pub async fn open_instance_window(
-    _app: AppHandle,
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let url = process::reachable_url_for(&state, &id).await?;
+    let url = process::reachable_url_and_emit(&app, &state, &id).await?;
     open_external(url)
 }
 
@@ -1723,10 +2044,11 @@ pub fn update_settings(
 pub fn open_external(url: String) -> Result<(), String> {
     let url = url.trim().to_string();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(format!("仅允许打开 http(s) 链接: {url}"));
+        return Err("仅允许打开 http(s) 链接".to_string());
     }
-    crate::log_info!("在系统浏览器打开 {url}");
-    open::that(&url).map_err(|e| format!("打开链接失败: {e}"))
+    crate::log_info!("在系统浏览器打开链接");
+    open::that(&url)
+        .map_err(|e| crate::applog::redact_urls(&format!("打开链接失败: {e}")).into_owned())
 }
 
 #[tauri::command]
@@ -1778,7 +2100,7 @@ pub async fn open_instance_terminal(
             .map(|p| p.to_string_lossy().to_string())
             .collect::<Vec<_>>()
             .join(":");
-        format!("export PATH=\"{}:$PATH\"\n", joined)
+        format!("export PATH={}:$PATH\n", crate::remote::quote(&joined))
     } else {
         String::new()
     };
@@ -1791,47 +2113,127 @@ pub async fn open_instance_terminal(
         .collect::<Vec<_>>()
         .join("");
 
-    let term_script = local_terminal_script_path(&state.data_dir, &instance_id);
-    if let Some(dir) = term_script.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let shell = shell_program();
     let script_content = format!(
         "#!/bin/sh\n\
         {path_prefix}\
         {exports}\
-        cd {}\n\
+        cd {} || exit 1\n\
         clear\n\
         exec {} -l\n",
         crate::remote::quote(&home_str),
-        shell
+        crate::remote::quote(&shell)
     );
-    if std::fs::write(&term_script, script_content).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&term_script, std::fs::Permissions::from_mode(0o755));
-        }
-    }
 
     let label = format!("DSH {} ({})", cfg_inst.name, home_str);
-    open_terminal_with(
-        &terminal,
-        &label,
-        &format!(
-            "exec {}",
-            crate::remote::quote(&term_script.to_string_lossy())
-        ),
-    )
+    launch_local_terminal(&state.data_dir, script_content, |line| {
+        open_terminal_with(&terminal, &label, line)
+    })
 }
 
-pub(crate) fn local_terminal_script_path(
+#[cfg(unix)]
+struct TerminalPipe(Option<std::path::PathBuf>);
+
+#[cfg(unix)]
+impl Drop for TerminalPipe {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl TerminalPipe {
+    async fn send(mut self, script: String) -> std::io::Result<()> {
+        use std::io::{ErrorKind, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = self.0.as_ref().unwrap();
+        let file = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(path)
+            {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        std::fs::remove_file(path)?;
+        self.0 = None;
+        let file = tokio::io::unix::AsyncFd::new(file)?;
+        let mut remaining = script.as_bytes();
+        while !remaining.is_empty() {
+            let mut writable = file.writable().await?;
+            match writable.try_io(|file| file.get_ref().write(remaining)) {
+                Ok(Ok(0)) => return Err(ErrorKind::WriteZero.into()),
+                Ok(Ok(n)) => remaining = &remaining[n..],
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn launch_local_terminal<T>(
     data_dir: &std::path::Path,
-    instance_id: &str,
-) -> std::path::PathBuf {
-    data_dir
-        .join("scripts")
-        .join(format!("term_{instance_id}.sh"))
+    mut script: String,
+    open: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let dir = data_dir.join("scripts");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建终端脚本目录失败: {e}"))?;
+    if !std::fs::symlink_metadata(&dir)
+        .map_err(|e| format!("检查终端脚本目录失败: {e}"))?
+        .is_dir()
+    {
+        return Err("终端脚本路径必须是启动器自己的目录".to_string());
+    }
+    let path = dir.join(format!("term_{}.pipe", uuid::Uuid::new_v4()));
+    let created = std::process::Command::new("/usr/bin/mkfifo")
+        .args(["-m", "600"])
+        .arg(&path)
+        .output()
+        .map_err(|e| format!("创建终端管道失败: {e}"))?;
+    if !created.status.success() {
+        return Err(format!(
+            "创建终端管道失败: {}",
+            String::from_utf8_lossy(&created.stderr).trim()
+        ));
+    }
+    script.push_str("\n: DSH_TERMINAL_COMPLETE\n");
+    let reader = "unset dsh_terminal_payload; dsh_terminal_payload=$(/bin/cat \"$1\") || exit 1; \
+                  case \"$dsh_terminal_payload\" in *': DSH_TERMINAL_COMPLETE') ;; *) exit 1 ;; esac; \
+                  eval \"unset dsh_terminal_payload; $dsh_terminal_payload\"";
+    let line = format!(
+        "exec /bin/sh -c {} sh {}",
+        crate::remote::quote(reader),
+        crate::remote::quote(&path.to_string_lossy())
+    );
+    let pipe = TerminalPipe(Some(path));
+    let result = open(&line)?;
+    tauri::async_runtime::spawn(async move {
+        match tokio::time::timeout(std::time::Duration::from_secs(60), pipe.send(script)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => crate::log_warn!("发送终端会话失败: {e}"),
+            Err(_) => crate::log_warn!("终端没有及时读取会话设置"),
+        }
+    });
+    Ok(result)
+}
+
+#[cfg(not(unix))]
+fn launch_local_terminal<T>(
+    _data_dir: &std::path::Path,
+    _script: String,
+    _open: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    Err("当前系统不支持打开实例终端".to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -2117,10 +2519,17 @@ pub(crate) async fn fetch_remote_log(
     .await
     .map_err(|e| {
         format!(
-            "读取「{}」上的日志失败（{log_path}）：{e}",
-            host.display_name
+            "读取「{}」上的日志失败（{log_path}）：{}",
+            host.display_name,
+            crate::applog::redact_urls(&e.to_string())
         )
     })?;
+    if !tail.exists {
+        return Err(format!(
+            "「{}」上没有这个实例的日志（{log_path}）",
+            host.display_name
+        ));
+    }
     let local = state
         .data_dir
         .join("logs")
@@ -2128,7 +2537,15 @@ pub(crate) async fn fetch_remote_log(
     if let Some(dir) = local.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
     }
-    std::fs::write(&local, tail.text.as_bytes()).map_err(|e| format!("写入日志副本失败: {e}"))?;
+    let text = if tail.omitted_prefix {
+        tail.text
+            .split_once('\n')
+            .map_or("", |(_, complete)| complete)
+    } else {
+        &tail.text
+    };
+    std::fs::write(&local, crate::applog::redact_urls(text).as_bytes())
+        .map_err(|e| format!("写入日志副本失败: {e}"))?;
     Ok(local)
 }
 
@@ -2272,6 +2689,14 @@ pub(crate) fn save_state(state: &AppState, cfg: &crate::config::Config) -> Resul
     crate::config::save_config(&state.config_path, cfg)
 }
 
+pub(crate) fn commit_config<T>(
+    state: &AppState,
+    edit: impl FnOnce(&mut crate::config::Config) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut cfg = state.config.lock().unwrap();
+    crate::config::commit(&state.config_path, &mut cfg, edit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2279,7 +2704,7 @@ mod tests {
     struct ScratchDir(std::path::PathBuf);
     impl ScratchDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4()));
+            let dir = crate::test_scratch_path(tag);
             std::fs::create_dir_all(&dir).unwrap();
             ScratchDir(dir)
         }
@@ -2790,7 +3215,12 @@ mod tests {
     #[test]
     fn renaming_a_remote_profile_happens_there_and_follows_the_instances() {
         let data = ScratchDir::new("remote-profile-rename");
-        let fake = crate::remote::testing::FakeTransport::new().answering(remote_ack());
+        let fake = crate::remote::testing::FakeTransport::new()
+            .answering(crate::remote::testing::FakeAnswer::failed(
+                2,
+                "running.json absent",
+            ))
+            .answering(remote_ack());
         let state = host_state(
             &data,
             remote_home_cfg(&server_host("host-lab", None), "/home/demo/.dsh"),
@@ -2818,7 +3248,12 @@ mod tests {
     #[test]
     fn deleting_a_remote_profile_happens_there_and_clears_the_instances() {
         let data = ScratchDir::new("remote-profile-delete");
-        let fake = crate::remote::testing::FakeTransport::new().answering(remote_ack());
+        let fake = crate::remote::testing::FakeTransport::new()
+            .answering(crate::remote::testing::FakeAnswer::failed(
+                2,
+                "running.json absent",
+            ))
+            .answering(remote_ack());
         let state = host_state(
             &data,
             remote_home_cfg(&server_host("host-lab", None), "/home/demo/.dsh"),
@@ -2835,6 +3270,142 @@ mod tests {
         let cfg = state.config.lock().unwrap();
         assert_eq!(cfg.instances[0].default_profile, None);
         assert_eq!(cfg.instances[0].last_profile, None);
+    }
+
+    #[test]
+    fn a_profile_on_a_remote_home_waits_for_the_initial_instance_scan() {
+        let data = ScratchDir::new("remote-profile-initial-scan");
+        let host = server_host("host-lab", None);
+        let fake = crate::remote::testing::FakeTransport::new()
+            .answering(crate::remote::testing::FakeAnswer::failed(
+                2,
+                "running.json absent",
+            ))
+            .answering(remote_ack());
+        let state = host_state(
+            &data,
+            remote_home_cfg(&host, "/home/demo/.dsh"),
+            fake.clone(),
+        );
+        state.remote_scan.lock().unwrap().insert(host.id.clone());
+        assert!(block_on(rename_profile_for(&state, "h-lab", "web", "new")).is_err());
+        assert!(block_on(delete_profile_for(&state, "h-lab", "web")).is_err());
+        assert!(fake.calls().is_empty());
+        state.remote_scan.lock().unwrap().remove(&host.id);
+        block_on(delete_profile_for(&state, "h-lab", "web")).unwrap();
+        assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn remote_profile_changes_recheck_live_instances_after_a_failed_initial_scan() {
+        use crate::remote::testing::{FakeAnswer, FakeCall, FakeTransport};
+        use base64::Engine as _;
+        use tauri::Manager;
+
+        let data = ScratchDir::new("remote-profile-network-recovery");
+        let host = server_host("host-profile-recovery", None);
+        let cfg = remote_home_cfg(&host, "/fixture/.dsh");
+        let instance = cfg.instances[0].clone();
+        let record_json = br#"{"i-lab":{"pid":4192,"started_at":73,"profile":"live"}}"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(record_json);
+        let record = remote_stdout(&format!(r#"{{"data":"{encoded}"}}"#));
+        let fingerprint = remote_stdout(r#"{"started_at":73}"#);
+        let network_error = || {
+            FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "fixture network unavailable",
+            )
+        };
+        let fake = FakeTransport::new()
+            .answering(network_error())
+            .answering(record.clone())
+            .answering(fingerprint.clone())
+            .answering(record.clone())
+            .answering(fingerprint.clone())
+            .answering(record.clone())
+            .answering(network_error())
+            .answering(record.clone())
+            .answering(fingerprint)
+            .answering(remote_ack())
+            .answering(record)
+            .answering(remote_stdout(r#"{"started_at":null,"gone":true}"#))
+            .answering(remote_ack());
+        let app = tauri::test::mock_app();
+        app.manage(host_state(&data, cfg, fake.clone()));
+        let state = app.state::<AppState>();
+        process::begin_remote_scan(&state);
+        assert_eq!(
+            process::settle_remote_instance(app.handle(), &state, &instance, &host).await,
+            crate::config::InstanceState::Unreachable
+        );
+        assert!(!state.remote_scan.lock().unwrap().contains(&host.id));
+        assert!(state.running.lock().await.is_empty());
+
+        let rename = rename_profile_for(&state, "h-lab", "live", "new")
+            .await
+            .unwrap_err();
+        let delete = delete_profile_for(&state, "h-lab", "live")
+            .await
+            .unwrap_err();
+        assert!(rename.contains("正在使用"), "{rename}");
+        assert!(delete.contains("正在使用"), "{delete}");
+        let unavailable = delete_profile_for(&state, "h-lab", "web")
+            .await
+            .unwrap_err();
+        assert!(
+            unavailable.contains("无法确认") && unavailable.contains("fixture network unavailable"),
+            "{unavailable}"
+        );
+        assert!(!state.config_path.exists());
+        assert!(fake
+            .calls()
+            .iter()
+            .all(|call| matches!(call, FakeCall::Run(script)
+            if script.contains("running.json") || script.contains("/proc/"))));
+
+        assert_eq!(
+            rename_profile_for(&state, "h-lab", "web", "new")
+                .await
+                .unwrap(),
+            "new"
+        );
+        assert_eq!(
+            state.config.lock().unwrap().instances[0]
+                .default_profile
+                .as_deref(),
+            Some("new")
+        );
+        assert!(state.running.lock().await.is_empty());
+        assert!(
+            matches!(fake.calls().last(), Some(FakeCall::Run(script)) if script.contains("mv "))
+        );
+        delete_profile_for(&state, "h-lab", "live").await.unwrap();
+        assert!(
+            matches!(fake.calls().last(), Some(FakeCall::Run(script)) if script.contains("rm -rf"))
+        );
+    }
+
+    #[test]
+    fn a_remote_profile_with_an_unidentified_fixed_port_owner_is_left_alone() {
+        let data = ScratchDir::new("remote-profile-unknown-owner");
+        let host = server_host("host-profile-port", None);
+        let mut cfg = remote_home_cfg(&host, "/fixture/.dsh");
+        cfg.instances[0].port = Some(4101);
+        let fake = crate::remote::testing::FakeTransport::new()
+            .answering(crate::remote::testing::FakeAnswer::failed(
+                2,
+                "running.json absent",
+            ))
+            .answering(remote_stdout(
+                r#"{"occupied":true,"pid":null,"command":""}"#,
+            ));
+        let state = host_state(&data, cfg, fake.clone());
+        let error = block_on(delete_profile_for(&state, "h-lab", "web")).unwrap_err();
+        assert!(
+            error.contains("无法确认") && error.contains("4101"),
+            "{error}"
+        );
+        assert_eq!(fake.calls().len(), 2);
     }
 
     #[test]
@@ -2891,6 +3462,302 @@ mod tests {
             "本机的 Profile 操作不经过 ssh：{:?}",
             fake.calls()
         );
+    }
+
+    fn local_profile_config(data: &ScratchDir) -> Config {
+        let local = Host::local();
+        let path = data.path().join("home");
+        let mut cfg = remote_home_cfg(&local, path.to_str().unwrap());
+        cfg.hosts.truncate(1);
+        cfg.versions.push(DshVersion {
+            id: "v1".into(),
+            version: "1.0".into(),
+            dir: data.path().join("versions/1.0"),
+            host_id: local.id.clone(),
+        });
+        cfg
+    }
+
+    #[test]
+    fn profile_listing_distinguishes_a_missing_directory_from_an_io_error() {
+        let data = ScratchDir::new("profile-list-error");
+        let cfg = local_profile_config(&data);
+        let path = cfg.homes[0].path.join("profiles");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        assert!(block_on(list_profiles_for(&state, "h-lab"))
+            .unwrap()
+            .is_empty());
+        std::fs::write(&path, "not a directory").unwrap();
+        assert!(block_on(list_profiles_for(&state, "h-lab"))
+            .unwrap_err()
+            .contains("读取 Profile 目录"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_copy_keeps_symlinks_and_removes_partial_output_after_failure() {
+        let data = ScratchDir::new("profile-copy");
+        let cfg = local_profile_config(&data);
+        let profiles = cfg.homes[0].path.join("profiles");
+        let source = profiles.join("web");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("nested/file"), "fixture").unwrap();
+        std::os::unix::fs::symlink("nested/file", source.join("relative")).unwrap();
+        std::os::unix::fs::symlink("unavailable", source.join("dangling")).unwrap();
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        let pipe = source.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success());
+
+        assert!(block_on(copy_profile_for(&state, "h-lab", "web", "copy")).is_err());
+        assert!(!profiles.join("copy").exists());
+        std::fs::remove_file(pipe).unwrap();
+        block_on(copy_profile_for(&state, "h-lab", "web", "copy")).unwrap();
+        let duplicate = profiles.join("copy");
+        assert_eq!(
+            std::fs::read_link(duplicate.join("relative")).unwrap(),
+            Path::new("nested/file")
+        );
+        assert_eq!(
+            std::fs::read_link(duplicate.join("dangling")).unwrap(),
+            Path::new("unavailable")
+        );
+    }
+
+    #[test]
+    fn a_running_binding_blocks_profile_changes_and_home_rebinding() {
+        let data = ScratchDir::new("running-binding");
+        let mut cfg = local_profile_config(&data);
+        let instance = cfg.instances[0].clone();
+        let profiles = cfg.homes[0].path.join("profiles");
+        std::fs::create_dir_all(profiles.join("live")).unwrap();
+        cfg.homes.push(DshHome {
+            id: "h-new".into(),
+            name: "new".into(),
+            path: data.path().join("alternate-home"),
+            host_id: instance.host_id.clone(),
+        });
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        block_on(async {
+            state.running.lock().await.insert(
+                instance.id.clone(),
+                process::RunningInstance {
+                    home_id: instance.home_id.clone(),
+                    profile: "live".into(),
+                    local_pid: None,
+                    fixed_port: None,
+                    kill: std::sync::Arc::new(tokio::sync::Notify::new()),
+                    url: None,
+                    adopted: None,
+                    remote: None,
+                },
+            );
+            assert!(rename_profile_for(&state, "h-lab", "live", "new")
+                .await
+                .unwrap_err()
+                .contains("正在使用"));
+            assert!(delete_profile_for(&state, "h-lab", "live")
+                .await
+                .unwrap_err()
+                .contains("正在使用"));
+            let updated = DshInstance {
+                home_id: "h-new".into(),
+                ..instance.clone()
+            };
+            assert!(update_instance_in(&state, updated, None)
+                .await
+                .unwrap_err()
+                .contains("先停止"));
+        });
+        assert!(profiles.join("live").is_dir());
+        assert!(!profiles.join("new").exists());
+        assert_eq!(
+            state.config.lock().unwrap().instances[0].home_id,
+            instance.home_id
+        );
+    }
+
+    #[test]
+    fn profile_rename_rolls_back_and_delete_remains_retryable_when_config_cannot_save() {
+        let data = ScratchDir::new("profile-write-failure");
+        let cfg = local_profile_config(&data);
+        let profiles = cfg.homes[0].path.join("profiles");
+        std::fs::create_dir_all(profiles.join("web")).unwrap();
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        let blocked = state.config_path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(block_on(rename_profile_for(&state, "h-lab", "web", "new")).is_err());
+        assert!(profiles.join("web").is_dir());
+        assert!(!profiles.join("new").exists());
+        assert!(block_on(delete_profile_for(&state, "h-lab", "web"))
+            .unwrap_err()
+            .contains("可重试"));
+        assert!(!profiles.join("web").exists());
+        assert_eq!(
+            state.config.lock().unwrap().instances[0]
+                .default_profile
+                .as_deref(),
+            Some("web")
+        );
+        std::fs::remove_dir(blocked).unwrap();
+        block_on(delete_profile_for(&state, "h-lab", "web")).unwrap();
+        assert!(state.config.lock().unwrap().instances[0]
+            .default_profile
+            .is_none());
+    }
+
+    #[test]
+    fn home_rebinding_keeps_identical_icon_bytes_and_preserves_the_old_binding_on_save_failure() {
+        let data = ScratchDir::new("icon-home-rebind");
+        let mut cfg = local_profile_config(&data);
+        cfg.instances[0].icon = Some("local".into());
+        let icon = crate::icons::local_icon_path(&cfg.homes[0].path, &cfg.instances[0].id, "local")
+            .unwrap();
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([0x20, 0x60, 0xa0]))
+            .save(&icon)
+            .unwrap();
+        let bytes = std::fs::read(&icon).unwrap();
+        cfg.homes.push(DshHome {
+            id: "h-new".into(),
+            name: "new".into(),
+            path: data.path().join("alternate-home"),
+            host_id: crate::config::LOCAL_HOST_ID.into(),
+        });
+        let updated = DshInstance {
+            home_id: "h-new".into(),
+            ..cfg.instances[0].clone()
+        };
+        let new_home = cfg.homes[1].path.clone();
+        let unrelated = crate::icons::local_icon_path(&new_home, &updated.id, "local").unwrap();
+        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&unrelated, b"existing destination file").unwrap();
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        let avatar = block_on(crate::icons::read_instance_icon_for(&state, &updated.id)).unwrap();
+        let blocked = state.config_path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(block_on(update_instance_in(&state, updated.clone(), None)).is_err());
+        assert!(icon.is_file());
+        assert_eq!(std::fs::read(&icon).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_dir(unrelated.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read(&unrelated).unwrap(),
+            b"existing destination file"
+        );
+        assert_eq!(state.config.lock().unwrap().instances[0].home_id, "h-lab");
+        std::fs::remove_dir(blocked).unwrap();
+        let saved = block_on(update_instance_in(&state, updated, None)).unwrap();
+        let marker = saved.icon.as_deref().unwrap();
+        let new_path = crate::icons::local_icon_path(&new_home, &saved.id, marker).unwrap();
+        assert_eq!(std::fs::read(&new_path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&unrelated).unwrap(),
+            b"existing destination file"
+        );
+        assert!(!icon.exists());
+        let persisted = crate::config::load_config(&state.config_path).unwrap();
+        assert_eq!(persisted.instances[0].home_id, "h-new");
+        assert_eq!(persisted.instances[0].icon.as_deref(), Some(marker));
+        let reopened = host_state(&data, persisted, crate::remote::testing::idle());
+        assert_eq!(
+            block_on(crate::icons::read_instance_icon_for(&reopened, &saved.id)).unwrap(),
+            avatar
+        );
+    }
+
+    #[test]
+    fn a_remote_icon_copy_failure_preserves_the_previous_binding_and_can_be_retried() {
+        use crate::remote::testing::{FakeAnswer, FakeCall, FakeTransport};
+
+        let data = ScratchDir::new("remote-icon-home-retry");
+        let host = server_host("host-rebind-icon", None);
+        let mut cfg = remote_home_cfg(&host, "/fixture/old");
+        cfg.instances[0].id = crate::config::new_id("remote-icon");
+        cfg.instances[0].icon = Some(format!("local:{}", uuid::Uuid::new_v4().simple()));
+        cfg.versions.push(DshVersion {
+            id: "v1".into(),
+            version: "1.0".into(),
+            dir: "/fixture/versions/1.0".into(),
+            host_id: host.id.clone(),
+        });
+        let new_home = PathBuf::from("/fixture/new");
+        cfg.homes.push(DshHome {
+            id: "h-new".into(),
+            name: "New".into(),
+            path: new_home.clone(),
+            host_id: host.id.clone(),
+        });
+        let before = cfg.instances[0].clone();
+        let old_path = crate::icons::local_icon_path(
+            &cfg.homes[0].path,
+            &before.id,
+            before.icon.as_deref().unwrap(),
+        )
+        .unwrap();
+        let update = DshInstance {
+            home_id: "h-new".into(),
+            ..before.clone()
+        };
+        let bytes = b"fixture image bytes".to_vec();
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::Bytes(bytes.clone()))
+            .answering(FakeAnswer::failed(2, "running.json absent"))
+            .answering(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "fixture disconnected during copy",
+            ))
+            .answering(FakeAnswer::failed(2, "running.json absent"))
+            .answering(remote_ack())
+            .answering(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "fixture cleanup disconnected",
+            ))
+            .answering(FakeAnswer::Bytes(bytes));
+        let state = host_state(&data, cfg, fake.clone());
+        crate::config::save_config(&state.config_path, &state.config.lock().unwrap()).unwrap();
+        let avatar = block_on(crate::icons::read_instance_icon_for(&state, &before.id)).unwrap();
+
+        let error =
+            block_on(update_instance_in(&state, update.clone(), Some(&host.id))).unwrap_err();
+        assert!(
+            error.contains("fixture disconnected during copy"),
+            "{error}"
+        );
+        let persisted = crate::config::load_config(&state.config_path).unwrap();
+        assert_eq!(persisted.instances[0].home_id, before.home_id);
+        assert_eq!(persisted.instances[0].icon, before.icon);
+        assert_eq!(
+            block_on(crate::icons::read_instance_icon_for(&state, &before.id)).unwrap(),
+            avatar
+        );
+        assert_eq!(fake.calls().len(), 3);
+
+        let saved = block_on(update_instance_in(&state, update, Some(&host.id))).unwrap();
+        let new_path =
+            crate::icons::local_icon_path(&new_home, &saved.id, saved.icon.as_deref().unwrap())
+                .unwrap();
+        assert_ne!(saved.icon, before.icon);
+        assert_eq!(
+            block_on(crate::icons::read_instance_icon_for(&state, &saved.id)).unwrap(),
+            avatar
+        );
+        let calls = fake.calls();
+        assert!(
+            matches!(&calls[4], FakeCall::Run(script) if script.contains(&as_text(&old_path)) && script.contains(&as_text(&new_path)))
+        );
+        assert!(
+            matches!(&calls[5], FakeCall::Run(script) if script.contains("rm -f") && script.contains(&as_text(&old_path)))
+        );
+        assert!(matches!(&calls[6], FakeCall::ReadFile(path) if Path::new(path) == new_path));
     }
 
     #[test]
@@ -3020,22 +3887,27 @@ mod tests {
         );
 
         let scratch = data.path().join("Case");
-        block_on(create_home_record_in(
+        let alternate = data.path().join("cASE");
+        let first = block_on(create_home_record_in(
             &state,
             "本机小写",
             &scratch.to_string_lossy(),
             None,
         ))
         .unwrap();
-        let same = block_on(create_home_record_in(
+        let case_insensitive = alternate.exists();
+        let second = block_on(create_home_record_in(
             &state,
             "本机大写",
-            &data.path().join("cASE").to_string_lossy(),
+            &alternate.to_string_lossy(),
             None,
         ))
         .unwrap();
-        assert_eq!(same.path, scratch, "本机不区分大小写，还是那一条");
-        assert_eq!(state.config.lock().unwrap().homes.len(), 3);
+        if cfg!(target_os = "macos") && case_insensitive {
+            assert_eq!(second.id, first.id);
+        } else {
+            assert_ne!(second.id, first.id);
+        }
     }
 
     #[test]
@@ -3245,6 +4117,7 @@ mod tests {
             data_dir: data.path().to_path_buf(),
             config: std::sync::Mutex::new(cfg),
             running: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: transport,
             host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3516,7 +4389,7 @@ mod tests {
             crate::remote::testing::idle(),
         );
 
-        let updated = update_host_record(
+        let updated = block_on(update_host_record(
             &state,
             crate::config::LOCAL_HOST_ID,
             HostInput {
@@ -3524,13 +4397,171 @@ mod tests {
                 ssh_target: "someone@elsewhere".into(),
                 ..host_input("", "")
             },
-        )
+        ))
         .unwrap();
 
         assert_eq!(updated.id, crate::config::LOCAL_HOST_ID);
         assert!(updated.builtin, "编辑不该丢掉内置标记");
         assert!(updated.ssh_target.is_empty(), "本机不经过 ssh");
         assert_eq!(updated.display_name, "这台 Mac");
+    }
+
+    #[test]
+    fn host_edits_reject_duplicate_targets_and_retargeting_registered_resources() {
+        let data = ScratchDir::new("host-target-guard");
+        let state = host_state(&data, Config::default(), crate::remote::testing::idle());
+        let first = create_host_record(&state, host_input("A", "alpha")).unwrap();
+        let second = create_host_record(&state, host_input("B", "beta")).unwrap();
+        assert!(block_on(update_host_record(
+            &state,
+            &second.id,
+            host_input("B", " alpha ")
+        ))
+        .unwrap_err()
+        .contains("已经有一台主机"));
+        commit_config(&state, |cfg| {
+            cfg.homes.push(DshHome {
+                id: "h-alpha".into(),
+                name: "A".into(),
+                path: "/synthetic/alpha".into(),
+                host_id: first.id.clone(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert!(block_on(update_host_record(
+            &state,
+            &first.id,
+            host_input("A", "different")
+        ))
+        .unwrap_err()
+        .contains("已有资源"));
+        assert_eq!(state.config.lock().unwrap().hosts[1].ssh_target, "alpha");
+    }
+
+    #[tokio::test]
+    async fn remote_data_dir_edits_preserve_the_run_record_used_after_restart() {
+        use crate::remote::testing::{
+            connection_stdout_with_dir, file_stdout, FakeAnswer, FakeTransport,
+        };
+        use tauri::Manager;
+
+        let data = ScratchDir::new("host-run-record-root");
+        let host = server_host("host-lab", None);
+        let old_dir = host.data_dir(data.path()).unwrap();
+        let old_path = old_dir.to_str().unwrap();
+        let mut cfg = remote_home_cfg(&host, "/home/fixture/.dsh");
+        cfg.versions.push(DshVersion {
+            id: "v1".into(),
+            version: "1.0".into(),
+            dir: old_dir.join("versions/1.0"),
+            host_id: host.id.clone(),
+        });
+        let transport = FakeTransport::new().answering(FakeAnswer::stdout(
+            connection_stdout_with_dir("/different", None, None),
+        ));
+        let state = host_state(&data, cfg, transport.clone());
+        let edit = |dir: Option<&str>| HostInput {
+            data_dir: dir.map(str::to_string),
+            ..host_input("Edited host", &host.ssh_target)
+        };
+        update_host_record(&state, &host.id, edit(Some(old_path)))
+            .await
+            .unwrap();
+        for dir in [Some("/different"), None] {
+            let err = update_host_record(&state, &host.id, edit(dir))
+                .await
+                .unwrap_err();
+            assert!(err.contains("停机查证"), "{err}");
+        }
+        let err = test_host_connection_for(&state, &host.id)
+            .await
+            .unwrap_err();
+        assert!(err.contains("停机查证"), "{err}");
+        assert_eq!(transport.calls().len(), 1);
+
+        let persisted = crate::config::load_config(&state.config_path).unwrap();
+        let saved = crate::config::resolve_host(&persisted, Some(&host.id)).unwrap();
+        assert_eq!(saved.data_dir.as_deref(), Some(old_dir.as_path()));
+        assert_eq!(saved.display_name, "Edited host");
+
+        let transport = FakeTransport::new()
+            .answering(FakeAnswer::stdout(file_stdout(
+                br#"{"i-lab":{"pid":4242,"started_at":117384720,"profile":"web"}}"#,
+            )))
+            .answering(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "fixture disconnected",
+            ));
+        let app = tauri::test::mock_app();
+        app.manage(host_state(&data, persisted, transport.clone()));
+        let state = app.state::<AppState>();
+        let err = delete_instance_in(app.handle(), &state, "i-lab", Some(&host.id))
+            .await
+            .unwrap_err();
+        assert!(err.contains("fixture disconnected"), "{err}");
+        assert_eq!(state.config.lock().unwrap().instances[0].id, "i-lab");
+        assert_eq!(transport.calls().len(), 2);
+        let calls = format!("{:?}", transport.calls());
+        assert!(
+            calls.contains(&as_text(&old_dir.join("running.json"))),
+            "{calls}"
+        );
+        assert!(transport.last_script().contains("4242"));
+    }
+
+    #[tokio::test]
+    async fn an_old_connection_test_cannot_publish_after_editing_the_host() {
+        use std::future::{poll_fn, Future};
+
+        let data = ScratchDir::new("host-stale-probe");
+        let transport = crate::remote::testing::FakeTransport::new().answering(
+            crate::remote::testing::FakeAnswer::stdout(
+                crate::remote::testing::connection_stdout_with_dir("/synthetic/old", None, None),
+            ),
+        );
+        let state = host_state(&data, Config::default(), transport.clone());
+        let host = create_host_record(&state, host_input("A", "alpha")).unwrap();
+        let guard = process::lock_lifecycle(&state).await.unwrap();
+        let edit = update_host_record(
+            &state,
+            &host.id,
+            HostInput {
+                data_dir: Some("/synthetic/new".into()),
+                ..host_input("A", "beta")
+            },
+        );
+        let probe = test_host_connection_for(&state, &host.id);
+        tokio::pin!(edit, probe);
+        assert!(poll_fn(|cx| std::task::Poll::Ready(edit.as_mut().poll(cx).is_pending())).await);
+        assert!(poll_fn(|cx| std::task::Poll::Ready(probe.as_mut().poll(cx).is_pending())).await);
+        assert_eq!(transport.calls().len(), 1);
+        drop(guard);
+        edit.await.unwrap();
+        assert!(probe.await.unwrap_err().contains("已更新"));
+        assert!(state.host_status(&host.id).is_none());
+        let persisted = crate::config::load_config(&state.config_path).unwrap();
+        let host = crate::config::resolve_host(&persisted, Some(&host.id)).unwrap();
+        assert_eq!(host.ssh_target, "beta");
+        assert_eq!(host.data_dir.as_deref(), Some(Path::new("/synthetic/new")));
+    }
+
+    #[test]
+    fn a_failed_host_creation_does_not_leave_a_record_in_memory() {
+        let data = ScratchDir::new("host-config-failure");
+        let state = host_state(&data, Config::default(), crate::remote::testing::idle());
+        let blocked = state.config_path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(create_host_record(&state, host_input("A", "alpha")).is_err());
+        assert_eq!(state.config.lock().unwrap().hosts.len(), 1);
+        std::fs::remove_dir(blocked).unwrap();
+        create_host_record(&state, host_input("B", "beta")).unwrap();
+        let persisted = crate::config::load_config(&state.config_path).unwrap();
+        assert_eq!(persisted.hosts.len(), 2);
+        assert!(!persisted
+            .hosts
+            .iter()
+            .any(|host| host.ssh_target == "alpha"));
     }
 
     #[test]
@@ -3557,7 +4588,12 @@ mod tests {
             crate::remote::testing::idle(),
         );
 
-        let updated = update_host_record(&state, "host-lab", host_input("实验室", "lab")).unwrap();
+        let updated = block_on(update_host_record(
+            &state,
+            "host-lab",
+            host_input("实验室", "lab"),
+        ))
+        .unwrap();
 
         assert_eq!(updated.display_name, "实验室");
         assert_eq!(
@@ -3698,6 +4734,9 @@ mod tests {
             state.running.lock().await.insert(
                 "i-lab".into(),
                 crate::process::RunningInstance {
+                    home_id: String::new(),
+                    local_pid: None,
+                    fixed_port: None,
                     kill: std::sync::Arc::new(tokio::sync::Notify::new()),
                     profile: "web".into(),
                     url: Some("http://127.0.0.1:41234/?token=LauncherTokenForTests".into()),
@@ -3717,6 +4756,41 @@ mod tests {
             state.config.lock().unwrap().instances.is_empty(),
             "那条实例记录跟着主机走"
         );
+    }
+
+    #[test]
+    fn a_legacy_duplicate_host_delete_withdraws_only_its_own_forward() {
+        use crate::remote::testing::{FakeAnswer, FakeCall, FakeTransport};
+
+        let data = ScratchDir::new("duplicate-host-withdrawal");
+        let removed = remote_host("host-remove", "fixture-target");
+        let kept = remote_host("host-keep", "fixture-target");
+        let cfg = Config {
+            hosts: vec![Host::local(), removed.clone(), kept.clone()],
+            ..Default::default()
+        };
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::Done)
+            .answering(FakeAnswer::Done);
+        let state = host_state(&data, cfg, fake.clone());
+        let remote = crate::ssh::RemoteHost::of(&removed, data.path()).unwrap();
+        block_on(async {
+            crate::tunnel::reachable_url(&state, &remote, "http://127.0.0.1:80/")
+                .await
+                .unwrap();
+            delete_host_record(&state, &removed.id).await.unwrap();
+        });
+        assert!(matches!(
+            fake.calls().as_slice(),
+            [FakeCall::OpenForward { .. }, FakeCall::CloseForward { .. }]
+        ));
+        assert!(state
+            .config
+            .lock()
+            .unwrap()
+            .hosts
+            .iter()
+            .any(|host| host.id == kept.id));
     }
 
     #[test]
@@ -3766,7 +4840,7 @@ mod tests {
         std::fs::create_dir_all(home.join("storages")).unwrap();
         std::fs::write(home.join("storages/session.json"), "{}").unwrap();
 
-        remove_dedicated_home(data.path(), "0.1.0-rc.6").unwrap();
+        remove_local_version_dir(&home).unwrap();
 
         assert!(!home.exists(), "专属 DSH_HOME 应被删除");
     }
@@ -3774,8 +4848,9 @@ mod tests {
     #[test]
     fn remove_dedicated_home_missing_path_is_not_an_error() {
         let data = ScratchDir::new("t7-missing");
-        assert!(!dedicated_home_path(data.path(), "0.1.0-rc.6").exists());
-        remove_dedicated_home(data.path(), "0.1.0-rc.6").unwrap();
+        let path = dedicated_home_path(data.path(), "0.1.0-rc.6");
+        assert!(!path.exists());
+        remove_local_version_dir(&path).unwrap();
     }
 
     #[test]
@@ -3790,7 +4865,7 @@ mod tests {
         let sibling = dedicated_home_path(data.path(), "0.1.0-rc.5");
         std::fs::create_dir_all(&sibling).unwrap();
 
-        remove_dedicated_home(data.path(), "0.1.0-rc.6").unwrap();
+        remove_local_version_dir(&target).unwrap();
 
         assert!(!target.exists());
         assert!(sibling.exists(), "别的版本专属 DSH_HOME 不受影响");
@@ -3818,8 +4893,14 @@ mod tests {
             toolchain: Default::default(),
             toolchain_overrides: Default::default(),
         };
-        let mut cfg = crate::config::Config {
+        let cfg = crate::config::Config {
             hosts: vec![local.clone(), remote.clone()],
+            versions: vec![DshVersion {
+                id: "v1".into(),
+                version: "0.1.0-rc.6".into(),
+                dir: data_dir.join("versions/0.1.0-rc.6"),
+                host_id: local.id.clone(),
+            }],
             homes: vec![
                 crate::config::DshHome {
                     id: "h-version".into(),
@@ -3849,12 +4930,8 @@ mod tests {
             ..Default::default()
         };
 
-        remove_dedicated_home_record(&mut cfg, &local, data_dir, "0.1.0-rc.6");
-
-        assert_eq!(
-            cfg.homes.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
-            vec!["h-user-dsh", "h-sibling", "h-remote-same-path"],
-        );
+        let removal = VersionRemoval::prepare(&cfg, data_dir, "v1", None, None, false).unwrap();
+        assert_eq!(removal.home_ids, ["h-version"]);
     }
 
     #[test]
@@ -3880,7 +4957,7 @@ mod tests {
         let sibling = dedicated_home_path(data.path(), "0.1.0-rc.5");
         std::fs::create_dir_all(&sibling).unwrap();
 
-        let mut cfg = crate::config::Config {
+        let cfg = crate::config::Config {
             hosts: vec![local.clone(), remote],
             versions: vec![crate::config::DshVersion {
                 id: "v-rc6".into(),
@@ -3911,9 +4988,11 @@ mod tests {
             ..Default::default()
         };
 
-        let data_dir = local.data_dir(data.path()).unwrap();
-        remove_dedicated_home_record(&mut cfg, &local, &data_dir, version);
-        remove_dedicated_home(&data_dir, version).unwrap();
+        let removal =
+            VersionRemoval::prepare(&cfg, data.path(), "v-rc6", None, None, false).unwrap();
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        block_on(removal.finish(&state, None)).unwrap();
+        let cfg = state.config.lock().unwrap();
 
         assert_eq!(
             cfg.homes.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
@@ -3922,6 +5001,239 @@ mod tests {
         );
         assert!(!dedicated.exists(), "专属 DSH_HOME 目录被删除");
         assert!(sibling.exists(), "别的版本专属 DSH_HOME 不受影响");
+    }
+
+    #[test]
+    fn a_version_removal_preserves_a_dedicated_home_used_by_another_version() {
+        let data = ScratchDir::new("shared-dedicated-home");
+        let mut cfg = local_profile_config(&data);
+        let dedicated = dedicated_home_path(data.path(), &cfg.versions[0].version);
+        std::fs::create_dir_all(dedicated.join("sessions")).unwrap();
+        std::fs::write(dedicated.join("sessions/fixture"), "kept").unwrap();
+        cfg.homes[0].path = dedicated.clone();
+        cfg.versions.push(DshVersion {
+            id: "v-other".into(),
+            version: "2.0".into(),
+            dir: data.path().join("versions/2.0"),
+            host_id: crate::config::LOCAL_HOST_ID.into(),
+        });
+        cfg.instances.push(DshInstance {
+            version_id: "v-other".into(),
+            home_id: "h-lab".into(),
+            ..instance_record("i-other", "Other instance", crate::config::LOCAL_HOST_ID)
+        });
+        let removal = VersionRemoval::prepare(&cfg, data.path(), "v1", None, None, false).unwrap();
+        assert!(removal.home.is_none());
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        let view = block_on(list_versions_for_at(&state, None, None)).unwrap();
+        assert_eq!(view[0].dedicated_home_users, ["Other instance"]);
+        block_on(removal.finish(&state, None)).unwrap();
+        let cfg = state.config.lock().unwrap();
+        assert_eq!(cfg.versions[0].id, "v-other");
+        assert_eq!(cfg.instances[0].id, "i-other");
+        assert_eq!(cfg.homes[0].id, "h-lab");
+        assert_eq!(
+            std::fs::read_to_string(dedicated.join("sessions/fixture")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_home_aliases_keep_their_own_records_and_protect_referenced_data() {
+        use std::os::unix::fs::symlink;
+
+        let data = ScratchDir::new("dedicated-home-alias");
+        let mut cfg = local_profile_config(&data);
+        let dedicated = dedicated_home_path(data.path(), &cfg.versions[0].version);
+        std::fs::create_dir_all(dedicated.join("sessions")).unwrap();
+        std::fs::write(dedicated.join("sessions/history"), "kept").unwrap();
+        cfg.homes[0].path = dedicated.clone();
+        cfg.versions.push(DshVersion {
+            id: "v-other".into(),
+            version: "2.0".into(),
+            dir: data.path().join("versions/2.0"),
+            host_id: crate::config::LOCAL_HOST_ID.into(),
+        });
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        let alias = data.path().canonicalize().unwrap().join("user-home");
+        symlink(&dedicated, &alias).unwrap();
+        let registered = block_on(create_home_record_in(
+            &state,
+            "Alias",
+            alias.to_str().unwrap(),
+            None,
+        ))
+        .unwrap();
+        assert_ne!(registered.id, "h-lab");
+        assert_eq!(registered.path, alias);
+
+        let mut cfg = crate::config::load_config(&state.config_path).unwrap();
+        assert!(cfg.homes.iter().any(|home| home.id == registered.id));
+        assert!(cfg.homes.iter().any(|home| home.id == "h-lab"));
+
+        cfg.instances.push(DshInstance {
+            version_id: "v-other".into(),
+            home_id: registered.id.clone(),
+            ..instance_record("i-other", "Alias user", crate::config::LOCAL_HOST_ID)
+        });
+        *state.config.lock().unwrap() = cfg;
+
+        let other_home = data.path().join("other-home");
+        std::fs::create_dir(&other_home).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&other_home, &alias).unwrap();
+        let unreferenced = VersionRemoval::prepare(
+            &state.config.lock().unwrap(),
+            data.path(),
+            "v1",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(unreferenced.home_ids, ["h-lab"]);
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&dedicated, &alias).unwrap();
+        let view = block_on(list_versions_for_at(&state, None, None)).unwrap();
+        assert_eq!(view[0].dedicated_home_users, ["Alias user"]);
+        let removal = VersionRemoval::prepare(
+            &state.config.lock().unwrap(),
+            data.path(),
+            "v1",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(removal.home.is_none());
+
+        block_on(unreferenced.finish(&state, None)).unwrap();
+        let cfg = state.config.lock().unwrap();
+        assert_eq!(cfg.versions[0].id, "v-other");
+        assert_eq!(cfg.instances[0].home_id, registered.id);
+        assert!(cfg.homes.iter().any(|home| home.id == "h-lab"));
+        assert_eq!(
+            std::fs::read_to_string(alias.join("sessions/history")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn version_removal_honors_the_home_retention_and_path_in_the_confirmation() {
+        let data = ScratchDir::new("uninstall-confirmation");
+        let cfg = local_profile_config(&data);
+        assert!(
+            VersionRemoval::prepare(&cfg, data.path(), "v1", None, None, true)
+                .unwrap()
+                .home
+                .is_none()
+        );
+        assert!(VersionRemoval::prepare(
+            &cfg,
+            data.path(),
+            "v1",
+            None,
+            Some("/synthetic/outdated"),
+            false
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_delete_entries_wait_for_lifecycle_and_keep_unconfirmed_remote_records() {
+        use tauri::Manager;
+
+        let data = ScratchDir::new("delete-remote-unconfirmed");
+        let host = server_host("host-lab", None);
+        let mut cfg = remote_home_cfg(&host, "/home/fixture/.dsh");
+        cfg.versions.push(DshVersion {
+            id: "v1".into(),
+            version: "1.0".into(),
+            dir: host.data_dir(data.path()).unwrap().join("versions/1.0"),
+            host_id: host.id.clone(),
+        });
+        let unreachable = crate::remote::testing::FakeAnswer::fail(
+            crate::ssh::HostErrorKind::Unreachable,
+            "fixture disconnected",
+        );
+        let transport = crate::remote::testing::FakeTransport::new()
+            .answering(unreachable.clone())
+            .answering(unreachable);
+        let app = tauri::test::mock_app();
+        app.manage(host_state(&data, cfg, transport.clone()));
+        let state = app.state::<AppState>();
+        let guard = process::lock_lifecycle(&state).await.unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            delete_instance_in(app.handle(), &state, "i-lab", Some(&host.id)),
+        )
+        .await
+        .is_err());
+        assert!(transport.calls().is_empty());
+        drop(guard);
+
+        assert!(delete_instance_in(app.handle(), &state, "i-lab", None)
+            .await
+            .is_err());
+        assert!(transport.calls().is_empty());
+        assert!(
+            delete_instance_in(app.handle(), &state, "i-lab", Some(&host.id))
+                .await
+                .unwrap_err()
+                .contains("fixture disconnected")
+        );
+        assert!(
+            remove_version_in(app.handle(), &state, "v1", Some(&host.id), None, false)
+                .await
+                .unwrap_err()
+                .contains("fixture disconnected")
+        );
+        assert_eq!(transport.calls().len(), 2);
+        let cfg = state.config.lock().unwrap();
+        assert_eq!(cfg.instances.len(), 1);
+        assert_eq!(cfg.versions.len(), 1);
+        assert_eq!(cfg.homes.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_remote_cleanup_keeps_registrations_and_can_be_retried() {
+        let data = ScratchDir::new("uninstall-io-retry");
+        let host = server_host("host-lab", None);
+        let remote_dir = host.data_dir(data.path()).unwrap();
+        let mut cfg = remote_home_cfg(&host, &as_text(&dedicated_home_path(&remote_dir, "1.0")));
+        cfg.versions.push(DshVersion {
+            id: "v1".into(),
+            version: "1.0".into(),
+            dir: remote_dir.join("versions/1.0"),
+            host_id: host.id.clone(),
+        });
+        let removal =
+            VersionRemoval::prepare(&cfg, data.path(), "v1", Some(&host.id), None, false).unwrap();
+        let fake = crate::remote::testing::FakeTransport::new()
+            .answering(remote_ack())
+            .answering(remote_ack())
+            .answering(crate::remote::testing::FakeAnswer::failed(
+                2,
+                "fixture cleanup failed",
+            ))
+            .answering(remote_ack())
+            .answering(remote_ack())
+            .answering(remote_ack());
+        let state = host_state(&data, cfg, fake);
+        assert!(block_on(removal.finish(&state, None))
+            .unwrap_err()
+            .contains("fixture cleanup failed"));
+        {
+            let cfg = state.config.lock().unwrap();
+            assert_eq!(cfg.instances.len(), 1);
+            assert_eq!(cfg.versions.len(), 1);
+            assert_eq!(cfg.homes.len(), 1);
+        }
+        block_on(removal.finish(&state, None)).unwrap();
+        let cfg = state.config.lock().unwrap();
+        assert!(cfg.instances.is_empty() && cfg.versions.is_empty() && cfg.homes.is_empty());
     }
 
     #[test]
@@ -3935,7 +5247,7 @@ mod tests {
         let version_dir = remote_data.join("versions").join(version);
         let dedicated = host.dedicated_home_path(data.path(), version).unwrap();
 
-        let mut cfg = crate::config::Config {
+        let cfg = crate::config::Config {
             hosts: vec![Host::local(), host.clone()],
             versions: vec![crate::config::DshVersion {
                 id: "v-rc6".into(),
@@ -3962,18 +5274,14 @@ mod tests {
 
         let fake = FakeTransport::new()
             .answering(FakeAnswer::stdout(marked("{\"ok\":true}")))
+            .answering(FakeAnswer::stdout(marked("{\"ok\":true}")))
             .answering(FakeAnswer::stdout(marked("{\"ok\":true}")));
-        let state = host_state(&data, cfg.clone(), fake.clone());
-        let data_dir = host.data_dir(&state.data_dir).unwrap();
-
-        cfg.versions.retain(|v| v.id != "v-rc6");
-        remove_dedicated_home_record(&mut cfg, &host, &data_dir, version);
-        block_on(remove_remote_version_dirs(
-            &state,
-            &host,
-            &data_dir,
-            &[&version_dir, &dedicated],
-        ));
+        let removal =
+            VersionRemoval::prepare(&cfg, data.path(), "v-rc6", Some(&host.id), None, false)
+                .unwrap();
+        let state = host_state(&data, cfg, fake.clone());
+        block_on(removal.finish(&state, None)).unwrap();
+        let cfg = state.config.lock().unwrap();
 
         assert!(cfg.versions.is_empty(), "版本记录随它一起走");
         assert_eq!(
@@ -3986,7 +5294,9 @@ mod tests {
             .calls()
             .iter()
             .filter_map(|call| match call {
-                FakeCall::Run(script) => Some(script.clone()),
+                FakeCall::Run(script) if script.contains("rm -rf -- \"$dsh_path\"") => {
+                    Some(script.clone())
+                }
                 _ => None,
             })
             .collect();
@@ -4015,19 +5325,29 @@ mod tests {
         let data = ScratchDir::new("remote-remove-guard");
         let host = server_host("host-lab", None);
         let fake = FakeTransport::new().answering(FakeAnswer::Done);
-        let state = host_state(&data, crate::config::Config::default(), fake.clone());
-        let data_dir = host.data_dir(&state.data_dir).unwrap();
-
-        block_on(remove_remote_version_dirs(
-            &state,
-            &host,
-            &data_dir,
-            &[
-                std::path::Path::new("/home/demo/.dsh"),
-                &data_dir.join("../secrets"),
-            ],
-        ));
-
+        let data_dir = host.data_dir(data.path()).unwrap();
+        for outside in [
+            PathBuf::from("/home/demo/.dsh"),
+            data_dir.join("../synthetic"),
+        ] {
+            let cfg = Config {
+                hosts: vec![Host::local(), host.clone()],
+                versions: vec![DshVersion {
+                    id: "v1".into(),
+                    version: "1.0".into(),
+                    dir: outside,
+                    host_id: host.id.clone(),
+                }],
+                ..Default::default()
+            };
+            let removal =
+                VersionRemoval::prepare(&cfg, data.path(), "v1", Some(&host.id), None, false)
+                    .unwrap();
+            let state = host_state(&data, cfg, fake.clone());
+            assert!(block_on(removal.finish(&state, None))
+                .unwrap_err()
+                .contains("拒绝删除"));
+        }
         assert!(
             fake.calls().is_empty(),
             "数据目录之外的路径一次都不该删：{:?}",
@@ -4167,11 +5487,65 @@ mod tests {
         assert!(err.contains("Connection refused"), "原因来自 ssh：{err}");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn the_local_terminal_session_is_still_a_script_in_the_data_directory() {
-        let data = ScratchDir::new("local-terminal-path");
-        let path = local_terminal_script_path(data.path(), "i1");
-        assert_eq!(path, data.path().join("scripts").join("term_i1.sh"));
+    fn local_terminal_delivers_env_through_a_private_pipe_and_preserves_existing_scripts() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let data = ScratchDir::new("local-terminal-pipe");
+        let scripts = data.path().join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        let existing = scripts.join("term_i1.sh");
+        std::fs::write(&existing, "user script").unwrap();
+        let child = launch_local_terminal(
+            data.path(),
+            "export TEST_ENV='fixture secret'\nprintf '%s' \"$TEST_ENV\"\n".into(),
+            |line| {
+                assert!(!line.contains("fixture secret"));
+                let pipe = std::fs::read_dir(&scripts)
+                    .unwrap()
+                    .flatten()
+                    .find(|entry| entry.file_type().unwrap().is_fifo())
+                    .unwrap();
+                assert_eq!(pipe.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", line])
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"fixture secret");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "user script");
+        assert_eq!(std::fs::read_dir(&scripts).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_terminal_setup_failure_skips_the_opener_and_launch_failure_cleans_up() {
+        let data = ScratchDir::new("local-terminal-failed");
+        let scripts = data.path().join("scripts");
+        std::fs::write(&scripts, "keep this file").unwrap();
+        let err = launch_local_terminal::<()>(data.path(), "test".into(), |_| {
+            panic!("must not open a terminal when setup failed")
+        })
+        .unwrap_err();
+        assert!(err.contains("终端脚本目录"), "{err}");
+        assert_eq!(std::fs::read_to_string(&scripts).unwrap(), "keep this file");
+
+        let other = ScratchDir::new("local-terminal-opener-failed");
+        let err =
+            launch_local_terminal::<()>(other.path(), "test".into(), |_| Err("open failed".into()))
+                .unwrap_err();
+        assert_eq!(err, "open failed");
+        assert_eq!(
+            std::fs::read_dir(other.path().join("scripts"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -4292,6 +5666,50 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_remote_log_does_not_create_a_copy_and_an_empty_log_can_be_opened() {
+        let data = ScratchDir::new("remote-missing-log");
+        let host = server_host("host-lab", None);
+        let fake = crate::remote::testing::FakeTransport::new()
+            .answering(remote_stdout(r#"{"exists":false,"data":""}"#))
+            .answering(remote_stdout(r#"{"exists":true,"data":""}"#));
+        let state = host_state(&data, remote_home_cfg(&host, "/home/demo/.dsh"), fake);
+        let path = "/synthetic/instance.log";
+        let error = block_on(fetch_remote_log(&state, &host, path, "i-lab")).unwrap_err();
+        assert!(error.contains("没有这个实例的日志"), "{error}");
+        assert!(!data.path().join("logs").exists());
+
+        let copy = block_on(fetch_remote_log(&state, &host, path, "i-lab")).unwrap();
+        assert_eq!(std::fs::metadata(copy).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_remote_log_copy_redacts_urls_and_omits_a_clipped_first_line() {
+        use base64::Engine;
+        let data = ScratchDir::new("remote-redacted-log");
+        let host = server_host("host-lab", None);
+        let log =
+            "clipped-secret\ndsh web: http://127.0.0.1:3080/?token=fixture-token\nnext line\n";
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(log);
+        let fake = crate::remote::testing::FakeTransport::new().answering(remote_stdout(
+            &serde_json::json!({"exists": true, "omitted_prefix": true, "data": data_b64})
+                .to_string(),
+        ));
+        let state = host_state(&data, remote_home_cfg(&host, "/home/demo/.dsh"), fake);
+        let copy = block_on(fetch_remote_log(
+            &state,
+            &host,
+            "/synthetic/instance.log",
+            "i-lab",
+        ))
+        .unwrap();
+        let text = std::fs::read_to_string(copy).unwrap();
+        assert!(text.contains("dsh web: http://127.0.0.1:3080/"), "{text}");
+        assert!(text.contains("next line"), "{text}");
+        assert!(!text.contains("clipped-secret"), "{text}");
+        assert!(!text.contains("fixture-token"), "{text}");
+    }
+
+    #[test]
     #[ignore = "需要一台能免密登录的 ssh 主机（DSH_LAUNCHER_TEST_SSH_HOST），且那台机器上装有版本"]
     fn a_real_fresh_remote_home_comes_back_with_a_profile() {
         let Ok(target) = std::env::var("DSH_LAUNCHER_TEST_SSH_HOST") else {
@@ -4405,7 +5823,6 @@ mod tests {
             let read = block_on(crate::process::read_remote_log(
                 &state,
                 &instance.id,
-                "web",
                 &start.run,
                 offset,
                 &mut pending,

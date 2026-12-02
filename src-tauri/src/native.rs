@@ -193,7 +193,7 @@ impl NativeTransport for ReqwestTransport {
                 .get(url.trim())
                 .send()
                 .await
-                .map_err(|e| format!("连接实例失败: {e}"))?;
+                .map_err(|e| format!("连接实例失败: {}", e.without_url()))?;
             let status = resp.status();
             if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
@@ -815,6 +815,27 @@ mod tests {
         };
         assert!(err.contains("token"), "err: {err}");
         assert!(fake.minted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_native_connect_transport_error_keeps_the_token_out_of_the_message() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"invalid HTTP\r\n").await.unwrap();
+        });
+        let url = format!("http://127.0.0.1:{port}/?token=fixture-connect-secret");
+        let Err(reason) = NativeClient::connect(&url).await else {
+            panic!("invalid HTTP response must fail");
+        };
+        server.await.unwrap();
+        assert!(reason.contains("连接实例失败"), "{reason}");
+        assert!(!reason.contains("fixture-connect-secret"), "{reason}");
     }
 
     #[test]

@@ -17,11 +17,12 @@
    `prevent_close` 之后隐藏窗口；关——窗口真的销毁。两条都不停实例、都不退出应用。
 2. 应用活着，窗口就能重建：`windows::show_or_create_main` 在窗口不存在时新建一个；Dock
    图标的 `Reopen`、托盘与菜单里的「显示主窗口」都走这一条。
-3. 只有显式退出才清理：应用菜单的「退出 DSH Launcher」与托盘「退出启动器」都是自定义菜单
-   项（保留 Cmd+Q 加速键），走同一条路径——`process::kill_all` 之后 `app.exit(0)`。
-4. 为什么不用原生 Quit：它的 `ExitRequested` 没有退出码，会被保活处理器
-   （`api.prevent_exit()`）吃掉；自定义项给的是带退出码的退出，不拦。`RunEvent::Exit`
-   里再兜一次 `kill_all` 与撤端口转发，任何退出途径都不会漏掉清理。
+3. 应用菜单的「退出 DSH Launcher」与托盘「退出启动器」都是自定义菜单项，保留 Cmd+Q，
+   通过 `app.exit(0)` 请求带退出码的退出。首次收到这类 `ExitRequested` 时暂停退出，
+   由 `finish_shutdown` 调用 `process::kill_all` 停止本机实例并等待结果。清理阶段结束后
+   再次请求退出。托盘的「重启启动器」也先经过 `finish_shutdown`。
+4. 关闭最后一个窗口和原生 Quit 都会产生不带退出码的 `ExitRequested`，由
+   `api.prevent_exit()` 拦住。`RunEvent::Exit` 负责关闭端口转发，并处理更新后的重新启动。
 
 ## 后果
 

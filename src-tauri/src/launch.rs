@@ -11,7 +11,11 @@ pub fn is_repo_checkout(version_dir: &Path) -> bool {
 }
 
 pub fn version_bin(version_dir: &Path) -> PathBuf {
-    if is_repo_checkout(version_dir) {
+    version_bin_for_layout(version_dir, is_repo_checkout(version_dir))
+}
+
+pub(crate) fn version_bin_for_layout(version_dir: &Path, checkout: bool) -> PathBuf {
+    if checkout {
         return version_dir
             .join("apps")
             .join("cli")
@@ -27,18 +31,7 @@ pub fn version_bin(version_dir: &Path) -> PathBuf {
 }
 
 pub fn version_bin_ready(version_dir: &Path) -> bool {
-    let bin = version_bin(version_dir);
-    for _ in 0..5 {
-        if bin.exists() {
-            if let Ok(meta) = std::fs::metadata(&bin) {
-                if meta.len() > 0 {
-                    return true;
-                }
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-    bin.exists()
+    std::fs::metadata(version_bin(version_dir)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
 pub fn web_app_supports_no_open(version_dir: &Path) -> bool {
@@ -49,7 +42,11 @@ pub fn web_app_supports_no_open(version_dir: &Path) -> bool {
 }
 
 pub fn web_app_startup_script(version_dir: &Path) -> PathBuf {
-    if is_repo_checkout(version_dir) {
+    web_app_startup_for_layout(version_dir, is_repo_checkout(version_dir))
+}
+
+pub(crate) fn web_app_startup_for_layout(version_dir: &Path, checkout: bool) -> PathBuf {
+    if checkout {
         version_dir
             .join("packages")
             .join("bundle")
@@ -159,14 +156,14 @@ pub fn instance_flags(profile: &str, web_port: Option<u16>, no_open: bool) -> Ve
 
 pub fn instance_argv(
     node: &Path,
-    version_dir: &Path,
+    bin: &Path,
     profile: &str,
     web_port: Option<u16>,
     no_open: bool,
 ) -> Vec<String> {
     let mut argv = vec![
         node.to_string_lossy().to_string(),
-        version_bin(version_dir).to_string_lossy().to_string(),
+        bin.to_string_lossy().to_string(),
     ];
     argv.extend(instance_flags(profile, web_port, no_open));
     argv
@@ -186,10 +183,10 @@ pub fn template_boot_command(
     Ok(cmd)
 }
 
-pub fn template_boot_argv(node: &Path, version_dir: &Path, port: u16) -> Vec<String> {
+pub fn template_boot_argv(node: &Path, bin: &Path, port: u16) -> Vec<String> {
     let mut argv = vec![
         node.to_string_lossy().to_string(),
-        version_bin(version_dir).to_string_lossy().to_string(),
+        bin.to_string_lossy().to_string(),
     ];
     argv.extend(template_boot_flags(port));
     argv
@@ -210,20 +207,20 @@ pub fn ensure_terminal_dsh_wrapper(version_dir: &Path) -> Option<PathBuf> {
     let bin_dir = version_bin_dir(version_dir);
     let dsh_bin = bin_dir.join("dsh");
 
-    let desired = wrapper_script(version_dir);
-    if let Some(content) = desired {
-        let existing = std::fs::read_to_string(&dsh_bin).ok();
-        let wrapper_is_ours = existing
-            .as_deref()
-            .is_some_and(|raw| raw.starts_with("#!/bin/sh\nexec node "));
-        if (!dsh_bin.exists() || wrapper_is_ours) && existing.as_deref() != Some(content.as_str()) {
-            let _ = std::fs::create_dir_all(&bin_dir);
-            #[cfg(unix)]
+    #[cfg(unix)]
+    if let Some(content) = wrapper_script(version_dir) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if std::fs::create_dir_all(&bin_dir).is_ok() {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o755)
+                .open(&dsh_bin)
             {
-                use std::os::unix::fs::PermissionsExt;
-                if std::fs::write(&dsh_bin, &content).is_ok() {
-                    let _ =
-                        std::fs::set_permissions(&dsh_bin, std::fs::Permissions::from_mode(0o755));
+                if file.write_all(content.as_bytes()).is_err() {
+                    let _ = std::fs::remove_file(&dsh_bin);
                 }
             }
         }
@@ -242,14 +239,9 @@ fn wrapper_script(version_dir: &Path) -> Option<String> {
         return None;
     }
     Some(format!(
-        "#!/bin/sh\nexec node \"{}\" \"$@\"\n",
-        target_bin.to_string_lossy()
+        "#!/bin/sh\nexec node {} \"$@\"\n",
+        crate::remote::quote(&target_bin.to_string_lossy())
     ))
-}
-
-#[cfg(not(unix))]
-fn wrapper_script(_version_dir: &Path) -> Option<String> {
-    None
 }
 
 pub fn terminal_path_dirs(version_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -290,6 +282,21 @@ pub fn terminal_env_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_nonempty_file_counts_as_a_ready_cli_entry() {
+        let root = std::env::temp_dir().join(crate::config::new_id("bin-ready"));
+        let bin = version_bin(&root);
+        assert!(!version_bin_ready(&root));
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(!version_bin_ready(&root));
+        std::fs::remove_dir(&bin).unwrap();
+        std::fs::write(&bin, "").unwrap();
+        assert!(!version_bin_ready(&root));
+        std::fs::write(&bin, "fixture").unwrap();
+        assert!(version_bin_ready(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn local_instance() -> crate::config::DshInstance {
         crate::config::DshInstance {

@@ -1,0 +1,1325 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer as createHttpServer } from 'node:http'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { test } from 'node:test'
+import { createServer } from 'vite'
+
+const chromeBinary =
+  process.env.DSH_TEST_CHROME ??
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+
+const fixturePage = `<!doctype html><meta charset="utf-8"><div id="app"></div>
+<script type="module">
+import { api } from '/api/index.ts'
+const scenario = new URL(location.href).searchParams.get('scenario')
+localStorage.clear()
+const fixture = window.fixture = {
+  clipboard: [], starts: [], restarts: [], opens: [], health: [], saves: [],
+  profiles: ['web', 'demo', 'pack'],
+  actions: [],
+}
+Object.defineProperty(navigator, 'clipboard', {
+  value: {
+    writeText: async (text) => fixture.clipboard.push(text),
+    write: async ([item]) => fixture.clipboard.push(await (await item.getType('text/plain')).text()),
+  }
+})
+const regular = { ...api }
+const original = await api.listInstances(null, true)
+const local = original.find((i) => i.id === 'i-main')
+const remote = original.find((i) => i.id === 'i-remote')
+const remoteHome = {
+  id: 'h-remote-alt', name: '第二个远端目录', path: '/fixture/second-home',
+  host_id: 'host-aliyun',
+}
+const remoteVersion = {
+  id: 'v-remote-alt', version: '9.8.7-fixture', dir: '/fixture/version',
+  dedicated_home: '/fixture/version-home', host_id: 'host-aliyun',
+  bin_ready: true, path_linked: false,
+}
+const mockKey = 'dsh-launcher.mock.v1'
+function changeDb(change) {
+  const db = JSON.parse(localStorage.getItem(mockKey))
+  change(db)
+  localStorage.setItem(mockKey, JSON.stringify(db))
+}
+changeDb((db) => {
+  db.hosts[0].data_dir = '/fixture/stale-local-path'
+  db.homes.push(remoteHome)
+  db.versions.push(remoteVersion)
+  if (scenario === 'duplicate') {
+    Object.assign(db.instances.find((i) => i.id === remote.id), {
+      home_id: remoteHome.id, version_id: remoteVersion.id,
+    })
+  }
+  if (scenario === 'uninstall' || scenario === 'remove-version-case') {
+    const version = db.versions.find((v) => v.id === local.version_id)
+    db.homes.push({ ...db.homes[0], id: 'fixture-dedicated', path: version.dedicated_home })
+    const survivor = db.instances.find((i) => i.id === 'i-exp')
+    survivor.home_id = 'fixture-dedicated'
+    if (scenario === 'remove-version-case') {
+      db.homes.push({
+        ...db.homes[0], id: 'fixture-case-variant', path: version.dedicated_home.toUpperCase(),
+      })
+      survivor.home_id = 'fixture-case-variant'
+    }
+  }
+  if (scenario === 'launch-headless') {
+    fixture.profiles = ['headless']
+    Object.assign(db.instances.find((i) => i.id === local.id), {
+      default_profile: null, last_profile: null,
+    })
+  } else if (scenario.startsWith('launch') || scenario === 'plugins') {
+    Object.assign(db.instances.find((i) => i.id === local.id), {
+      default_profile: 'demo', last_profile: 'pack',
+    })
+  }
+})
+if (scenario !== 'unreachable') {
+  await api.testHostConnection('host-aliyun')
+}
+api.onInstanceStatus = async (callback) => {
+  fixture.status = callback
+  return regular.onInstanceStatus(callback)
+}
+api.listProfiles = async (homeId) => {
+  if (homeId !== 'h-default') return regular.listProfiles(homeId)
+  if (fixture.profileReadError) throw new Error(fixture.profileReadError)
+  return [...fixture.profiles]
+}
+if (scenario === 'unreachable') {
+  let holdRemote = true
+  const remoteRequests = []
+  api.listVersions = (hostId) => {
+    if (!holdRemote || hostId !== 'host-aliyun') return regular.listVersions(hostId)
+    return new Promise((resolve, reject) => {
+      remoteRequests.push(() => regular.listVersions(hostId).then(resolve, reject))
+    })
+  }
+  fixture.releaseRemote = () => {
+    holdRemote = false
+    for (const finish of remoteRequests.splice(0)) finish()
+  }
+}
+if (scenario === 'theme') {
+  fixture.themes = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    invoke: async (command, input) => {
+      if (command !== 'plugin:window|set_theme') throw new Error(command)
+      fixture.themes.push(input)
+    },
+  }
+}
+if (scenario === 'diagnostics') {
+  const listProfiles = api.listProfiles
+  api.listProfiles = (homeId) => homeId === 'h-remote'
+    ? new Promise((resolve) => { fixture.finishOldProfiles = () => resolve(['only-old-profile']) })
+    : listProfiles(homeId)
+  api.checkInstanceHealth = (id, profile) => {
+    fixture.health.push(id)
+    return new Promise((resolve) => {
+      fixture.finishHealth = () => resolve({ instance_id: id, profile, findings: [] })
+    })
+  }
+}
+if (scenario === 'save') {
+  api.updateInstance = (input, hostId) => {
+    fixture.saves.push(input)
+    return new Promise((resolve, reject) => {
+      fixture.finishSave = () => regular.updateInstance(input, hostId).then(resolve, reject)
+    })
+  }
+}
+if (scenario === 'address') {
+  api.listInstanceStatus = async () => fixture.address ? [fixture.address] : []
+}
+if (scenario === 'avatar') {
+  fixture.iconReads = 0
+  api.readInstanceIcon = async (id) => {
+    fixture.iconReads++
+    const hold = fixture.holdNextIconRead
+    fixture.holdNextIconRead = false
+    const image = await regular.readInstanceIcon(id)
+    if (!hold) return image
+    return new Promise((resolve) => {
+      fixture.delayedIcon = image
+      fixture.finishOldIcon = () => resolve(image)
+    })
+  }
+}
+if (scenario === 'plugins' || scenario === 'plugins-starting') {
+  const response = { id: 'i-responder', state: 'running', profile: 'demo', url: null, exit_code: null }
+  api.listInstances = async (...args) => [
+    ...await regular.listInstances(...args),
+    { ...local, id: response.id, name: '应答实例' },
+  ]
+  api.listInstanceStatus = async () => [response]
+  const managed = () => ({
+    mode: 'managed', instanceId: response.id, bundles: [
+      { name: 'fixture-plugin', rowCount: 1, enabled: true, installed: true, removable: true, optional: true },
+    ],
+  })
+  api.listPlugins = async () => {
+    if (scenario === 'plugins') return managed()
+    if (fixture.pluginsReady) return managed()
+    return new Promise((resolve) => {
+      fixture.finishPlugins = () => resolve({ mode: 'not-running', bundles: [] })
+    })
+  }
+  api.setBundleEnabled = async () => ({
+    changed: true, application: 'restart-required', instanceId: response.id, warnings: [],
+  })
+  api.removeBundle = async () => ({
+    changed: true, application: 'restart-required', instanceId: response.id, warnings: [],
+  })
+  api.startInstance = async (id, profile) => fixture.starts.push({ id, profile })
+  api.restartInstance = async (id) => { fixture.restarts.push(id) }
+}
+if (scenario.startsWith('launch')) {
+  api.isTauri = true
+  api.subscribeWindowActions = async (callback) => {
+    fixture.notify = callback
+    return () => {}
+  }
+  api.takeWindowAction = async () => fixture.actions.shift()
+  api.startInstance = async (id, profile) => {
+    fixture.starts.push({ id, profile })
+    fixture.status({ id, profile, state: 'starting', url: null, exit_code: null })
+    if (scenario === 'launch-success' || scenario === 'launch-timeout') {
+      fixture.finishLaunch = () => fixture.status({
+        id, profile, state: 'running', url: 'http://127.0.0.1:45100', exit_code: null,
+      })
+    } else {
+      fixture.status({ id, profile, state: 'exited', url: null, exit_code: 17 })
+    }
+  }
+  api.openInstanceWindow = async (id) => { fixture.opens.push(id) }
+}
+if (['tasks', 'cancel', 'complete'].includes(scenario)) {
+  const running = {
+    id: 'fixture-task', kind: 'install-version', version: '8.0.0-fixture', label: 'fixture',
+    host_id: 'host-local', state: 'running', percent: 21, created_at: 10,
+    logs: ['安装进行中'], instance_id: null,
+  }
+  let reads = 0
+  api.onTaskProgress = async (callback) => {
+    fixture.progress = callback
+    return () => {}
+  }
+  if (scenario === 'complete') {
+    const installed = {
+      ...remoteVersion, id: 'v-task-result', version: running.version, host_id: 'host-local',
+    }
+    api.listTasks = async () => [{ ...running }]
+    api.listVersions = async (hostId) => [
+      ...await regular.listVersions(hostId),
+      ...(hostId === 'host-local' && running.state === 'done' ? [installed] : []),
+    ]
+    fixture.finishTask = () => {
+      running.state = 'done'
+      fixture.progress({ id: running.id, state: 'done', percent: 100, message: null, instance_id: null })
+    }
+  } else if (scenario === 'cancel') {
+    api.listTasks = async () => [{ ...running }]
+    api.cancelTask = async () => {
+      running.state = 'cancelled'
+      running.message = '模拟取消'
+      fixture.progress({ id: running.id, state: running.state,
+        percent: running.percent, message: running.message, instance_id: null })
+    }
+  } else {
+    api.listTasks = async () => {
+      if (++reads === 1) return new Promise((resolve) => {
+        fixture.finishOldSnapshot = () => resolve([running])
+      })
+      return [{ ...running, state: 'error', message: '模拟安装失败', logs: ['保留下来的错误详情', ...Array.from({ length: 15 }, (_, index) => '收尾步骤 ' + index)] }]
+    }
+  }
+}
+if (scenario === 'catalog') {
+  fixture.catalog = {}
+  api.fetchAvailableVersions = (hostId) => new Promise((resolve, reject) => {
+    fixture.catalog[hostId] = { resolve, reject }
+  })
+}
+await import('/main.ts')
+</script>`
+
+async function until(check, description) {
+  for (let count = 0; count < 100; count += 1) {
+    if (await check()) return
+    await delay(80)
+  }
+  throw new Error(`Timed out: ${description}`)
+}
+
+async function connect(debugPort, record) {
+  const pages = await (
+    await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+      signal: AbortSignal.timeout(5000),
+    })
+  ).json()
+  const target = pages.find(
+    (entry) => entry.type === 'page' && entry.url === 'about:blank',
+  )
+  assert.ok(target, 'No new about:blank target in the isolated Chrome profile')
+  const socket = new WebSocket(target.webSocketDebuggerUrl)
+  try {
+    await once(socket, 'open', { signal: AbortSignal.timeout(5000) })
+  } catch (error) {
+    socket.close()
+    throw error
+  }
+  let counter = 0
+  let failure
+  const pending = new Map()
+  function settle(id, error, result) {
+    const request = pending.get(id)
+    if (!request) return
+    pending.delete(id)
+    clearTimeout(request.timer)
+    record(error ? 'command error' : 'command complete', {
+      id,
+      method: request.method,
+      error: error?.message,
+    })
+    if (error) request.reject(error)
+    else request.resolve(result)
+  }
+  function disconnected(error) {
+    failure ??= error
+    for (const id of pending.keys()) settle(id, failure)
+  }
+  socket.addEventListener('close', ({ code, reason }) => {
+    disconnected(new Error(`DevTools socket closed (${code}): ${reason}`))
+  })
+  socket.addEventListener('error', () => {
+    disconnected(new Error('DevTools socket failed'))
+  })
+  socket.addEventListener('message', ({ data }) => {
+    const { id, result, error, method, params } = JSON.parse(data)
+    if (id) {
+      settle(id, error ? new Error(error.message) : undefined, result)
+    } else if (
+      method === 'Runtime.exceptionThrown' ||
+      method === 'Network.loadingFailed'
+    ) {
+      record(method, params)
+    } else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
+      record(method, { url: params.frame.url, loaderId: params.frame.loaderId })
+    }
+  })
+  async function call(method, params = {}, timeout = 10_000) {
+    if (failure) throw failure
+    const id = ++counter
+    record('command start', {
+      id,
+      method,
+      detail: (params.url ?? params.expression)?.slice(0, 320),
+    })
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const error = new Error(
+          `DevTools ${method} (request ${id}) did not answer after ${timeout} ms`,
+        )
+        settle(id, error)
+        failure ??= error
+      }, timeout)
+      pending.set(id, { method, timer, resolve, reject })
+      try {
+        socket.send(JSON.stringify({ id, method, params }))
+      } catch (error) {
+        disconnected(error)
+      }
+    })
+  }
+  return { socket, call, failure: () => failure }
+}
+
+test('54 the main window may set its native theme', async () => {
+  const capability = JSON.parse(
+    await readFile('src-tauri/capabilities/default.json', 'utf8'),
+  )
+  assert.ok(capability.windows.includes('main'))
+  assert.ok(capability.permissions.includes('core:window:allow-set-theme'))
+})
+
+test(
+  'launcher UI with simulated data and events',
+  { timeout: 100_000 },
+  async (t) => {
+    const tmpRoot = join(process.cwd(), 'tmp')
+    await mkdir(tmpRoot, { recursive: true })
+    const profileDir = await mkdtemp(join(tmpRoot, 'ui-regressions-'))
+    let vite
+    let http
+    let chrome
+    let socket
+    let diagnosticFile
+    let origin
+    let debugPort
+    let scenario
+    const journal = []
+    const failures = []
+    const record = (event, details) => {
+      journal.push({ at: new Date().toISOString(), scenario, event, details })
+      if (journal.length > 300) journal.shift()
+    }
+    async function reportFailure(name, error) {
+      failures.push({ name, stack: String(error.stack ?? error) })
+      await writeFile(
+        join(profileDir, 'failure.json'),
+        JSON.stringify(
+          {
+            origin,
+            debugPort,
+            chromePid: chrome?.pid,
+            failures,
+            journal,
+          },
+          null,
+          2,
+        ),
+      )
+    }
+    try {
+      vite = await createServer({
+        cacheDir: join(profileDir, 'vite-cache'),
+        server: { middlewareMode: true, hmr: false, ws: false },
+        plugins: [
+          {
+            name: 'launcher-regression-fixtures',
+            configureServer(server) {
+              server.middlewares.use(
+                '/__ui-regression',
+                (_request, response) => {
+                  response.setHeader('Content-Type', 'text/html; charset=utf-8')
+                  response.end(fixturePage)
+                },
+              )
+            },
+          },
+        ],
+      })
+      http = createHttpServer(vite.middlewares)
+      http.listen(0, '127.0.0.1')
+      await once(http, 'listening')
+      origin = `http://127.0.0.1:${http.address().port}`
+      diagnosticFile = await open(join(profileDir, 'chrome.log'), 'w')
+      chrome = spawn(
+        chromeBinary,
+        [
+          '--headless=new',
+          '--enable-logging=stderr',
+          '--disable-component-update',
+          '--no-proxy-server',
+          '--disable-background-networking',
+          '--disable-sync',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-extensions',
+          '--remote-debugging-address=127.0.0.1',
+          '--remote-debugging-port=0',
+          `--user-data-dir=${profileDir}`,
+          `--disk-cache-dir=${join(profileDir, 'chrome-cache')}`,
+          'about:blank',
+        ],
+        {
+          env: { ...process.env, TMPDIR: profileDir },
+          stdio: ['ignore', diagnosticFile.fd, diagnosticFile.fd],
+        },
+      )
+      let launchError
+      chrome.once('error', (error) => {
+        launchError = error
+      })
+      await until(async () => {
+        if (launchError) {
+          throw new Error(
+            `Cannot start Google Chrome or Chromium at "${chromeBinary}". Install Google Chrome or set DSH_TEST_CHROME to a working executable.`,
+            { cause: launchError },
+          )
+        }
+        if (chrome.exitCode != null || chrome.signalCode != null) {
+          throw new Error(
+            `Chrome exited during startup: ${chrome.exitCode ?? chrome.signalCode}`,
+          )
+        }
+        const file = await readFile(
+          join(profileDir, 'DevToolsActivePort'),
+          'utf8',
+        ).catch(() => '')
+        debugPort = Number(file.split('\n')[0])
+        return debugPort > 0
+      }, 'Chrome DevToolsActivePort')
+      const connection = await connect(debugPort, record)
+      socket = connection.socket
+      t.diagnostic(
+        `Chrome PID ${chrome.pid}, profile ${profileDir}, DevTools port ${debugPort}, app ${origin}`,
+      )
+      await connection.call('Page.enable')
+      await connection.call('Runtime.enable')
+      await connection.call('Network.enable')
+
+      async function runScenario(name, run) {
+        scenario = name
+        await t.test(name, async () => {
+          try {
+            await run()
+          } catch (error) {
+            await reportFailure(name, error)
+            throw error
+          }
+        })
+        if (connection.failure()) throw connection.failure()
+      }
+
+      async function evaluate(expression) {
+        const { result, exceptionDetails } = await connection.call(
+          'Runtime.evaluate',
+          {
+            expression,
+            returnByValue: true,
+            awaitPromise: true,
+            replMode: true,
+          },
+        )
+        if (exceptionDetails) {
+          throw new Error(
+            exceptionDetails.exception?.description ?? exceptionDetails.text,
+          )
+        }
+        return result.value
+      }
+      async function check(expression) {
+        await until(() => evaluate(expression), expression)
+      }
+      const hasText = (text, area = 'body') =>
+        `document.querySelector(${JSON.stringify(area)})?.innerText.includes(${JSON.stringify(text)})`
+      async function goto(scenario, hash = '#/', waitForApp = true) {
+        const url = `${origin}/__ui-regression?scenario=${scenario}${hash}`
+        const navigation = await connection.call('Page.navigate', { url })
+        assert.ok(!navigation.errorText, navigation.errorText)
+        await until(async () => {
+          const { frameTree } = await connection.call('Page.getFrameTree')
+          return frameTree.frame.loaderId === navigation.loaderId
+        }, `navigation to ${url}`)
+        await check(
+          `location.search === '?scenario=${scenario}' && !!window.fixture`,
+        )
+        if (waitForApp) await check('!!document.querySelector(".app-shell")')
+      }
+      async function click(selector, label) {
+        const match = `[...document.querySelectorAll(${JSON.stringify(selector)})].find(
+        el => el.getBoundingClientRect().width && !el.disabled &&
+          (${label == null} || el.innerText.trim() === ${JSON.stringify(label)})
+      )`
+        await check(`!!(${match})`)
+        await evaluate(`${match}.click()`)
+      }
+      async function fill(selector, value) {
+        await evaluate(`(() => {
+        const input = document.querySelector(${JSON.stringify(selector)})
+        input.value = ${JSON.stringify(value)}
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      }
+      const modal = '.arco-modal'
+      const option = '.arco-select-option'
+      const dropdown = '.arco-dropdown-option'
+      const settings = () => click('button.tab', '设置')
+      const more = () => click('.detail-page [title="更多操作"]')
+      async function chooseHome(label) {
+        await evaluate(`[...document.querySelectorAll('.settings-body .field-row')]
+          .find(el => el.querySelector('.field-label')?.innerText === 'DSH_HOME')
+          .querySelector('.arco-select').click()`)
+        await click(option, label)
+      }
+
+      await runScenario(
+        '26 duplicate a remote instance from the unfiltered instance list',
+        async () => {
+          await goto('duplicate')
+          await check(hasText('全部机器', '.host-chips .is-active'))
+          await check(hasText('服务器实例'))
+          await evaluate(`[...document.querySelectorAll('.instance-row')]
+          .find(el => el.innerText.includes('服务器实例'))
+          .querySelector('[title="更多操作"]').click()`)
+          await click(dropdown, '复制实例')
+          await check(
+            `document.querySelector('${modal} input[placeholder="例如：主实例"]')?.value === '服务器实例 副本'`,
+          )
+          await check(hasText('9.8.7-fixture', modal))
+          await check(hasText('第二个远端目录', modal))
+          await click(`${modal} button`, '创建实例')
+          await check(hasText('服务器实例 副本', '.detail-page'))
+          const created =
+            await evaluate(`(await (await import('/api/index.ts')).api.listInstances(null, true))
+          .find(i => i.name === '服务器实例 副本')`)
+          assert.deepEqual(
+            [created.host_id, created.version_id, created.home_id],
+            ['host-aliyun', 'v-remote-alt', 'h-remote-alt'],
+          )
+        },
+      )
+
+      await runScenario(
+        '65 switch away from an unreachable host through New Instance',
+        async () => {
+          await goto('unreachable')
+          await click('.host-chips button', '阿里云服务器')
+          await click('button', '新建实例')
+          await check(hasText('阿里云服务器', modal))
+          await check(hasText('正在读取这台机器的资源', modal))
+          assert.equal(
+            await evaluate(hasText('还没有安装 DSH 版本', modal)),
+            false,
+          )
+          await evaluate('fixture.releaseRemote()')
+          await check(hasText('读不到这台机器的资源', modal))
+          await click(`${modal} .arco-select`)
+          await click(option, '本机')
+          await check(hasText('DSH 版本', modal))
+          assert.equal(
+            await evaluate(hasText('读不到这台机器的资源', modal)),
+            false,
+          )
+          await fill(
+            `${modal} input[placeholder="例如：主实例"]`,
+            '本机恢复后新建',
+          )
+          await click(`${modal} button`, '创建实例')
+          await check(hasText('本机恢复后新建', '.detail-page'))
+          const instance =
+            await evaluate(`(await (await import('/api/index.ts')).api.listInstances(null, true))
+          .find(i => i.name === '本机恢复后新建')`)
+          assert.equal(instance.host_id, 'host-local')
+        },
+      )
+
+      await runScenario(
+        '21 and 27 ignore a prior diagnostic and copy the new HOME after rebinding',
+        async () => {
+          await goto('diagnostics', '#/instances/i-main')
+          await click('button.tab', '诊断')
+          await check('fixture.health.length === 1')
+          await evaluate(`location.hash = '#/instances/i-remote'`)
+          await check(hasText('远程实例未执行依赖自检', '.detail-body'))
+          await evaluate('fixture.finishHealth()')
+          assert.equal(
+            await evaluate(hasText('依赖完整', '.detail-body')),
+            false,
+          )
+          assert.deepEqual(await evaluate('fixture.health'), ['i-main'])
+          await more()
+          await click(dropdown, '复制远端路径')
+          await check('fixture.clipboard.length === 1')
+          await settings()
+          await chooseHome('第二个远端目录 — /fixture/second-home')
+          await check('typeof fixture.finishOldProfiles === "function"')
+          await evaluate('fixture.finishOldProfiles()')
+          await evaluate(`[...document.querySelectorAll('.settings-body .field-row')]
+            .find(el => el.querySelector('.field-label')?.innerText === '默认 Profile')
+            .querySelector('.arco-select').click()`)
+          const visibleProfiles = `[...document.querySelectorAll('${option}')]
+            .filter(el => el.getBoundingClientRect().width).map(el => el.innerText.trim())`
+          await check(`${visibleProfiles}.includes('web')`)
+          assert.equal(
+            await evaluate(`${visibleProfiles}.includes('only-old-profile')`),
+            false,
+          )
+          await evaluate(
+            `document.querySelector('.settings-body .name-input').click()`,
+          )
+          await click('.save-bar button', '保存')
+          await check(hasText('没有改动', '.save-bar'))
+          await more()
+          await click(dropdown, '复制远端路径')
+          await check('fixture.clipboard.length === 2')
+          assert.deepEqual(await evaluate('fixture.clipboard'), [
+            '/home/demo/.dsh',
+            '/fixture/second-home',
+          ])
+          await more()
+          await click(dropdown, '复制远端命令')
+          await check('fixture.clipboard.length === 3')
+          assert.match(await evaluate('fixture.clipboard[2]'), /second-home/)
+        },
+      )
+
+      await runScenario(
+        '60 and 66 reject duplicate variables and keep edits made during save dirty',
+        async () => {
+          await goto('save', '#/instances/i-main')
+          await settings()
+          await click('button', '添加变量')
+          await fill(
+            '.env-line:last-of-type .env-key',
+            ' DSH_TELEMETRY_DISABLED ',
+          )
+          await check(hasText('变量名重复', '.env-field'))
+          assert.equal(
+            await evaluate(`[...document.querySelectorAll('.save-bar button')]
+        .find(el => el.innerText.trim() === '保存').disabled`),
+            true,
+          )
+          await fill('.env-line:last-of-type .env-key', 'DSH_NEW_TEST')
+          await fill('.name-input', '提交的名字')
+          await click('.save-bar button', '保存')
+          await check('fixture.saves.length === 1')
+          await fill('.name-input', '仍需保存的草稿')
+          await evaluate('fixture.finishSave()')
+          await check(hasText('设置已保存'))
+          await check(hasText('有未保存的改动', '.save-bar'))
+          assert.equal(await evaluate('fixture.saves[0].name'), '提交的名字')
+          assert.equal(
+            await evaluate('document.querySelector(".name-input").value'),
+            '仍需保存的草稿',
+          )
+          await click('.save-bar button', '保存')
+          await check('fixture.saves.length === 2')
+          assert.equal(
+            await evaluate('fixture.saves[1].name'),
+            '仍需保存的草稿',
+          )
+          await evaluate('fixture.finishSave()')
+          await check(hasText('没有改动', '.save-bar'))
+        },
+      )
+
+      await runScenario(
+        '20 and 24 use the default profile, preserve an explicit profile, and stop on exit',
+        async () => {
+          await goto('launch', '#/instances/i-main')
+          await check('typeof fixture.notify === "function"')
+          await evaluate(
+            `fixture.actions.push({ kind: 'deep_link', value: 'dsh-launcher://launch?instance=i-main' }); fixture.notify()`,
+          )
+          await check(hasText('退出码 17'))
+          assert.deepEqual(await evaluate('fixture.starts'), [
+            { id: 'i-main', profile: 'demo' },
+          ])
+          assert.deepEqual(await evaluate('fixture.opens'), [])
+          await evaluate(
+            `fixture.actions.push({ kind: 'deep_link', value: 'dsh-launcher://launch?instance=i-main&profile=pack' }); fixture.notify()`,
+          )
+          await check('fixture.starts.length === 2')
+          assert.equal(await evaluate('fixture.starts[1].profile'), 'pack')
+          await click('button', '启动')
+          await check('fixture.starts.length === 3')
+          assert.equal(await evaluate('fixture.starts[2].profile'), 'demo')
+          await evaluate(`location.hash = '#/'`)
+          await check('!!document.querySelector(".instance-row")')
+          await evaluate(`[...document.querySelectorAll('.instance-row')]
+        .find(el => el.innerText.includes('主实例')).querySelector('button.btn--primary').click()`)
+          await check('fixture.starts.length === 4')
+          assert.equal(await evaluate('fixture.starts[3].profile'), 'demo')
+          await evaluate(`fixture.profiles = ['fresh-profile']`)
+          await evaluate(`[...document.querySelectorAll('.instance-row')]
+            .find(el => el.innerText.includes('主实例')).querySelector('button.btn--primary').click()`)
+          await check('fixture.starts.length === 5')
+          assert.equal(
+            await evaluate('fixture.starts[4].profile'),
+            'fresh-profile',
+          )
+        },
+      )
+
+      await runScenario(
+        '20 only non-interactive start bootstraps an empty HOME',
+        async () => {
+          await goto('launch-empty', '#/instances/i-main')
+          await check('typeof fixture.notify === "function"')
+          await evaluate('fixture.profiles = []')
+          await click('button', '启动')
+          await check(hasText('这个数据目录还没有 Profile'))
+          await click('.rail-nav button', '实例')
+          await check('!!document.querySelector(".instance-row")')
+          await evaluate(`[...document.querySelectorAll('.instance-row')]
+          .find(el => el.innerText.includes('主实例')).querySelector('button.btn--primary').click()`)
+          await check(hasText('这个数据目录里没有可用的 Profile'))
+          assert.deepEqual(await evaluate('fixture.starts'), [])
+
+          const launch = () =>
+            evaluate(`fixture.actions.push({
+          kind: 'deep_link', value: 'dsh-launcher://launch?instance=i-main',
+        }); fixture.notify()`)
+          await launch()
+          await check('fixture.starts.length === 1')
+          assert.deepEqual(await evaluate('fixture.starts'), [
+            { id: 'i-main', profile: 'web' },
+          ])
+          await check(hasText('退出码 17'))
+          await evaluate(`fixture.profileReadError = '模拟读取 Profile 失败'`)
+          await launch()
+          await check(hasText('模拟读取 Profile 失败'))
+          assert.equal(await evaluate('fixture.starts.length'), 1)
+        },
+      )
+
+      await runScenario(
+        '20 and 40 a deep link can bootstrap web beside a headless Profile',
+        async () => {
+          await goto('launch-headless', '#/instances/i-main')
+          await check('typeof fixture.notify === "function"')
+          await evaluate(`fixture.actions.push({
+            kind: 'deep_link', value: 'dsh-launcher://launch?instance=i-main',
+          }); fixture.notify()`)
+          await check('fixture.starts.length === 1')
+          assert.deepEqual(await evaluate('fixture.starts'), [
+            { id: 'i-main', profile: 'web' },
+          ])
+          await click('button', '启动')
+          await check('fixture.starts.length === 2')
+          assert.equal(await evaluate('fixture.starts[1].profile'), 'headless')
+        },
+      )
+
+      await runScenario(
+        '24 deep links open after reaching a usable address',
+        async () => {
+          await goto('launch-success', '#/instances/i-main')
+          await check('typeof fixture.notify === "function"')
+          await evaluate(
+            `fixture.actions.push({ kind: 'deep_link', value: 'dsh-launcher://launch?instance=i-main' }); fixture.notify()`,
+          )
+          await check('typeof fixture.finishLaunch === "function"')
+          assert.deepEqual(await evaluate('fixture.opens'), [])
+          await evaluate('fixture.finishLaunch()')
+          await check('fixture.opens.length === 1')
+          assert.deepEqual(await evaluate('fixture.opens'), ['i-main'])
+        },
+      )
+
+      await runScenario(
+        '24 a deep link with no usable address reports a timeout',
+        async () => {
+          await goto('launch-timeout', '#/instances/i-main')
+          await check('typeof fixture.notify === "function"')
+          await evaluate(
+            `fixture.actions.push({ kind: 'deep_link', value: 'dsh-launcher://launch?instance=i-main' }); fixture.notify()`,
+          )
+          await check('typeof fixture.finishLaunch === "function"')
+          await delay(550)
+          await evaluate(`(() => {
+          const now = Date.now
+          Date.now = () => now() + 125_000
+        })()`)
+          await check(hasText('等待实例可以打开超时'))
+          assert.deepEqual(await evaluate('fixture.opens'), [])
+        },
+      )
+
+      await runScenario(
+        'preview task snapshots retain running and cancelled logs and omit successful logs',
+        async () => {
+          await goto('mock-tasks', '#/settings')
+          await evaluate(`await (async () => {
+            const { api } = await import('/api/index.ts')
+            fixture.taskApi = api
+            fixture.cancelledId = await api.startInstallVersionTask('9.8.1-fixture', 'host-local')
+            fixture.doneId = await api.startInstallVersionTask('9.8.2-fixture', 'host-local')
+          })()`)
+          const task = (id) =>
+            `(await fixture.taskApi.listTasks()).find(task => task.id === fixture.${id})`
+          await check(`${task('cancelledId')}.logs.length > 0`)
+          const running = await evaluate(task('cancelledId'))
+          assert.equal(running.state, 'running')
+          assert.ok(running.logs[0].includes('npm http fetch'))
+          await evaluate(
+            'await fixture.taskApi.cancelTask(fixture.cancelledId)',
+          )
+          const cancelled = await evaluate(task('cancelledId'))
+          assert.equal(cancelled.state, 'cancelled')
+          assert.deepEqual(
+            cancelled.logs.slice(0, running.logs.length),
+            running.logs,
+          )
+          await check(`${task('doneId')}.state === 'done'`)
+          assert.deepEqual(await evaluate(`${task('doneId')}.logs`), [])
+
+          const logs = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`)
+          const tails = await evaluate(`await (async () => {
+            const { snapshotTaskLogs } = await import('/api/mock.ts')
+            const logs = ${JSON.stringify(logs)}
+            return ['running', 'error', 'cancelled', 'done']
+              .map(state => snapshotTaskLogs({ state, logs }))
+          })()`)
+          assert.deepEqual(tails, [logs, logs.slice(-50), logs.slice(-50), []])
+        },
+      )
+
+      await runScenario(
+        '28 and 29 keep terminal logs when a stale startup snapshot resolves',
+        async () => {
+          await goto('tasks', '#/install', false)
+          await check('typeof fixture.finishOldSnapshot === "function"')
+          await evaluate(`fixture.progress({ id: 'fixture-task', state: 'error',
+        percent: 21, message: '模拟安装失败', instance_id: null })`)
+          await evaluate('fixture.finishOldSnapshot()')
+          await check(hasText('模拟安装失败'))
+          await click('.install-item button', '查看日志')
+          await check(hasText('保留下来的错误详情', '.install-log'))
+        },
+      )
+
+      await runScenario(
+        '29 a completion event moves the version into the installed list',
+        async () => {
+          await goto('complete', '#/install')
+          await check(hasText('8.0.0-fixture', '.install-item'))
+          await check(hasText('正在安装', '.install-item'))
+          await evaluate('fixture.finishTask()')
+          await check(`[...document.querySelectorAll('.list-row')].some(
+          row => row.innerText.includes('8.0.0-fixture') && !row.closest('.install-item')
+        )`)
+          assert.equal(
+            await evaluate(`[...document.querySelectorAll('.install-item')]
+          .some(row => row.innerText.includes('8.0.0-fixture'))`),
+            false,
+          )
+        },
+      )
+
+      await runScenario(
+        '28 a cancelled installation still shows its log',
+        async () => {
+          await goto('cancel', '#/install')
+          await click('.install-item button', '取消安装')
+          await check(hasText('安装已取消'))
+          await click('.install-item button', '查看日志')
+          await check(hasText('安装进行中', '.install-log'))
+        },
+      )
+
+      await runScenario(
+        '34 and 07 refresh profiles and warn which running instance uses a profile',
+        async () => {
+          await goto('profiles', '#/data')
+          await check(hasText('demo', '.profile-pane'))
+          await evaluate(`fixture.profiles = ['web', '刷新后出现的配置']; document.body.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'r', metaKey: true, bubbles: true }))`)
+          await check(hasText('刷新后出现的配置', '.profile-pane'))
+          assert.equal(await evaluate(hasText('demo', '.profile-pane')), false)
+          await evaluate(`fixture.status({ id: 'i-main', profile: 'web',
+        state: 'running', url: null, exit_code: null })`)
+          await check(
+            hasText('实例「主实例」正在使用这个 Profile', '.profile-pane'),
+          )
+          const profileMenu = () =>
+            evaluate(`[...document.querySelectorAll('.profile-row')]
+            .find(el => el.querySelector('.profile-name').innerText === 'web')
+            .querySelector('button[title="更多"]').click()`)
+          await profileMenu()
+          await click(dropdown, '重命名')
+          await check(hasText('请先停止这些实例', '.arco-message'))
+          assert.equal(
+            await evaluate('!!document.querySelector(".profile-edit")'),
+            false,
+          )
+          await profileMenu()
+          await click(dropdown, '删除')
+          await check(hasText('请先停止这些实例', '.arco-message'))
+          assert.equal(await evaluate(hasText('删除 Profile「web」？')), false)
+          await click('.rail-nav button', '机器')
+          await check(
+            'location.hash === "#/machines" && !document.querySelector(".profile-pane")',
+          )
+          await evaluate(`fixture.profiles = ['web', '离开数据页后新增的配置']`)
+          await click('.rail-nav button', '数据')
+          await check(hasText('离开数据页后新增的配置', '.profile-pane'))
+          await click('button', '新建数据目录')
+          assert.deepEqual(
+            await evaluate(`[...document.querySelectorAll('${modal} label')]
+        .filter(el => el.getBoundingClientRect().width).map(el => [el.innerText, !!el.control])`),
+            [
+              ['名称', true],
+              ['目录路径', true],
+            ],
+          )
+        },
+      )
+
+      await runScenario(
+        '17 restart targets the actual responder and never starts the entry instance',
+        async () => {
+          await goto('plugins', '#/instances/i-main')
+          await click('button.tab', '插件')
+          await check(hasText('由实例「应答实例」提供补丁层管理'))
+          await click('.plugin-panel .arco-switch')
+          await check(hasText('请重启实例「应答实例」'))
+          await click('.plugin-panel button', '重启实例')
+          await check('fixture.restarts.length === 1')
+          assert.deepEqual(await evaluate('fixture.restarts'), ['i-responder'])
+          await click('.plugin-panel button', '移除')
+          await click(`${modal} button`, '移除')
+          await check(hasText('请重启实例「应答实例」'))
+          await click('.plugin-panel button', '重启实例')
+          await check('fixture.restarts.length === 2')
+          assert.deepEqual(await evaluate('fixture.restarts'), [
+            'i-responder',
+            'i-responder',
+          ])
+          assert.deepEqual(await evaluate('fixture.starts'), [])
+        },
+      )
+
+      await runScenario(
+        'plugins follow the instance through startup',
+        async () => {
+          await goto('plugins-starting', '#/instances/i-main')
+          await click('button.tab', '插件')
+          await check('typeof fixture.finishPlugins === "function"')
+          await evaluate(`fixture.status({
+          id: 'i-main', state: 'starting', profile: 'demo', url: null, exit_code: null
+        });
+          fixture.finishPlugins();
+          fixture.finishPlugins = null`)
+          await check(hasText('启动中', '.detail-page'))
+          await check(hasText('实例正在启动', '.plugin-panel'))
+          assert.equal(
+            await evaluate(hasText('实例没有在运行', '.plugin-panel')),
+            false,
+          )
+          assert.equal(
+            await evaluate(hasText('重启实例', '.plugin-panel')),
+            false,
+          )
+          assert.equal(
+            await evaluate(hasText('启动实例', '.plugin-panel')),
+            false,
+          )
+          await evaluate(`fixture.status({
+            id: 'i-main', state: 'running', profile: 'demo', url: null, exit_code: null
+          })`)
+          await check('typeof fixture.finishPlugins === "function"')
+          await evaluate('fixture.finishPlugins()')
+          await check(hasText('补丁层管理尚未就绪', '.plugin-panel'))
+          assert.equal(
+            await evaluate(hasText('重启实例', '.plugin-panel')),
+            false,
+          )
+          await evaluate(`fixture.pluginsReady = true;
+          fixture.status({
+            id: 'i-main', state: 'running', profile: 'demo', url: 'http://127.0.0.1:45100', exit_code: null
+          })`)
+          await check(hasText('由实例「应答实例」提供补丁层管理'))
+        },
+      )
+
+      await runScenario(
+        '19 and 67 display the actual local path and associate visible labels',
+        async () => {
+          await goto('machine', '#/machines/host-local')
+          await check(hasText('Application Support/dsh-launcher'))
+          assert.equal(
+            await evaluate(hasText('/fixture/stale-local-path')),
+            false,
+          )
+          await click('button', '编辑')
+          await check(hasText('编辑本机', modal))
+          const labels = () =>
+            evaluate(`[...document.querySelectorAll('${modal} label')]
+          .filter(el => el.getBoundingClientRect().width).map(el => [el.innerText, !!el.control])`)
+          assert.deepEqual(await labels(), [
+            ['显示名', true],
+            ['registry（可选）', true],
+            ['额外环境变量（可选）', true],
+          ])
+          await click(`${modal} button`, '取消')
+          await evaluate(`location.hash = '#/machines/host-aliyun'`)
+          await check(hasText('阿里云服务器'))
+          await click('button', '编辑')
+          assert.deepEqual(await labels(), [
+            ['显示名', true],
+            ['SSH 目标', true],
+            ['registry（可选）', true],
+            ['数据目录（可选）', true],
+            ['额外环境变量（可选）', true],
+          ])
+        },
+      )
+
+      await runScenario(
+        '54 theme settings call the window API for main',
+        async () => {
+          await goto('theme', '#/settings')
+          await click('button', '深色')
+          await check(
+            `fixture.themes.some(({ label, value }) => label === 'main' && value === 'dark')`,
+          )
+          assert.equal(
+            await evaluate('document.body.getAttribute("arco-theme")'),
+            'dark',
+          )
+          await click('button', '浅色')
+          await check(
+            `fixture.themes.some(({ label, value }) => label === 'main' && value === 'light')`,
+          )
+          await click('button', '跟随系统')
+          await check(`fixture.themes.at(-1)?.value === null`)
+        },
+      )
+
+      await runScenario(
+        '52 host edits invalidate outstanding resource and catalog requests',
+        async () => {
+          await goto('host-cache', '#/settings')
+          const snapshot = await evaluate(`await (async () => {
+            const { useLauncherStore } = await import('/stores/launcher.ts')
+            const { api } = await import('/api/index.ts')
+            const store = useLauncherStore()
+            await store.init()
+            const hostId = store.currentHostId
+            const homes = [], versions = [], catalog = []
+            const queue = (requests) => () => new Promise((resolve, reject) => {
+              requests.push({ resolve, reject })
+            })
+            api.listHomes = queue(homes)
+            api.listVersions = queue(versions)
+            api.fetchAvailableVersions = queue(catalog)
+
+            const oldResources = store.loadHostResources(hostId)
+            const oldCatalog = store.refreshRemoteVersions(true)
+            store.setHosts(store.hosts.map(host => host.id === hostId
+              ? { ...host, data_dir: '/fixture/new-data', registry: 'https://fixture.invalid' }
+              : host))
+            const newCatalog = store.refreshRemoteVersions(true)
+            const catalogRequestCount = catalog.length
+            homes[1].resolve([{ id: 'new-home' }])
+            versions[1].resolve([{ id: 'new-version' }])
+            homes[0].resolve([{ id: 'stale-home' }])
+            versions[0].reject('stale version error')
+            catalog[0].reject('stale catalog error')
+            await Promise.all([oldResources, oldCatalog])
+            const whileLoading = { loading: store.remoteLoading, error: store.remoteError }
+            catalog[1]?.resolve([{ version: 'new-catalog' }])
+            await newCatalog
+
+            return {
+              catalogRequestCount, whileLoading,
+              homes: store.homes.map(home => home.id),
+              versions: store.versions.map(version => version.id),
+              versionError: store.versionError,
+              catalog: store.remoteVersions.map(version => version.version),
+              loading: store.remoteLoading,
+            }
+          })()`)
+          assert.deepEqual(snapshot, {
+            catalogRequestCount: 2,
+            whileLoading: { loading: true, error: '' },
+            homes: ['new-home'],
+            versions: ['new-version'],
+            versionError: '',
+            catalog: ['new-catalog'],
+            loading: false,
+          })
+        },
+      )
+
+      await runScenario(
+        '55 release lists keep independent loading and clear offscreen errors',
+        async () => {
+          await goto('catalog', '#/install')
+          await check('!!fixture.catalog["host-local"]')
+          await evaluate(
+            `fixture.catalog['host-local'].reject('模拟本机列表读取失败')`,
+          )
+          await check(hasText('模拟本机列表读取失败'))
+          await click('.host-bar button', '阿里云服务器')
+          await check('!!fixture.catalog["host-aliyun"]')
+          await click('.host-bar button', '本机')
+          await check(hasText('模拟本机列表读取失败'))
+          await click('.host-bar button', '阿里云服务器')
+          await evaluate(
+            `fixture.catalog['host-local'].resolve([{ version: '9.8.1-fixture' }])`,
+          )
+          await check(hasText('正在向这台机器查询可安装的版本'))
+          await evaluate(
+            `fixture.catalog['host-aliyun'].resolve([{ version: '9.8.2-fixture' }])`,
+          )
+          await check(hasText('9.8.2-fixture'))
+          await click('.host-bar button', '本机')
+          await check(hasText('9.8.1-fixture'))
+          assert.equal(await evaluate(hasText('模拟本机列表读取失败')), false)
+        },
+      )
+
+      await runScenario(
+        '61 retain the file avatar on HOME change and refresh it on replacement',
+        async () => {
+          await goto('avatar', '#/instances/i-main')
+          await settings()
+          const readInstance = `(await (await import('/api/index.ts')).api.listInstances(null, true))
+          .find(instance => instance.id === 'i-main')`
+          const avatars = `[...document.querySelectorAll('.detail-page .dl-avatar img')]`
+          const images = () => evaluate(`${avatars}.map(img => img.src)`)
+          async function allAvatars(src) {
+            await check(`${avatars}.length === 2 && ${avatars}.every(
+            img => img.src === ${JSON.stringify(src)} && img.naturalWidth > 0
+          )`)
+          }
+
+          await fill('.icon-input', '/fixture/avatar-a.png')
+          await click('.icon-field button', '应用')
+          await check(`${avatars}.length === 2 && ${avatars}.every(
+          img => img.src.startsWith('data:image/png') && img.naturalWidth > 0
+        )`)
+          const [original] = await images()
+          const before = await evaluate(readInstance)
+          await click('button.tab', '概览')
+          await check('!document.querySelector(".icon-field")')
+          await evaluate('fixture.holdNextIconRead = true')
+          await settings()
+          await check('typeof fixture.finishOldIcon === "function"')
+          assert.equal(await evaluate('fixture.delayedIcon'), original)
+          const reads = await evaluate('fixture.iconReads')
+          await chooseHome('实验室环境 — /Users/demo/dsh-homes/lab')
+          await click('.save-bar button', '保存')
+          await check(hasText('没有改动', '.save-bar'))
+          await check(`fixture.iconReads >= ${reads + 2}`)
+          await allAvatars(original)
+          const after = await evaluate(readInstance)
+          assert.equal(after.home_id, 'h-lab')
+          assert.match(after.icon, /^local:/)
+          assert.notEqual(after.icon, before.icon)
+
+          await fill('.icon-input', '/fixture/avatar-b.png')
+          await click('.icon-field button', '应用')
+          await check(`${avatars}.length === 2 && ${avatars}.every(
+          img => img.src.startsWith('data:image/png') && img.naturalWidth > 0 &&
+            img.src !== ${JSON.stringify(original)}
+        )`)
+          const [replacement] = await images()
+          await evaluate('fixture.finishOldIcon()')
+          await evaluate(
+            'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+          )
+          assert.deepEqual(await images(), [replacement, replacement])
+          assert.notEqual((await evaluate(readInstance)).icon, after.icon)
+        },
+      )
+
+      await runScenario(
+        '51 copy the latest backend address before the next status event',
+        async () => {
+          await goto('address', '#/instances/i-remote')
+          async function status(port, emit = true) {
+            await evaluate(`fixture.address = { id: 'i-remote', state: 'running', profile: 'web',
+              url: 'http://127.0.0.1:' + ${port}, exit_code: null };
+              if (${emit}) fixture.status(fixture.address)`)
+          }
+          await status(45101)
+          await more()
+          await click(dropdown, '复制地址')
+          await check('fixture.clipboard.length === 1')
+          await status(45102, false)
+          await more()
+          await click(dropdown, '复制地址')
+          await check('fixture.clipboard.length === 2')
+          await evaluate(`location.hash = '#/instances'`)
+          await check(hasText('服务器实例'))
+          await status(45103, false)
+          await evaluate(`[...document.querySelectorAll('.instance-row')]
+            .find(row => row.innerText.includes('服务器实例'))
+            .querySelector('[title="更多操作"]').click()`)
+          await click(dropdown, '复制地址')
+          await check('fixture.clipboard.length === 3')
+          assert.deepEqual(await evaluate('fixture.clipboard'), [
+            'http://127.0.0.1:45101',
+            'http://127.0.0.1:45102',
+            'http://127.0.0.1:45103',
+          ])
+          await evaluate(`fixture.address = null;
+            [...document.querySelectorAll('.instance-row')]
+              .find(row => row.innerText.includes('服务器实例'))
+              .querySelector('[title="更多操作"]').click()`)
+          await click(dropdown, '复制地址')
+          await check(
+            hasText('当前没有可复制的本机地址', '.arco-message-error'),
+          )
+          assert.equal(await evaluate('fixture.clipboard.length'), 3)
+          await evaluate(`location.hash = '#/instances/i-main'`)
+          await check(hasText('主实例', '.detail-page'))
+          await evaluate(`fixture.address = {
+            id: 'i-main', state: 'running', profile: 'web',
+            url: 'http://127.0.0.1:45104', exit_code: null
+          };
+          fixture.status({ ...fixture.address, url: 'http://127.0.0.1:45100' })`)
+          await more()
+          await click(dropdown, '复制地址')
+          await check('fixture.clipboard.length === 4')
+          assert.equal(
+            await evaluate('fixture.clipboard[3]'),
+            'http://127.0.0.1:45104',
+          )
+        },
+      )
+
+      await runScenario(
+        '01 preview removal preserves a differently cased HOME',
+        async () => {
+          await goto('remove-version-case', '#/settings')
+          const result = await evaluate(`await (async () => {
+            const { api } = await import('/api/index.ts')
+            const version = (await api.listVersions('host-local')).find(v => v.id === 'v-rc6')
+            const error = await api.removeVersion(version.id, 'host-local', '/fixture/old-home')
+              .then(() => null, String)
+            await api.removeVersion(version.id, 'host-local', version.dedicated_home)
+            const remaining = (await api.listHomes('host-local'))
+              .filter(home => home.id.startsWith('fixture-')).map(home => home.id)
+            return { remaining, error }
+          })()`)
+          assert.deepEqual(result.remaining, ['fixture-case-variant'])
+          assert.match(result.error, /请重新确认删除版本/)
+        },
+      )
+
+      await runScenario(
+        '01 uninstall confirmation names the surviving HOME user',
+        async () => {
+          await goto('uninstall', '#/install')
+          const remove = `[...document.querySelectorAll('.list-row')]
+            .find(el => el.innerText.includes('0.1.0-rc.6'))
+            ?.querySelector('button.btn--danger')`
+          await check(`!!(${remove})`)
+          await evaluate(`${remove}.click()`)
+          await check(hasText('仍被实例「实验实例」使用，会保留该目录', modal))
+          await click(`${modal} button`, '删除')
+          await check(hasText('版本 0.1.0-rc.6 已删除'))
+          assert.ok(
+            await evaluate(`(await (await import('/api/index.ts')).api.listHomes('host-local'))
+        .some(home => home.id === 'fixture-dedicated')`),
+          )
+        },
+      )
+    } catch (error) {
+      if (!failures.length) await reportFailure('browser harness', error)
+      throw error
+    } finally {
+      socket?.close()
+      if (chrome?.pid && chrome.exitCode == null && chrome.signalCode == null) {
+        const exited = once(chrome, 'exit')
+        chrome.kill('SIGTERM')
+        const killTimer = setTimeout(() => chrome.kill('SIGKILL'), 3000)
+        try {
+          await exited
+        } finally {
+          clearTimeout(killTimer)
+        }
+      }
+      await diagnosticFile?.close()
+      http?.close()
+      http?.closeAllConnections()
+      await vite?.close()
+      if (failures.length)
+        t.diagnostic(`Browser failure artifacts retained in ${profileDir}`)
+      else await rm(profileDir, { recursive: true, force: true })
+    }
+  },
+)

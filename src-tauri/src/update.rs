@@ -13,10 +13,29 @@ const SIGNED_INSTALLER_LABEL: &str = "Signed macOS installer";
 struct DownloadedUpdate {
     path: std::path::PathBuf,
     version: semver::Version,
+    prerelease: bool,
     url: String,
     published_at: Option<String>,
     size: u64,
     hash: String,
+}
+
+impl DownloadedUpdate {
+    fn update_info(&self, channel: &str, dev_channel: bool) -> Option<LauncherUpdateInfo> {
+        if !dev_channel && (self.prerelease || !self.version.pre.is_empty()) {
+            return None;
+        }
+        Some(LauncherUpdateInfo {
+            current: env!("CARGO_PKG_VERSION").to_string(),
+            channel: channel.to_string(),
+            up_to_date: false,
+            latest: Some(self.version.to_string()),
+            url: Some(self.url.clone()),
+            published_at: self.published_at.clone(),
+            has_installer: true,
+            ready_to_restart: true,
+        })
+    }
 }
 
 static DOWNLOADED_UPDATE: tokio::sync::Mutex<Option<DownloadedUpdate>> =
@@ -41,6 +60,8 @@ struct ReleaseEntry {
     published_at: Option<String>,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
@@ -76,6 +97,18 @@ fn parse_releases_json(body: &[u8]) -> Result<Vec<ReleaseEntry>, String> {
     serde_json::from_slice(body).map_err(|e| format!("解析 GitHub Releases JSON 失败: {e}"))
 }
 
+fn eligible_version(
+    release: &ReleaseEntry,
+    current: &semver::Version,
+    dev_channel: bool,
+) -> Option<semver::Version> {
+    let version = parse_tag(&release.tag_name)?;
+    (!release.draft
+        && (dev_channel || (!release.prerelease && version.pre.is_empty()))
+        && &version > current)
+        .then_some(version)
+}
+
 fn pick_latest<'a>(
     current: &semver::Version,
     dev_channel: bool,
@@ -83,10 +116,7 @@ fn pick_latest<'a>(
 ) -> Option<&'a ReleaseEntry> {
     releases
         .iter()
-        .filter(|r| !r.draft)
-        .filter_map(|r| parse_tag(&r.tag_name).map(|v| (v, r)))
-        .filter(|(v, _)| dev_channel || v.pre.is_empty())
-        .filter(|(v, _)| v > current)
+        .filter_map(|r| eligible_version(r, current, dev_channel).map(|v| (v, r)))
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, r)| r)
 }
@@ -127,61 +157,136 @@ async fn fetch_releases() -> Result<Vec<ReleaseEntry>, String> {
     if !resp.status().is_success() {
         return Err(format!("GitHub Releases 返回 HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取响应失败: {e}"))?;
-    if bytes.len() > MAX_BYTES {
-        return Err("GitHub Releases 响应过大".to_string());
-    }
+    let bytes = crate::bounded_http::read_body(resp, MAX_BYTES, "GitHub Releases 响应过大").await?;
     parse_releases_json(&bytes)
 }
 
+fn installer_cache_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_cache_dir()
+        .map(|dir| dir.join("launcher-update"))
+        .map_err(|e| e.to_string())
+}
+
+fn release_installer<'a>(
+    dir: &Path,
+    release: &'a ReleaseEntry,
+    version: semver::Version,
+) -> Option<(DownloadedUpdate, &'a ReleaseAsset)> {
+    let (asset, hash) = mac_installer(release, std::env::consts::ARCH)?;
+    Some((
+        DownloadedUpdate {
+            path: dir.join(&asset.name),
+            version,
+            prerelease: release.prerelease,
+            url: release.html_url.clone(),
+            published_at: release.published_at.clone(),
+            size: asset.size,
+            hash: hash.to_string(),
+        },
+        asset,
+    ))
+}
+
+fn cached_installer_matches(update: &DownloadedUpdate) -> bool {
+    use std::io::Read;
+    let Ok(info) = std::fs::symlink_metadata(&update.path) else {
+        return false;
+    };
+    if !info.is_file() || info.len() != update.size {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(&update.path) else {
+        return false;
+    };
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file.take(update.size + 1), &mut digest)
+        .is_ok_and(|size| size == update.size)
+        && format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&update.hash)
+}
+
+fn recover_cached_update(
+    dir: &Path,
+    current: &semver::Version,
+    dev_channel: bool,
+    releases: &[ReleaseEntry],
+) -> Option<DownloadedUpdate> {
+    let mut candidates: Vec<_> = releases
+        .iter()
+        .filter_map(|release| {
+            let version = eligible_version(release, current, dev_channel)?;
+            release_installer(dir, release, version).map(|(update, _)| update)
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.version.cmp(&a.version));
+    candidates.into_iter().find(cached_installer_matches)
+}
+
 #[tauri::command]
-pub async fn check_launcher_update(channel: Option<String>) -> Result<LauncherUpdateInfo, String> {
+pub async fn check_launcher_update(
+    app: AppHandle,
+    channel: Option<String>,
+) -> Result<LauncherUpdateInfo, String> {
     let current = current_version()?;
     let current_raw = env!("CARGO_PKG_VERSION");
     let dev_channel = parse_channel(channel.as_deref(), &current)?;
-    let channel = if dev_channel { "dev" } else { "stable" }.to_string();
-    if let Some(update) = DOWNLOADED_UPDATE.lock().await.as_ref() {
-        if dev_channel || update.version.pre.is_empty() {
-            return Ok(LauncherUpdateInfo {
-                current: current_raw.to_string(),
-                channel,
-                up_to_date: false,
-                latest: Some(update.version.to_string()),
-                url: Some(update.url.clone()),
-                published_at: update.published_at.clone(),
-                has_installer: true,
-                ready_to_restart: true,
-            });
-        }
+    let channel = if dev_channel { "dev" } else { "stable" };
+    if let Some(info) = DOWNLOADED_UPDATE
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|update| update.update_info(channel, dev_channel))
+    {
+        return Ok(info);
     }
     let releases = fetch_releases().await?;
     crate::log_debug!("GitHub Releases API 解析出 {} 条发布记录", releases.len());
 
     let latest = pick_latest(&current, dev_channel, &releases);
-    match latest {
-        Some(r) => crate::log_info!(
-            "发现新版本 {}（当前 {current_raw}，{dev} 渠道）",
-            r.tag_name,
-            dev = if dev_channel { "dev" } else { "release" }
-        ),
-        None => crate::log_info!("启动器已是最新（{current_raw}）"),
+    if let Some(release) = latest {
+        crate::log_info!(
+            "发现新版本 {}（当前 {current_raw}，{channel} 渠道）",
+            release.tag_name
+        );
+    } else {
+        crate::log_info!("启动器已是最新（{current_raw}）");
     }
-    Ok(LauncherUpdateInfo {
+    let mut info = LauncherUpdateInfo {
         current: current_raw.to_string(),
-        channel,
+        channel: channel.to_string(),
         up_to_date: latest.is_none(),
         latest: latest.map(|r| r.tag_name.trim_start_matches('v').to_string()),
         url: latest.map(|r| r.html_url.clone()),
         published_at: latest.and_then(|r| r.published_at.clone()),
         has_installer: latest
             .and_then(|r| mac_installer(r, std::env::consts::ARCH))
-            .is_some()
-            && can_update_in_place().await,
+            .is_some(),
         ready_to_restart: false,
-    })
+    };
+    if latest.is_none() {
+        return Ok(info);
+    }
+    let cache_dir = installer_cache_dir(&app).ok().filter(|dir| dir.is_dir());
+    let can_install = (info.has_installer || cache_dir.is_some()) && can_update_in_place().await;
+    info.has_installer &= can_install;
+    if let Some(dir) = cache_dir.filter(|_| can_install) {
+        let mut downloaded = DOWNLOADED_UPDATE.lock().await;
+        if let Some(update) = downloaded.as_ref() {
+            return Ok(update.update_info(channel, dev_channel).unwrap_or(info));
+        }
+        let allow_prerelease = dev_channel && !current.pre.is_empty();
+        if let Some(update) = tauri::async_runtime::spawn_blocking(move || {
+            recover_cached_update(&dir, &current, allow_prerelease, &releases)
+        })
+        .await
+        .map_err(|e| format!("校验已下载的安装包失败：{e}"))?
+        {
+            let ready = update.update_info(channel, dev_channel).unwrap_or(info);
+            *downloaded = Some(update);
+            return Ok(ready);
+        }
+    }
+    Ok(info)
 }
 
 #[tauri::command]
@@ -204,25 +309,21 @@ pub async fn download_launcher_update(
     let releases = fetch_releases().await?;
     let release = releases
         .iter()
-        .find(|r| !r.draft && parse_tag(&r.tag_name).as_ref() == Some(&version))
+        .find(|r| eligible_version(r, &current, !current.pre.is_empty()).as_ref() == Some(&version))
         .ok_or("找不到该版本，请重新检查更新")?;
-    let (asset, hash) = mac_installer(release, std::env::consts::ARCH)
-        .ok_or("该版本没有适用于本机且可校验的安装包")?;
+    let dir = installer_cache_dir(&app)?;
+    let (update, asset) =
+        release_installer(&dir, release, version).ok_or("该版本没有适用于本机且可校验的安装包")?;
     let url = format!(
         "https://github.com/tttnny/dsh-launcher/releases/download/{}/{}",
         release.tag_name, asset.name
     );
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("launcher-update");
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| format!("创建下载目录失败: {e}"))?;
-    let path = dir.join(&asset.name);
+    let path = update.path.clone();
     let partial = dir.join(format!("{}.part", uuid::Uuid::new_v4()));
-    let result = download_installer(&url, asset.size, hash, &partial, &on_progress).await;
+    let result = download_installer(&url, update.size, &update.hash, &partial, &on_progress).await;
     if let Err(error) = result {
         let _ = tokio::fs::remove_file(&partial).await;
         return Err(error);
@@ -231,14 +332,7 @@ pub async fn download_launcher_update(
         let _ = tokio::fs::remove_file(&partial).await;
         return Err(format!("保存安装包失败: {error}"));
     }
-    if let Some(previous) = downloaded.replace(DownloadedUpdate {
-        path: path.clone(),
-        version,
-        url: release.html_url.clone(),
-        published_at: release.published_at.clone(),
-        size: asset.size,
-        hash: hash.to_string(),
-    }) {
+    if let Some(previous) = downloaded.replace(update) {
         if previous.path != path {
             let _ = tokio::fs::remove_file(previous.path).await;
         }
@@ -621,6 +715,7 @@ mod tests {
             html_url: format!("https://example.com/releases/tag/{tag}"),
             published_at: None,
             draft: false,
+            prerelease: false,
             assets: Vec::new(),
         }
     }
@@ -629,24 +724,39 @@ mod tests {
         found.map(|r| r.tag_name.clone())
     }
 
-    #[tokio::test]
-    async fn checking_returns_downloaded_update_without_fetching_releases() {
-        let version = semver::Version::parse("9999.0.0").unwrap();
-        let url = "https://example.com/releases/tag/v9999.0.0".to_string();
-        *DOWNLOADED_UPDATE.lock().await = Some(DownloadedUpdate {
-            path: "fixture.dmg".into(),
-            version: version.clone(),
-            url: url.clone(),
-            published_at: None,
-            size: 1,
-            hash: String::new(),
+    #[test]
+    fn recovery_requires_a_cached_installer_matching_the_current_feed() {
+        let dir = crate::test_scratch_path("cached-update");
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = semver::Version::parse("1.0.0").unwrap();
+        let mut cached = release("v2.0.0");
+        let bytes = b"synthetic installer bytes";
+        let name = "dsh-launcher_2.0.0_universal.dmg";
+        let path = dir.join(name);
+        cached.assets.push(ReleaseAsset {
+            name: name.into(),
+            size: bytes.len() as u64,
+            label: Some(SIGNED_INSTALLER_LABEL.into()),
+            digest: Some(format!("sha256:{:x}", Sha256::digest(bytes))),
         });
-        let result = check_launcher_update(None).await;
-        *DOWNLOADED_UPDATE.lock().await = None;
-        let info = result.unwrap();
+        let mut releases = [cached, release("v3.0.0")];
+        std::fs::write(dir.join("download.part"), bytes).unwrap();
+        assert!(recover_cached_update(&dir, &current, false, &releases).is_none());
+        std::fs::write(&path, vec![b'?'; bytes.len()]).unwrap();
+        assert!(recover_cached_update(&dir, &current, false, &releases).is_none());
+        std::fs::write(&path, bytes).unwrap();
+        let recovered = recover_cached_update(&dir, &current, false, &releases).unwrap();
+        let info = recovered.update_info("stable", false).unwrap();
         assert!(info.ready_to_restart);
-        assert_eq!(info.latest, Some(version.to_string()));
-        assert_eq!(info.url, Some(url));
+        assert_eq!(info.latest.as_deref(), Some("2.0.0"));
+
+        releases[0].prerelease = true;
+        assert!(recover_cached_update(&dir, &current, false, &releases).is_none());
+        let recovered = recover_cached_update(&dir, &current, true, &releases).unwrap();
+        assert!(recovered.update_info("stable", false).is_none());
+        releases[0].assets[0].label = None;
+        assert!(recover_cached_update(&dir, &current, true, &releases).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -687,6 +797,35 @@ mod tests {
         let current = semver::Version::parse("0.1.9").unwrap();
         let releases = vec![release("v0.2.0-dev.7"), release("v0.1.9")];
         assert_eq!(tag_of(pick_latest(&current, false, &releases)), None);
+    }
+
+    #[test]
+    fn stable_channel_ignores_github_prereleases_with_stable_version_numbers() {
+        let current = semver::Version::parse("1.0.0").unwrap();
+        let releases = parse_releases_json(
+            br#"[
+              {
+                "tag_name": "v2.0.0",
+                "html_url": "https://example.com/releases/tag/v2.0.0",
+                "prerelease": true
+              },
+              {
+                "tag_name": "v1.1.0",
+                "html_url": "https://example.com/releases/tag/v1.1.0",
+                "prerelease": false
+              }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_latest(&current, false, &releases).unwrap().tag_name,
+            "v1.1.0"
+        );
+        assert_eq!(
+            pick_latest(&current, true, &releases).unwrap().tag_name,
+            "v2.0.0"
+        );
+        assert!(eligible_version(&releases[0], &current, false).is_none());
     }
 
     #[test]

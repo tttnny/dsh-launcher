@@ -4,11 +4,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import { api } from '@/api'
 import { LOCAL_HOST_ID } from '@/api/types'
-import type { DshInstance, DoctorReport, InstanceLocation } from '@/api/types'
+import type { DshInstance, DoctorReport } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
 import { useAction } from '@/composables/useAction'
 import { useCopy } from '@/composables/useCopy'
-import { useProfiles } from '@/composables/useProfiles'
+import { preferredProfile, useProfiles } from '@/composables/useProfiles'
 import DlIcon from '@/components/DlIcon.vue'
 import InstanceAvatar from '@/components/InstanceAvatar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
@@ -19,8 +19,9 @@ import PluginPanel from '@/components/PluginPanel.vue'
 const route = useRoute()
 const router = useRouter()
 const store = useLauncherStore()
-const { copy } = useCopy()
-const { loadForHome, forgetInstance } = useProfiles()
+const { copy, copyInstanceAddress } = useCopy()
+const { loadForHome, profilesByHome, profilesError, loadingByHome } =
+  useProfiles()
 
 const id = computed(() => String(route.params.id ?? ''))
 const inst = computed(() => store.instanceById(id.value))
@@ -48,33 +49,28 @@ const statusTitle = computed(() =>
     : '',
 )
 
-const homeProfiles = ref<string[]>([])
-const homeProfilesError = ref('')
-
-async function loadHomeProfiles(homeId: string) {
-  if (!homeId) return
-  const list = await loadForHome(homeId)
-  if (list) {
-    homeProfiles.value = list
-    homeProfilesError.value = ''
-  } else {
-    homeProfilesError.value = '读不到这个数据目录的配置'
-  }
-}
+const homeProfilesError = computed(
+  () => profilesError[inst.value?.home_id ?? ''] ?? '',
+)
 
 watch(
   () => inst.value?.home_id,
-  (h) => {
-    if (h) void loadHomeProfiles(h)
+  (homeId) => {
+    if (homeId) void loadForHome(homeId, true)
   },
   { immediate: true },
 )
 
+const runtimeProfile = computed(() =>
+  status.value.state === 'running' || status.value.state === 'starting'
+    ? status.value.profile
+    : null,
+)
 const activeProfile = computed(
   () =>
-    status.value.profile ??
-    inst.value?.last_profile ??
+    runtimeProfile.value ??
     inst.value?.default_profile ??
+    inst.value?.last_profile ??
     '',
 )
 
@@ -112,25 +108,38 @@ const dirAction = useAction(() => api.openInstanceDirectory(id.value), {
   success: () => '已在访达中打开数据目录',
 })
 
-const remoteLocation = ref<InstanceLocation | null>(null)
-async function ensureRemoteLocation(): Promise<InstanceLocation> {
-  if (!remoteLocation.value)
-    remoteLocation.value = await api.instanceRemoteLocation(id.value)
-  return remoteLocation.value
+const bindingKey = computed(() =>
+  JSON.stringify([
+    inst.value?.id,
+    inst.value?.home_id,
+    inst.value?.version_id,
+    host.value?.id,
+    host.value?.ssh_target,
+    homePath.value,
+  ]),
+)
+
+async function readRemoteLocation() {
+  const binding = bindingKey.value
+  const location = await api.instanceRemoteLocation(id.value)
+  if (bindingKey.value !== binding)
+    throw new Error('实例绑定已更改，请重新复制')
+  return location
 }
 const copyRemotePathAction = useAction(async () => {
-  const loc = await ensureRemoteLocation()
+  const loc = await readRemoteLocation()
   await copy(loc.path, '远端路径已复制')
   return loc.path
 })
 const copyRemoteCommandAction = useAction(async () => {
-  const loc = await ensureRemoteLocation()
+  const loc = await readRemoteLocation()
   await copy(loc.command, '远端命令已复制')
   return loc.command
 })
 
-function copyUrl() {
-  if (status.value.url) void copy(status.value.url, '地址已复制')
+async function copyUrl() {
+  const instanceId = id.value
+  await copyInstanceAddress(instanceId, () => instanceId === id.value)
 }
 
 function retryStatus() {
@@ -146,7 +155,8 @@ const pickerProfiles = ref<string[]>([])
 
 const startAction = useAction(
   async (profile: string) => {
-    await api.startInstance(id.value, profile)
+    const instanceId = id.value
+    await api.startInstance(instanceId, profile)
     return profile
   },
   { success: () => '实例已启动' },
@@ -155,9 +165,9 @@ const startAction = useAction(
 async function requestStart() {
   const i = inst.value
   if (!i) return
-  const list = homeProfiles.value.length
-    ? homeProfiles.value
-    : await loadForHome(i.home_id)
+  const binding = bindingKey.value
+  const list = await loadForHome(i.home_id, true)
+  if (binding !== bindingKey.value) return
   if (!list) {
     Message.error('读不到这个数据目录的配置，无法选择启动用的 Profile')
     return
@@ -166,18 +176,9 @@ async function requestStart() {
     Message.error('这个数据目录还没有 Profile，先在「数据」页创建配置')
     return
   }
-  const preferred =
-    (i.last_profile && list.includes(i.last_profile) && i.last_profile) ||
-    (i.default_profile &&
-      list.includes(i.default_profile) &&
-      i.default_profile) ||
-    ''
+  const preferred = preferredProfile(inst.value ?? i, list)
   if (preferred) {
     await startAction.run(preferred)
-    return
-  }
-  if (list.length === 1) {
-    await startAction.run(list[0])
     return
   }
   pickerProfiles.value = list
@@ -210,9 +211,9 @@ const form = reactive<{
 })
 
 const baseline = ref('')
-const formProfiles = ref<string[]>([])
-const formProfilesError = ref('')
-const formProfilesLoading = ref(false)
+const formProfiles = computed(() => profilesByHome[form.homeId] ?? [])
+const formProfilesError = computed(() => profilesError[form.homeId] ?? '')
+const formProfilesLoading = computed(() => !!loadingByHome[form.homeId])
 
 const hostVersions = computed(() => {
   const hid = inst.value?.host_id ?? LOCAL_HOST_ID
@@ -223,23 +224,6 @@ const hostHomes = computed(() => {
   return store.homesByHost[hid] ?? []
 })
 
-async function loadFormProfiles(homeId: string) {
-  if (!homeId) {
-    formProfiles.value = []
-    return
-  }
-  formProfilesLoading.value = true
-  const list = await loadForHome(homeId)
-  formProfilesLoading.value = false
-  if (list) {
-    formProfiles.value = list
-    formProfilesError.value = ''
-  } else {
-    formProfiles.value = []
-    formProfilesError.value = '读不到这个数据目录的配置'
-  }
-}
-
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 function envKeyError(row: EnvRow): string | null {
@@ -247,6 +231,8 @@ function envKeyError(row: EnvRow): string | null {
   if (!key) return null
   if (key === 'DSH_HOME') return 'DSH_HOME 由启动器管理，不可覆写'
   if (!ENV_KEY_RE.test(key)) return '变量名需匹配 [A-Za-z_][A-Za-z0-9_]*'
+  if (form.envRows.some((other) => other !== row && other.key.trim() === key))
+    return '变量名重复'
   return null
 }
 
@@ -280,7 +266,6 @@ const dirty = computed(() => snapshot() !== baseline.value)
 
 function onFormHomePicked() {
   form.defaultProfile = undefined
-  void loadFormProfiles(form.homeId)
 }
 
 function resetForm() {
@@ -296,7 +281,6 @@ function resetForm() {
     value,
   }))
   baseline.value = snapshot()
-  void loadFormProfiles(form.homeId)
 }
 
 watch(
@@ -310,7 +294,7 @@ watch(
 watch(
   () => form.homeId,
   (h) => {
-    if (h) void loadFormProfiles(h)
+    if (h) void loadForHome(h)
   },
 )
 
@@ -328,7 +312,7 @@ const saveAction = useAction(
     if (!i) return undefined
     const name = form.name.trim()
     if (!name) throw new Error('实例名称不能为空')
-    if (!envValid.value) throw new Error('环境变量名不合法，请检查后再保存')
+    if (!envValid.value) throw new Error('请修正环境变量后再保存')
     const port = parsePort(form.portText)
     if (port === 'invalid')
       throw new Error('端口需在 1–65535 之间，留空表示自动分配')
@@ -350,8 +334,10 @@ const saveAction = useAction(
 
 async function save() {
   if (!dirty.value) return
+  const instanceId = id.value
+  const sent = snapshot()
   const updated = await saveAction.run()
-  if (updated) baseline.value = snapshot()
+  if (updated && id.value === instanceId) baseline.value = sent
 }
 
 function restore() {
@@ -414,26 +400,53 @@ const report = ref<DoctorReport | null>(null)
 const diagLoading = ref(false)
 const diagError = ref('')
 
+const diagnosticKey = computed(() =>
+  JSON.stringify([
+    bindingKey.value,
+    isRemote.value,
+    activeProfile.value,
+    JSON.stringify(inst.value?.env_overrides),
+    inst.value?.port,
+  ]),
+)
+let diagnosticRequest = 0
+
 async function runDiagnostics() {
   const i = inst.value
-  if (!i) return
-  const profile = activeProfile.value || homeProfiles.value[0] || ''
-  if (!profile) {
-    diagError.value = '这个实例还没有可用的 Profile，先在「数据」页创建配置'
-    report.value = null
-    return
-  }
+  if (!i || isRemote.value) return
+  const request = ++diagnosticRequest
+  const key = diagnosticKey.value
+  const current = () =>
+    request === diagnosticRequest && key === diagnosticKey.value
+  report.value = null
   diagLoading.value = true
   diagError.value = ''
   try {
-    report.value = await api.checkInstanceHealth(i.id, profile)
+    const profiles = await loadForHome(i.home_id)
+    if (!current()) return
+    if (!profiles)
+      throw new Error(profilesError[i.home_id] ?? '读不到这个数据目录的配置')
+    const profile =
+      runtimeProfile.value || preferredProfile(i, profiles) || profiles[0]
+    if (!profile)
+      throw new Error('这个实例还没有可用的 Profile，先在「数据」页创建配置')
+    const result = await api.checkInstanceHealth(i.id, profile)
+    if (current()) report.value = result
   } catch (e) {
-    diagError.value = String(e)
-    report.value = null
+    if (current()) diagError.value = String(e)
   } finally {
-    diagLoading.value = false
+    if (current()) diagLoading.value = false
   }
 }
+
+watch(diagnosticKey, () => {
+  diagnosticRequest += 1
+  report.value = null
+  diagError.value = ''
+  diagLoading.value = false
+  pickerVisible.value = false
+  if (tab.value === 'diagnostics') void runDiagnostics()
+})
 
 watch(tab, (t) => {
   if (
@@ -447,7 +460,6 @@ watch(tab, (t) => {
 
 const deleteAction = useAction(async () => {
   await api.deleteInstance(id.value, inst.value?.host_id)
-  forgetInstance(id.value)
   await store.refreshInstances()
   return true
 })
@@ -481,7 +493,12 @@ function confirmDelete() {
             返回实例列表
           </button>
           <div class="detail-id">
-            <InstanceAvatar :id="inst.id" :icon="inst.icon" :size="46" />
+            <InstanceAvatar
+              :id="inst.id"
+              :home-id="inst.home_id"
+              :icon="inst.icon"
+              :size="46"
+            />
             <div class="detail-id-text">
               <div class="detail-name-row">
                 <h1 class="page-title">{{ inst.name }}</h1>
@@ -795,7 +812,12 @@ function confirmDelete() {
               <span class="field-hint">填图片文件路径或 https 网址</span>
             </div>
             <div class="field-value icon-field">
-              <InstanceAvatar :id="inst.id" :icon="inst.icon" :size="30" />
+              <InstanceAvatar
+                :id="inst.id"
+                :home-id="inst.home_id"
+                :icon="inst.icon"
+                :size="30"
+              />
               <input
                 v-model="iconSource"
                 class="input input--mono icon-input"
@@ -979,14 +1001,14 @@ function confirmDelete() {
       </div>
 
       <div v-else-if="tab === 'plugins'" class="detail-body">
-        <PluginPanel :instance="inst" />
+        <PluginPanel :key="bindingKey" :instance="inst" />
       </div>
 
       <div v-else class="detail-body">
         <div class="section-head">
           <span class="section-title">依赖自检</span>
           <span class="section-hint">检查这个实例当前配置的依赖是否完整</span>
-          <div class="section-actions">
+          <div v-if="!isRemote" class="section-actions">
             <button
               class="btn btn--quiet btn--sm"
               :disabled="diagLoading"
@@ -998,7 +1020,10 @@ function confirmDelete() {
           </div>
         </div>
 
-        <div v-if="diagLoading" class="surface surface--pad muted">
+        <div v-if="isRemote" class="surface surface--pad muted">
+          远程实例未执行依赖自检。
+        </div>
+        <div v-else-if="diagLoading" class="surface surface--pad muted">
           正在检查…
         </div>
         <div v-else-if="diagError" class="notice notice--danger">

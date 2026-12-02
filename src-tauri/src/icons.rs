@@ -1,14 +1,69 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::config::Host;
 use crate::AppState;
 use tauri::State;
+use tokio::io::AsyncReadExt;
 
 const ICON_MAX_BYTES: usize = 16 * 1024 * 1024;
+const ICON_TOO_LARGE: &str = "图标文件过大（超过 16 MiB）";
 const ICON_SIZE: u32 = 256;
 
-pub(crate) fn local_icon_path(home: &Path, instance_id: &str) -> PathBuf {
-    home.join("icons").join(format!("{instance_id}.png"))
+pub(crate) fn is_file_icon(icon: &str) -> bool {
+    icon == "local"
+        || icon
+            .strip_prefix("local:")
+            .is_some_and(|revision| uuid::Uuid::parse_str(revision).is_ok())
+}
+
+pub(crate) fn local_icon_path(home: &Path, instance_id: &str, icon: &str) -> Option<PathBuf> {
+    let filename = if icon == "local" {
+        format!("{instance_id}.png")
+    } else {
+        let revision = uuid::Uuid::parse_str(icon.strip_prefix("local:")?).ok()?;
+        format!("{instance_id}-{}.png", revision.simple())
+    };
+    Some(home.join("icons").join(filename))
+}
+
+fn new_file_icon() -> String {
+    format!("local:{}", uuid::Uuid::new_v4().simple())
+}
+
+pub(crate) async fn copy_icon_to_home(
+    state: &AppState,
+    host: &Host,
+    source: &Path,
+    new_home: &Path,
+    instance_id: &str,
+) -> Result<(String, PathBuf), String> {
+    let marker = new_file_icon();
+    let dest = local_icon_path(new_home, instance_id, &marker).expect("valid icon revision");
+    if host.builtin {
+        let bytes = read_local_icon(source).await?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建图标目录失败: {e}"))?;
+        }
+        let mut file =
+            std::fs::File::create_new(&dest).map_err(|e| format!("创建图标副本失败: {e}"))?;
+        if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("写入图标副本失败: {err}"));
+        }
+    } else {
+        let remote = crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
+        crate::remote::copy_icon_file(
+            &*state.host_transport,
+            &remote,
+            &source.to_string_lossy(),
+            &dest.to_string_lossy(),
+        )
+        .await
+        .map_err(|e| format!("在「{}」复制图标失败：{e}", host.display_name))?;
+    }
+    Ok((marker, dest))
 }
 
 pub(crate) fn crop_square_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -42,14 +97,22 @@ async fn fetch_icon(url: &str) -> Result<Vec<u8>, String> {
     if !resp.status().is_success() {
         return Err(format!("下载图标失败 {url}: HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    crate::bounded_http::read_body(resp, ICON_MAX_BYTES, ICON_TOO_LARGE).await
+}
+
+async fn read_local_icon(path: &Path) -> Result<Vec<u8>, String> {
+    let file = tokio::fs::File::open(path)
         .await
-        .map_err(|e| format!("读取图标失败: {e}"))?;
+        .map_err(|e| format!("读取图标文件失败 {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(ICON_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("读取图标文件失败 {}: {e}", path.display()))?;
     if bytes.len() > ICON_MAX_BYTES {
-        return Err("图标文件过大（超过 16 MiB）".to_string());
+        return Err(ICON_TOO_LARGE.into());
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn ensure_decodable(bytes: &[u8]) -> Result<(), String> {
@@ -58,7 +121,10 @@ fn ensure_decodable(bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("不是有效的图像文件: {e}"))
 }
 
-fn instance_scope(state: &AppState, instance_id: &str) -> Result<(Host, PathBuf), String> {
+fn instance_scope(
+    state: &AppState,
+    instance_id: &str,
+) -> Result<(Host, PathBuf, Option<String>), String> {
     let cfg = state.config.lock().unwrap();
     let inst = cfg
         .instances
@@ -68,10 +134,10 @@ fn instance_scope(state: &AppState, instance_id: &str) -> Result<(Host, PathBuf)
     let home = cfg
         .homes
         .iter()
-        .find(|h| h.id == inst.home_id)
+        .find(|h| h.id == inst.home_id && h.host_id == inst.host_id)
         .ok_or_else(|| "DSH_HOME 不存在".to_string())?;
     let host = crate::config::resolve_host(&cfg, Some(&home.host_id))?.clone();
-    Ok((host, home.path.clone()))
+    Ok((host, home.path.clone(), inst.icon.clone()))
 }
 
 fn png_data_url(bytes: &[u8]) -> String {
@@ -133,49 +199,71 @@ pub(crate) async fn set_instance_icon_for(
     if source.is_empty() {
         return Err("图标来源不能为空".to_string());
     }
-    let (host, home) = instance_scope(state, instance_id)?;
+    let _lifecycle = crate::process::lock_lifecycle(state).await?;
+    let (host, home, previous) = instance_scope(state, instance_id)?;
 
     let icon = if source.starts_with("https://") || source.starts_with("http://") {
         ensure_decodable(&fetch_icon(&source).await?)?;
         source
     } else {
         let src = PathBuf::from(&source);
-        let bytes =
-            std::fs::read(&src).map_err(|e| format!("读取图标文件失败 {}: {e}", src.display()))?;
-        if bytes.len() > ICON_MAX_BYTES {
-            return Err("图标文件过大（超过 16 MiB）".to_string());
-        }
+        let bytes = read_local_icon(&src).await?;
         let png = crop_square_png(&bytes)?;
-        let dest = local_icon_path(&home, instance_id);
-        if host.builtin {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("创建图标目录失败: {e}"))?;
-            }
-            std::fs::write(&dest, png).map_err(|e| format!("写入图标失败: {e}"))?;
-        } else {
-            let remote =
-                crate::ssh::RemoteHost::of(&host, &state.data_dir).map_err(|e| e.message)?;
-            state
-                .host_transport
-                .write_file(&remote, &dest.to_string_lossy(), png)
-                .await
-                .map_err(|e| format!("把图标上传到「{}」失败：{e}", host.display_name))?;
+        let icon = new_file_icon();
+        let dest = local_icon_path(&home, instance_id, &icon).expect("valid icon revision");
+        if let Err(err) = write_icon_file(state, &host, &dest, png).await {
+            remove_icon_file(state, &host, &dest).await;
+            return Err(err);
         }
-        "local".to_string()
+        icon
     };
 
+    if let Err(err) = save_icon(state, instance_id, Some(icon.clone())) {
+        if let Some(path) = local_icon_path(&home, instance_id, &icon) {
+            remove_icon_file(state, &host, &path).await;
+        }
+        return Err(err);
+    }
+    forget_icon(instance_id);
+    if let Some(path) = previous
+        .as_deref()
+        .and_then(|icon| local_icon_path(&home, instance_id, icon))
     {
-        let mut cfg = state.config.lock().unwrap();
+        remove_icon_file(state, &host, &path).await;
+    }
+    Ok(())
+}
+
+async fn write_icon_file(
+    state: &AppState,
+    host: &Host,
+    dest: &Path,
+    png: Vec<u8>,
+) -> Result<(), String> {
+    if host.builtin {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建图标目录失败: {e}"))?;
+        }
+        return std::fs::write(dest, png).map_err(|e| format!("写入图标失败: {e}"));
+    }
+    let remote = crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
+    state
+        .host_transport
+        .write_file(&remote, &dest.to_string_lossy(), png)
+        .await
+        .map_err(|e| format!("把图标上传到「{}」失败：{e}", host.display_name))
+}
+
+fn save_icon(state: &AppState, instance_id: &str, icon: Option<String>) -> Result<(), String> {
+    crate::commands::commit_config(state, |cfg| {
         let inst = cfg
             .instances
             .iter_mut()
             .find(|i| i.id == instance_id)
             .ok_or_else(|| "实例不存在".to_string())?;
-        inst.icon = Some(icon);
-        crate::commands::save_state(state, &cfg)?;
-    }
-    forget_icon(instance_id);
-    Ok(())
+        inst.icon = icon;
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -190,38 +278,26 @@ pub(crate) async fn clear_instance_icon_for(
     state: &AppState,
     instance_id: &str,
 ) -> Result<(), String> {
-    let (host, home) = instance_scope(state, instance_id)?;
-    let was_local = {
-        let mut cfg = state.config.lock().unwrap();
-        let inst = cfg
-            .instances
-            .iter_mut()
-            .find(|i| i.id == instance_id)
-            .ok_or_else(|| "实例不存在".to_string())?;
-        let was_local = inst.icon.as_deref() == Some("local");
-        inst.icon = None;
-        crate::commands::save_state(state, &cfg)?;
-        was_local
-    };
+    let _lifecycle = crate::process::lock_lifecycle(state).await?;
+    let (host, home, previous) = instance_scope(state, instance_id)?;
+    save_icon(state, instance_id, None)?;
     forget_icon(instance_id);
-    if was_local {
-        remove_icon_file(state, &host, &home, instance_id).await;
+    if let Some(path) = previous
+        .as_deref()
+        .and_then(|icon| local_icon_path(&home, instance_id, icon))
+    {
+        remove_icon_file(state, &host, &path).await;
     }
     Ok(())
 }
 
-pub(crate) async fn remove_icon_file(
-    state: &AppState,
-    host: &Host,
-    home: &Path,
-    instance_id: &str,
-) {
-    let dest = local_icon_path(home, instance_id);
+pub(crate) async fn remove_icon_file(state: &AppState, host: &Host, dest: &Path) {
     if host.builtin {
-        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(dest);
     } else if let Ok(remote) = crate::ssh::RemoteHost::of(host, &state.data_dir) {
-        let _ = crate::remote::remove_dir(&*state.host_transport, &remote, &dest.to_string_lossy())
-            .await;
+        let _ =
+            crate::remote::remove_file(&*state.host_transport, &remote, &dest.to_string_lossy())
+                .await;
     }
 }
 
@@ -237,38 +313,29 @@ pub(crate) async fn read_instance_icon_for(
     state: &AppState,
     instance_id: &str,
 ) -> Result<Option<String>, String> {
-    let (host, home) = instance_scope(state, instance_id)?;
-    let icon = {
-        let cfg = state.config.lock().unwrap();
-        cfg.instances
-            .iter()
-            .find(|i| i.id == instance_id)
-            .and_then(|i| i.icon.clone())
+    let (host, home, icon) = instance_scope(state, instance_id)?;
+    let Some(icon) = icon else {
+        return Ok(None);
     };
-    match icon.as_deref() {
-        None => Ok(None),
-        Some("local") => {
-            let dest = local_icon_path(&home, instance_id);
-            if host.builtin {
-                let bytes = std::fs::read(&dest).map_err(|e| format!("读取图标失败: {e}"))?;
-                return Ok(Some(png_data_url(&bytes)));
-            }
-            if let Some(cached) = cached_icon(instance_id, "local") {
-                return Ok(cached);
-            }
-            let remote =
-                crate::ssh::RemoteHost::of(&host, &state.data_dir).map_err(|e| e.message)?;
-            let bytes = state
-                .host_transport
-                .read_file(&remote, &dest.to_string_lossy())
-                .await
-                .map_err(|e| format!("读取「{}」上的图标失败：{e}", host.display_name))?;
-            let data = Some(png_data_url(&bytes));
-            remember_icon(instance_id, "local", data.clone());
-            Ok(data)
-        }
-        Some(url) => Ok(Some(url.to_string())),
+    let Some(dest) = local_icon_path(&home, instance_id, &icon) else {
+        return Ok(Some(icon));
+    };
+    if host.builtin {
+        let bytes = read_local_icon(&dest).await?;
+        return Ok(Some(png_data_url(&bytes)));
     }
+    if let Some(cached) = cached_icon(instance_id, &icon) {
+        return Ok(cached);
+    }
+    let remote = crate::ssh::RemoteHost::of(&host, &state.data_dir).map_err(|e| e.message)?;
+    let bytes = state
+        .host_transport
+        .read_file(&remote, &dest.to_string_lossy())
+        .await
+        .map_err(|e| format!("读取「{}」上的图标失败：{e}", host.display_name))?;
+    let data = Some(png_data_url(&bytes));
+    remember_icon(instance_id, &icon, data.clone());
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -295,7 +362,7 @@ mod tests {
     struct ScratchDir(std::path::PathBuf);
     impl ScratchDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4()));
+            let dir = crate::test_scratch_path(tag);
             std::fs::create_dir_all(&dir).unwrap();
             ScratchDir(dir)
         }
@@ -366,6 +433,7 @@ mod tests {
                 ..Default::default()
             }),
             running: tokio::sync::Mutex::new(Default::default()),
+            lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(Default::default()),
             host_transport: transport,
             host_statuses: std::sync::Mutex::new(Default::default()),
@@ -399,18 +467,19 @@ mod tests {
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
+        let icon = state.config.lock().unwrap().instances[0]
+            .icon
+            .clone()
+            .unwrap();
+        let path = local_icon_path(Path::new("/home/demo/.dsh"), "i-icon-upload", &icon).unwrap();
         match &calls[0] {
-            FakeCall::WriteFile(path, bytes) => {
-                assert_eq!(path, "/home/demo/.dsh/icons/i-icon-upload.png");
+            FakeCall::WriteFile(written_path, bytes) => {
+                assert_eq!(Path::new(written_path), path);
                 let written = image::load_from_memory(bytes).unwrap();
                 assert_eq!(written.width(), written.height(), "上传的是裁成方形的 PNG");
             }
             other => panic!("图标要走写文件那次调用：{other:?}"),
         }
-        assert_eq!(
-            state.config.lock().unwrap().instances[0].icon.as_deref(),
-            Some("local")
-        );
     }
 
     #[test]
@@ -423,6 +492,9 @@ mod tests {
             .answering(FakeAnswer::Done)
             .answering(FakeAnswer::Bytes(png.clone()))
             .answering(FakeAnswer::Done)
+            .answering(FakeAnswer::stdout(crate::remote::testing::marked(
+                r#"{"ok":true}"#,
+            )))
             .answering(FakeAnswer::Bytes(png));
         let state = state_with(
             &data,
@@ -493,7 +565,13 @@ mod tests {
         ))
         .unwrap();
 
-        assert!(local_icon_path(&home, "i-icon-local").is_file());
+        let icon = state.config.lock().unwrap().instances[0]
+            .icon
+            .clone()
+            .unwrap();
+        assert!(local_icon_path(&home, "i-icon-local", &icon)
+            .unwrap()
+            .is_file());
         let read = block_on(read_instance_icon_for(&state, "i-icon-local"))
             .unwrap()
             .unwrap();
@@ -503,5 +581,71 @@ mod tests {
             "本机的图标不过 ssh：{:?}",
             fake.calls()
         );
+    }
+
+    #[test]
+    fn an_oversized_selection_is_rejected_without_changing_the_icon() {
+        use crate::remote::testing::FakeTransport;
+
+        let data = ScratchDir::new("oversized-icon");
+        let home = data.path().join("home");
+        let state = state_with(
+            &data,
+            FakeTransport::new(),
+            Host::local(),
+            home.clone(),
+            "demo",
+        );
+        let source = data.path().join("picked.png");
+        std::fs::File::create(&source)
+            .unwrap()
+            .set_len(ICON_MAX_BYTES as u64 + 1)
+            .unwrap();
+
+        let result = block_on(set_instance_icon_for(
+            &state,
+            "demo",
+            source.to_str().unwrap(),
+        ));
+        assert_eq!(result.unwrap_err(), ICON_TOO_LARGE);
+        assert!(state.config.lock().unwrap().instances[0].icon.is_none());
+        assert!(!home.join("icons").exists());
+    }
+
+    #[test]
+    fn a_failed_icon_save_keeps_the_previous_image_and_discards_the_new_file() {
+        let data = ScratchDir::new("icon-rollback");
+        let home = data.path().join("home");
+        let state = state_with(
+            &data,
+            crate::remote::testing::idle(),
+            Host::local(),
+            home.clone(),
+            "demo",
+        );
+        let old = local_icon_path(&home, "demo", "local").unwrap();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, rect_png()).unwrap();
+        save_icon(&state, "demo", Some("local".into())).unwrap();
+        let before = block_on(read_instance_icon_for(&state, "demo")).unwrap();
+        let source = data.path().join("picked.png");
+        std::fs::write(&source, rect_png()).unwrap();
+        std::fs::create_dir(state.config_path.with_extension("json.tmp")).unwrap();
+
+        assert!(block_on(set_instance_icon_for(
+            &state,
+            "demo",
+            source.to_str().unwrap()
+        ))
+        .is_err());
+        assert_eq!(
+            state.config.lock().unwrap().instances[0].icon.as_deref(),
+            Some("local")
+        );
+        assert_eq!(
+            block_on(read_instance_icon_for(&state, "demo")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_dir(old.parent().unwrap()).unwrap().count(), 1);
     }
 }

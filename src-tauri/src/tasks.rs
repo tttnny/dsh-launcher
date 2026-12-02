@@ -1,4 +1,4 @@
-use crate::config::{new_id, DshInstance, DshVersion, Host};
+use crate::config::{new_id, DshHome, DshInstance, DshVersion, Host};
 use crate::AppState;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -50,11 +50,19 @@ pub struct TaskInfo {
     pub instance_name: Option<String>,
     #[serde(skip)]
     pub reserved_home_path: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    install_worker_active: bool,
     pub logs: Vec<String>,
     #[serde(skip)]
     pub child: Option<Arc<Mutex<Option<tokio::process::Child>>>>,
     #[serde(skip)]
     pub remote: Option<RemoteRun>,
+}
+
+impl TaskInfo {
+    pub(crate) fn holds_install_slot(&self) -> bool {
+        self.kind == "install-version" && self.install_worker_active
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -113,8 +121,8 @@ pub async fn start_install_version_task(
     start_create_instance_task(app, state, v.clone(), v, None, true, host_id).await
 }
 
-async fn start_create_instance_task(
-    app: AppHandle,
+async fn start_create_instance_task<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     name: String,
     version: String,
@@ -133,20 +141,10 @@ async fn start_create_instance_task(
     if !valid_version_string(&version) {
         return Err(format!("版本号格式不合法: {version}"));
     }
-    let host = {
+    let _lifecycle = crate::process::lock_lifecycle(&state).await?;
+    let (host, reserved_home_path) = {
         let cfg = state.config.lock().unwrap();
-        crate::config::resolve_host(&cfg, host_id.as_deref())?.clone()
-    };
-
-    let reserved_home_path: Option<std::path::PathBuf> = if dedicated {
-        let path = host.dedicated_home_path(&state.data_dir, &name)?;
-        Some(path)
-    } else {
-        None
-    };
-
-    {
-        let cfg = state.config.lock().unwrap();
+        let host = crate::config::resolve_host(&cfg, host_id.as_deref())?.clone();
         if cfg
             .instances
             .iter()
@@ -154,14 +152,20 @@ async fn start_create_instance_task(
         {
             return Err("同名实例已存在".to_string());
         }
-        if !dedicated {
-            if let Some(hid) = &home_id {
-                if !cfg.homes.iter().any(|h| h.id == *hid) {
-                    return Err("DSH_HOME 不存在".to_string());
-                }
-            }
-        }
-    }
+        let home_path = match home_id.as_deref() {
+            Some(id) => Some(
+                cfg.homes
+                    .iter()
+                    .find(|home| home.id == id && home.host_id == host.id)
+                    .ok_or_else(|| "DSH_HOME 不存在".to_string())?
+                    .path
+                    .clone(),
+            ),
+            None if dedicated => Some(host.dedicated_home_path(&state.data_dir, &name)?),
+            None => None,
+        };
+        (host, home_path)
+    };
     let task_label = if name == version {
         format!("下载 DSH {version} 并创建实例")
     } else {
@@ -170,21 +174,21 @@ async fn start_create_instance_task(
 
     let task_id = {
         let mut tasks = state.tasks.lock().await;
-        for task in tasks.values() {
-            if task.state == TaskState::Running {
-                if task.instance_name.as_deref() == Some(name.as_str()) && task.host_id == host.id {
-                    return Err("同名实例的下载任务已在进行中".to_string());
-                }
-                if task.host_id != host.id {
-                    continue;
-                }
-                if task.kind == "install-version" && task.version == version {
-                    return Err(format!("版本 {version} 的下载任务已在进行中"));
-                }
-                if let (Some(a), Some(b)) = (&task.reserved_home_path, &reserved_home_path) {
-                    if host.paths_equal(a, b) {
-                        return Err("该专属 DSH_HOME 已被其他下载任务占用".to_string());
-                    }
+        for task in tasks
+            .values()
+            .filter(|task| task.holds_install_slot() && task.host_id == host.id)
+        {
+            if task.version == version {
+                return Err(format!(
+                    "版本 {version} 的安装任务还在运行或收尾，请稍后重试"
+                ));
+            }
+            if task.instance_name.as_deref() == Some(name.as_str()) {
+                return Err("同名实例的下载任务已在进行中".to_string());
+            }
+            if let (Some(a), Some(b)) = (&task.reserved_home_path, &reserved_home_path) {
+                if host.paths_equal(a, b) {
+                    return Err("该 DSH_HOME 已被其他安装任务占用".to_string());
                 }
             }
         }
@@ -201,6 +205,7 @@ async fn start_create_instance_task(
             instance_id: None,
             instance_name: Some(name.clone()),
             reserved_home_path,
+            install_worker_active: true,
             logs: Vec::new(),
             child: None,
             remote: None,
@@ -249,7 +254,19 @@ pub(crate) async fn finish_task<R: tauri::Runtime, T>(
         let Some(task) = tasks.get_mut(task_id) else {
             return;
         };
+        task.install_worker_active = false;
+        task.reserved_home_path = None;
+        task.child = None;
+        task.remote = None;
         if task.state == TaskState::Cancelled {
+            if let Err(message) = &result {
+                if message != "任务已取消" {
+                    push_log_locked(task, message);
+                    task.message = Some(crate::applog::redact_urls(message).into_owned());
+                }
+            }
+            trim_terminal_log(task);
+            prune_finished_tasks(&mut tasks);
             return;
         }
         let terminal = match result {
@@ -260,6 +277,7 @@ pub(crate) async fn finish_task<R: tauri::Runtime, T>(
                 (TaskState::Done, 100, None, task.instance_id.clone())
             }
             Err(msg) => {
+                let msg = crate::applog::redact_urls(&msg).into_owned();
                 task.state = TaskState::Error;
                 task.message = Some(msg.clone());
                 push_log_locked(task, &format!("error: {msg}"));
@@ -284,7 +302,7 @@ fn trim_terminal_log(task: &mut TaskInfo) {
 fn prune_finished_tasks(tasks: &mut HashMap<String, TaskInfo>) {
     let mut finished: Vec<(i64, String)> = tasks
         .values()
-        .filter(|task| task.state != TaskState::Running)
+        .filter(|task| task.state != TaskState::Running && !task.holds_install_slot())
         .map(|task| (task.created_at, task.id.clone()))
         .collect();
     if finished.len() <= MAX_FINISHED_TASKS {
@@ -302,8 +320,10 @@ pub async fn list_tasks(state: State<'_, AppState>) -> Result<Vec<TaskInfo>, Str
     let tasks = state.tasks.lock().await;
     let mut out: Vec<TaskInfo> = tasks.values().cloned().collect();
     for task in &mut out {
-        if task.state != TaskState::Running {
-            task.logs.clear();
+        match task.state {
+            TaskState::Done => task.logs.clear(),
+            TaskState::Error | TaskState::Cancelled => trim_terminal_log(task),
+            TaskState::Running => {}
         }
     }
     out.sort_by_key(|t| std::cmp::Reverse(t.created_at));
@@ -316,8 +336,8 @@ pub async fn remove_task(state: State<'_, AppState>, id: String) -> Result<(), S
     let Some(task) = tasks.get(&id) else {
         return Err("任务不存在".to_string());
     };
-    if task.state == TaskState::Running {
-        return Err("任务仍在运行中，请先取消".to_string());
+    if task.state == TaskState::Running || task.holds_install_slot() {
+        return Err("任务仍在运行或收尾，请稍后清除".to_string());
     }
     tasks.remove(&id);
     Ok(())
@@ -329,44 +349,62 @@ pub async fn cancel_task(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let (child, remote) = {
+    cancel_install(app, &state, &id).await
+}
+
+async fn cancel_install<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: &State<'_, AppState>,
+    id: &str,
+) -> Result<(), String> {
+    let remote = {
         let tasks = state.tasks.lock().await;
-        match tasks.get(&id) {
-            Some(task) => (task.child.clone(), task.remote.clone()),
-            None => (None, None),
+        let Some(task) = tasks.get(id) else {
+            return Err("任务不存在".to_string());
+        };
+        if task.state != TaskState::Running || task.instance_id.is_some() {
+            return Ok(());
         }
+        task.remote.clone()
     };
 
     if let Some(run) = &remote {
-        stop_remote_run(&state, run).await?;
+        stop_remote_run(state, run).await?;
     }
 
-    {
+    let child = {
         let mut tasks = state.tasks.lock().await;
-        if let Some(task) = tasks.get_mut(&id) {
-            if task.state == TaskState::Running {
-                task.state = TaskState::Cancelled;
-                task.message = Some("已取消".to_string());
-            }
-            task.remote = None;
-            trim_terminal_log(task);
+        let Some(task) = tasks.get_mut(id) else {
+            return Ok(());
+        };
+        if task.state != TaskState::Running || task.instance_id.is_some() {
+            return Ok(());
         }
+        task.state = TaskState::Cancelled;
+        task.message = Some("已取消".to_string());
+        trim_terminal_log(task);
+        let child = task.child.clone();
         prune_finished_tasks(&mut tasks);
-    }
+        emit_progress(
+            &app,
+            id,
+            TaskState::Cancelled,
+            0,
+            Some("已取消".to_string()),
+            None,
+        );
+        child
+    };
     if let Some(child) = child {
-        let taken = child.lock().await.take();
-        if let Some(mut c) = taken {
+        let mut child = child.lock().await;
+        if let Some(mut c) = child.take() {
+            #[cfg(unix)]
+            if let Some(pid) = c.id() {
+                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+            }
             let _ = c.kill().await;
         }
     }
-    emit_progress(
-        &app,
-        &id,
-        TaskState::Cancelled,
-        0,
-        Some("已取消".to_string()),
-        None,
-    );
     Ok(())
 }
 
@@ -379,8 +417,8 @@ struct InstallRequest<'a> {
     host: &'a Host,
 }
 
-async fn run_create_instance_task(
-    app: &AppHandle,
+async fn run_create_instance_task<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
     request: InstallRequest<'_>,
 ) {
@@ -430,6 +468,7 @@ async fn do_create_instance<R: tauri::Runtime>(
             .find(|v| v.version == version && v.host_id == host.id)
             .cloned()
     };
+    let version_record_was_registered = version_record.is_some();
     let version_record = match version_record {
         Some(v) => v,
         None => {
@@ -444,30 +483,48 @@ async fn do_create_instance<R: tauri::Runtime>(
         return Err("任务已取消".to_string());
     }
 
-    let resolved_home_id = match home_id {
-        Some(hid) => hid.clone(),
+    let home = match home_id {
+        Some(hid) => state
+            .config
+            .lock()
+            .unwrap()
+            .homes
+            .iter()
+            .find(|h| h.id == *hid && h.host_id == host.id)
+            .cloned()
+            .ok_or_else(|| "DSH_HOME 不存在".to_string())?,
         None => {
             let path = reserved_home_path
                 .ok_or_else(|| "缺少专属 DSH_HOME 路径".to_string())?
                 .to_string_lossy()
                 .to_string();
-            crate::commands::create_home_record_in(state, name, &path, Some(&host.id))
-                .await?
-                .id
+            let path = if host.builtin {
+                let path = crate::config::normalize_dir_path(&path)?;
+                std::fs::create_dir_all(&path).map_err(|e| format!("创建目录失败: {e}"))?;
+                path
+            } else {
+                let target =
+                    crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
+                let resolved =
+                    crate::remote::ensure_home_path(&*state.host_transport, &target, &path)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                PathBuf::from(resolved)
+            };
+            DshHome {
+                id: new_id("h"),
+                name: name.to_string(),
+                path,
+                host_id: host.id.clone(),
+            }
         }
     };
-    let home_path = {
-        let cfg = state.config.lock().unwrap();
-        cfg.homes
-            .iter()
-            .find(|h| h.id == resolved_home_id)
-            .ok_or_else(|| "DSH_HOME 不存在".to_string())?
-            .path
-            .clone()
-    };
 
+    if !task_is_running(state, task_id).await {
+        return Err("任务已取消".to_string());
+    }
     if home_id.is_none() && host.builtin {
-        ensure_web_profile_template(app, state, task_id, &home_path, &version_record).await?;
+        ensure_web_profile_template(app, state, task_id, &home.path, &version_record).await?;
     }
     if !host.builtin {
         push_task_log(
@@ -481,13 +538,21 @@ async fn do_create_instance<R: tauri::Runtime>(
             state,
             host,
             &version_record,
-            &home_path,
+            &home.path,
         )
         .await?;
     }
 
-    let inst = {
-        let mut cfg = state.config.lock().unwrap();
+    let mut tasks = state.tasks.lock().await;
+    let task = tasks
+        .get_mut(task_id)
+        .filter(|task| task.state == TaskState::Running)
+        .ok_or_else(|| "任务已取消".to_string())?;
+    let inst = crate::commands::commit_config(state, |cfg| {
+        let current_host = crate::config::resolve_host(cfg, Some(&host.id))?;
+        if !current_host.same_connection_settings(host) {
+            return Err("安装期间主机连接设置已更改，请重试".to_string());
+        }
         if cfg
             .instances
             .iter()
@@ -495,14 +560,49 @@ async fn do_create_instance<R: tauri::Runtime>(
         {
             return Err("同名实例已存在".to_string());
         }
-        if !cfg.homes.iter().any(|h| h.id == resolved_home_id) {
-            return Err("DSH_HOME 不存在".to_string());
+        let home_id = match home_id {
+            Some(id) => cfg
+                .homes
+                .iter()
+                .find(|h| {
+                    h.id == *id && h.host_id == host.id && host.paths_equal(&h.path, &home.path)
+                })
+                .map(|h| h.id.clone())
+                .ok_or_else(|| "DSH_HOME 已更改，请重试".to_string())?,
+            None => {
+                if let Some(existing) = cfg
+                    .homes
+                    .iter()
+                    .find(|h| h.host_id == host.id && host.paths_equal(&h.path, &home.path))
+                {
+                    existing.id.clone()
+                } else {
+                    let id = home.id.clone();
+                    cfg.homes.push(home);
+                    id
+                }
+            }
+        };
+        if let Some(current) = cfg
+            .versions
+            .iter()
+            .find(|v| v.host_id == host.id && v.version == version_record.version)
+        {
+            if current.id != version_record.id
+                || !host.paths_equal(&current.dir, &version_record.dir)
+            {
+                return Err("安装期间版本记录已更改，请重试".to_string());
+            }
+        } else if version_record_was_registered {
+            return Err("安装期间版本已被移除，请重试".to_string());
+        } else {
+            cfg.versions.push(version_record.clone());
         }
         let inst = DshInstance {
             id: new_id("i"),
             name: name.to_string(),
             version_id: version_record.id.clone(),
-            home_id: resolved_home_id,
+            home_id,
             host_id: version_record.host_id.clone(),
             env_overrides: Default::default(),
             default_profile: None,
@@ -511,9 +611,9 @@ async fn do_create_instance<R: tauri::Runtime>(
             port: None,
         };
         cfg.instances.push(inst.clone());
-        crate::commands::save_state(state, &cfg)?;
-        inst
-    };
+        Ok(inst)
+    })?;
+    task.instance_id = Some(inst.id.clone());
     Ok(inst.id)
 }
 
@@ -543,8 +643,7 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
             "web profile 已存在，直接复制为 __temp__ 模板",
         )
         .await;
-        copy_dir(&web_dir, &temp_dir).map_err(|e| format!("复制 __temp__ profile 失败: {e}"))?;
-        crate::profile::scrub_profile_port_pin(&temp_dir);
+        copy_web_template(home_path, &web_dir, &temp_dir)?;
         push_task_log(app, state, task_id, "web profile 模板 __temp__ 已创建").await;
         return Ok(());
     }
@@ -563,8 +662,12 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
     push_task_log(app, state, task_id, &msg).await;
 
     let node = crate::runtime::node_for_spawn_checked(state).await?;
+    if !task_is_running(state, task_id).await {
+        return Err("任务已取消".to_string());
+    }
     let mut child = crate::launch::template_boot_command(&node, &version.dir, home_path, port)
         .map_err(|e| format!("启动 DSH 生成 profile 失败: {e}"))?
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("启动 DSH 生成 profile 失败: {e}"))?;
 
@@ -618,7 +721,7 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
                 }
                 _ = timer.tick() => {
                     attempts += 1;
-                    if attempts > 200 { break; }
+                    if attempts > 200 || !task_is_running(state, task_id).await { break; }
                 }
             }
         }
@@ -628,6 +731,9 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
     let _ = child.wait().await;
     if let Some(reader) = stderr_reader.take() {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(1000), reader).await;
+    }
+    if !task_is_running(state, task_id).await {
+        return Err("任务已取消".to_string());
     }
 
     if !ready {
@@ -657,8 +763,7 @@ async fn ensure_web_profile_template<R: tauri::Runtime>(
     if !web_dir.exists() {
         return Err("web profile 目录未生成".to_string());
     }
-    copy_dir(&web_dir, &temp_dir).map_err(|e| format!("复制 __temp__ profile 失败: {e}"))?;
-    crate::profile::scrub_profile_port_pin(&temp_dir);
+    copy_web_template(home_path, &web_dir, &temp_dir)?;
     push_task_log(app, state, task_id, "web profile 模板 __temp__ 已创建").await;
     Ok(())
 }
@@ -679,13 +784,25 @@ pub(crate) async fn push_task_log<R: tauri::Runtime>(
     line: &str,
 ) {
     let mut tasks = state.tasks.lock().await;
-    if let Some(task) = tasks.get_mut(task_id) {
-        if task.logs.len() >= MAX_LOG_LINES {
-            task.logs.remove(0);
-        }
-        task.logs.push(line.to_string());
+    if let Some(task) = tasks
+        .get_mut(task_id)
+        .filter(|task| task.state == TaskState::Running)
+    {
+        push_log_locked(task, line);
+        emit_log(app, task_id, task.logs.last().unwrap());
     }
-    emit_log(app, task_id, line);
+}
+
+fn copy_web_template(home: &Path, web: &Path, template: &Path) -> Result<(), String> {
+    let staging = home.join(new_id(".profile-template"));
+    let result = copy_dir(web, &staging).and_then(|()| {
+        crate::profile::scrub_profile_port_pin(&staging);
+        std::fs::rename(&staging, template)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result.map_err(|e| format!("复制 __temp__ profile 失败: {e}"))
 }
 
 fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -715,7 +832,13 @@ async fn install_version_streamed<R: tauri::Runtime>(
         return install_version_remote(app, state, task_id, host, version).await;
     }
 
-    if !npm_has_version(version).await {
+    let layout = install_layout(host, &state.data_dir, version)?;
+    let listing =
+        crate::commands::run_npm_view(state, "versions", layout.registry.as_deref()).await?;
+    if !crate::commands::npm_version_list(&listing)?
+        .iter()
+        .any(|published| published == version)
+    {
         push_task_log(
             app,
             state,
@@ -728,29 +851,23 @@ async fn install_version_streamed<R: tauri::Runtime>(
                 "版本 {version} 既未发布到 npm，也不存在 GitHub 标签 dsh-v{version}"
             ));
         }
-        return install_version_from_repo(app, state, task_id, version).await;
+        return install_version_from_repo(app, state, task_id, &layout, version, &host.id).await;
     }
 
-    let layout = install_layout(host, &state.data_dir, version)?;
-    let dir = layout.dir.clone();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建版本目录失败: {e}"))?;
-
-    crate::plugins::ensure_build_scripts_allowed(&dir, &[])?;
-
     let pnpm_prog = crate::toolchain::ensure_pnpm_for_task(app, state, task_id).await?;
+    if !task_is_running(state, task_id).await {
+        return Err("任务已取消".to_string());
+    }
 
-    let install_result = install_via_pnpm(
-        app,
-        state,
-        task_id,
-        &dir,
-        &layout.store_dir,
-        &pnpm_prog,
-        version,
-    )
-    .await;
+    let dir = &layout.dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建版本目录失败: {e}"))?;
+    let mut install_result =
+        install_via_pnpm(app, state, task_id, &layout, &pnpm_prog, version).await;
+    if install_result.is_ok() {
+        install_result = verify_local_install(dir).await;
+    }
     if install_result.is_err() {
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
+        if let Err(e) = std::fs::remove_dir_all(dir) {
             crate::log_warn!("清理失败的版本目录 {} 失败: {e}", dir.display());
         } else {
             push_task_log(app, state, task_id, "已清理未完成的版本目录").await;
@@ -758,7 +875,7 @@ async fn install_version_streamed<R: tauri::Runtime>(
     }
     install_result?;
 
-    register_version(state, version, dir, &host.id)
+    Ok(installed_version(version, layout.dir, &host.id))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -770,6 +887,20 @@ pub(crate) struct InstallLayout {
     pub registry: Option<String>,
     pub extra_env: Vec<(String, String)>,
     pub path_dirs: Vec<String>,
+    node: Option<PathBuf>,
+}
+
+impl InstallLayout {
+    fn remote_claim(&self, task_id: &str) -> crate::remote::InstallClaim {
+        let version = self.dir.file_name().expect("版本目录应以版本号结尾");
+        crate::remote::InstallClaim::new(
+            self.node.as_deref().unwrap_or_else(|| Path::new("node")),
+            &self.data_dir,
+            &self.dir,
+            &version.to_string_lossy(),
+            task_id,
+        )
+    }
 }
 
 pub(crate) fn install_layout(
@@ -781,15 +912,7 @@ pub(crate) fn install_layout(
     let versions_dir = data_dir.join("versions");
     let dir = versions_dir.join(version);
     let store_dir = crate::toolchain::store_dir(&data_dir);
-    let registry = if host.builtin {
-        crate::toolchain::registry_mirror()
-    } else {
-        host.registry
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(str::to_string)
-    };
+    let registry = crate::toolchain::registry_for_host(host);
     Ok(InstallLayout {
         versions_dir,
         dir,
@@ -805,6 +928,7 @@ pub(crate) fn install_layout(
                 .collect()
         },
         path_dirs: Vec::new(),
+        node: None,
     })
 }
 
@@ -817,25 +941,35 @@ async fn install_version_remote<R: tauri::Runtime>(
 ) -> Result<DshVersion, String> {
     let mut layout = install_layout(host, &state.data_dir, version)?;
     let target = crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
-
+    if !task_is_running(state, task_id).await {
+        return Err("任务已取消".to_string());
+    }
     let tool =
         crate::toolchain::ensure_pnpm_for_task_on(app, state, task_id, Some(&host.id)).await?;
     let pnpm = tool.path;
     layout.path_dirs = tool.path_dirs;
+    layout.node = Some(tool.node.ok_or_else(crate::runtime::node_missing_error)?);
 
-    let package = format!("@deepseek-ai/dsh@{version}");
+    let claim = layout.remote_claim(task_id);
+    let complete = claim
+        .acquire(&*state.host_transport, &target)
+        .await
+        .map_err(|e| format!("无法取得远端版本 {version} 的安装占位：{e}"))?;
+    if complete {
+        push_task_log(app, state, task_id, "远端版本目录已安装完成，继续登记…").await;
+        return Ok(installed_version(version, layout.dir, &host.id));
+    }
+
     let on_npm = crate::remote::npm_has_version(
         &*state.host_transport,
         &target,
-        &package,
+        version,
         layout.registry.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())?;
 
-    let result: Result<(), RemoteStepFailure> = if on_npm {
-        install_remote_from_npm(app, state, task_id, &target, &layout, &pnpm, version).await
-    } else {
+    if !on_npm {
         push_task_log(
             app,
             state,
@@ -845,28 +979,58 @@ async fn install_version_remote<R: tauri::Runtime>(
             ),
         )
         .await;
-        install_remote_from_source(app, state, task_id, &target, &layout, &pnpm, version)
-            .await
-            .map_err(RemoteStepFailure::failed)
-    };
-
-    if let Err(e) = &result {
-        if on_npm && e.discardable() {
-            remove_remote_dir(state, &target, &layout.dir, &layout.data_dir).await;
-            push_task_log(app, state, task_id, "已清理未完成的版本目录").await;
-        } else if on_npm {
-            push_task_log(
-                app,
-                state,
-                task_id,
-                "版本目录保持原样：没能读到那台机器上的安装日志，那里可能还在安装。",
-            )
-            .await;
+        if !github_tag_exists(version).await? {
+            return Err(format!(
+                "版本 {version} 既未发布到 npm，也不存在 GitHub 标签 dsh-v{version}"
+            ));
         }
     }
-    result.map_err(RemoteStepFailure::message)?;
+    if !task_is_running(state, task_id).await {
+        return Err("任务已取消".to_string());
+    }
+    run_remote_install_steps(
+        app, state, task_id, &target, &layout, &pnpm, version, on_npm,
+    )
+    .await?;
+    claim
+        .mark_complete(&*state.host_transport, &target)
+        .await
+        .map_err(|e| format!("没能确认远端版本 {version} 的完成状态，目录已保留，请重试：{e}"))?;
 
-    register_version(state, version, layout.dir, &host.id)
+    Ok(installed_version(version, layout.dir, &host.id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_install_steps<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &State<'_, AppState>,
+    task_id: &str,
+    target: &crate::ssh::RemoteHost,
+    layout: &InstallLayout,
+    pnpm: &Path,
+    version: &str,
+    on_npm: bool,
+) -> Result<(), String> {
+    let result = if on_npm {
+        install_remote_from_npm(app, state, task_id, target, layout, pnpm, version).await
+    } else {
+        install_remote_from_source(app, state, task_id, target, layout, pnpm, version).await
+    };
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(RemoteStepFailure::Confirmed(message)) => {
+            match remove_remote_dir(state, target, layout, task_id).await {
+                Ok(()) => push_task_log(app, state, task_id, "已清理未完成的版本目录").await,
+                Err(cleanup) => return Err(format!("{message}。{}", cleanup.message())),
+            }
+            Err(message)
+        }
+        Err(RemoteStepFailure::Cancelled) => Err("任务已取消".to_string()),
+        Err(RemoteStepFailure::Unconfirmed(message)) => {
+            Err(format!("{message}。没能确认远端安装状态，未继续清理"))
+        }
+    }
 }
 
 async fn install_remote_from_npm<R: tauri::Runtime>(
@@ -883,10 +1047,12 @@ async fn install_remote_from_npm<R: tauri::Runtime>(
     let mut round: u32 = 0;
     let mut approvals = BuildApprovals::default();
     loop {
+        if !task_is_running(state, task_id).await {
+            return Err(RemoteStepFailure::Cancelled);
+        }
         round += 1;
-        ensure_remote_build_scripts_allowed(state, target, &layout.dir, approvals.approved())
-            .await
-            .map_err(RemoteStepFailure::failed)?;
+        ensure_remote_build_scripts_allowed(state, target, layout, task_id, approvals.approved())
+            .await?;
 
         let argv = remote_npm_install_argv(pnpm, layout, version);
         let log_path = remote_step_log_path(&layout.data_dir, task_id, &format!("npm-{round}"));
@@ -899,7 +1065,7 @@ async fn install_remote_from_npm<R: tauri::Runtime>(
             &log_path,
             argv,
             "pnpm install",
-            &layout.path_dirs,
+            layout,
         )
         .await
         {
@@ -955,11 +1121,15 @@ async fn install_remote_from_npm<R: tauri::Runtime>(
                 app,
                 state,
                 task_id,
-                "清空那台机器上的 pnpm 缓存存储与版本目录后进行最后一次重试…",
+                "清理那台机器上的本版本目录后进行最后一次重试…",
             )
             .await;
-            remove_remote_dir(state, target, &layout.store_dir, &layout.data_dir).await;
-            remove_remote_dir(state, target, &layout.dir, &layout.data_dir).await;
+            remove_remote_dir(state, target, layout, task_id)
+                .await
+                .map_err(|cleanup| {
+                    let failure = remote_install_failure(&output, failed_code, &log_path);
+                    RemoteStepFailure::unconfirmed(format!("{failure}。{}", cleanup.message()))
+                })?;
         } else {
             push_task_log(
                 app,
@@ -984,19 +1154,25 @@ async fn install_remote_from_source<R: tauri::Runtime>(
     layout: &InstallLayout,
     pnpm: &Path,
     version: &str,
-) -> Result<(), String> {
+) -> Result<(), RemoteStepFailure> {
     let tag = format!("dsh-v{version}");
+    if !task_is_running(state, task_id).await {
+        return Err(RemoteStepFailure::Cancelled);
+    }
 
-    let checkout_manifest = layout.dir.join("apps").join("cli").join("package.json");
-    let reused = state
-        .host_transport
-        .read_file(target, &checkout_manifest.to_string_lossy())
+    let checkout_manifest = layout.dir.join("apps/cli/package.json");
+    let path = checkout_manifest.to_string_lossy();
+    let reused = crate::remote::read_file_optional(&*state.host_transport, target, &path)
         .await
-        .is_ok();
+        .map_err(|e| RemoteStepFailure::unconfirmed(format!("读取远端源码清单 {path} 失败：{e}")))?
+        .is_some();
+    if !task_is_running(state, task_id).await {
+        return Err(RemoteStepFailure::Cancelled);
+    }
     if reused {
         push_task_log(app, state, task_id, "复用已克隆的源码目录").await;
     } else {
-        remove_remote_dir(state, target, &layout.dir, &layout.data_dir).await;
+        remove_remote_dir(state, target, layout, task_id).await?;
         push_task_log(
             app,
             state,
@@ -1028,13 +1204,18 @@ async fn install_remote_from_source<R: tauri::Runtime>(
             &log_path,
             argv,
             "git clone",
-            &[],
+            layout,
         )
-        .await
-        .map_err(RemoteStepFailure::message)?;
-        let code = outcome.status(&output, &log_path)?;
+        .await?;
+        let code = outcome
+            .status(&output, &log_path)
+            .map_err(RemoteStepFailure::failed)?;
         if code != 0 {
-            return Err(remote_install_failure(&output, Some(code), &log_path));
+            return Err(RemoteStepFailure::failed(remote_install_failure(
+                &output,
+                Some(code),
+                &log_path,
+            )));
         }
     }
 
@@ -1064,17 +1245,20 @@ async fn install_remote_from_source<R: tauri::Runtime>(
         &log_path,
         argv,
         "pnpm install（源码）",
-        &layout.path_dirs,
+        layout,
     )
-    .await
-    .map_err(RemoteStepFailure::message)?;
-    let code = outcome.status(&output, &log_path)?;
+    .await?;
+    let code = outcome
+        .status(&output, &log_path)
+        .map_err(RemoteStepFailure::failed)?;
     if code != 0 {
-        return Err(remote_install_failure(&output, Some(code), &log_path));
+        return Err(RemoteStepFailure::failed(remote_install_failure(
+            &output,
+            Some(code),
+            &log_path,
+        )));
     }
-    ensure_remote_pending_builds(app, state, task_id, target, layout, pnpm)
-        .await
-        .map_err(RemoteStepFailure::message)?;
+    ensure_remote_pending_builds(app, state, task_id, target, layout, pnpm).await?;
 
     push_task_log(app, state, task_id, "构建（pnpm run build）…").await;
     let argv = crate::remote::measured_argv(
@@ -1090,29 +1274,34 @@ async fn install_remote_from_source<R: tauri::Runtime>(
         &log_path,
         argv,
         "pnpm run build",
-        &layout.path_dirs,
+        layout,
     )
-    .await
-    .map_err(RemoteStepFailure::message)?;
-    let code = outcome.status(&output, &log_path)?;
+    .await?;
+    let code = outcome
+        .status(&output, &log_path)
+        .map_err(RemoteStepFailure::failed)?;
     if code != 0 {
-        return Err(remote_install_failure(&output, Some(code), &log_path));
+        return Err(RemoteStepFailure::failed(remote_install_failure(
+            &output,
+            Some(code),
+            &log_path,
+        )));
     }
 
     let versions_dir = layout.versions_dir.to_string_lossy().to_string();
     let installed =
         crate::remote::installed_versions(&*state.host_transport, target, &versions_dir, &[])
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| RemoteStepFailure::unconfirmed(e.to_string()))?;
     if !installed
         .versions
         .iter()
         .any(|v| v.name == version && v.bin_ready)
     {
-        return Err(format!(
-            "构建完成后未找到 CLI 入口 {}/apps/cli/lib/bin.js，请查看任务日志中的构建输出",
+        return Err(RemoteStepFailure::unconfirmed(format!(
+            "构建完成后未能确认 CLI 入口 {}/apps/cli/lib/bin.js，请查看任务日志中的构建输出",
             layout.dir.display()
-        ));
+        )));
     }
     Ok(())
 }
@@ -1127,7 +1316,7 @@ async fn ensure_remote_pending_builds<R: tauri::Runtime>(
 ) -> Result<(), RemoteStepFailure> {
     let modules = layout.dir.join("node_modules").join(".modules.yaml");
     let path = modules.to_string_lossy().to_string();
-    let mut pending = remote_pending_builds(state, target, &path).await;
+    let mut pending = remote_pending_builds(state, target, &path).await?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -1160,7 +1349,7 @@ async fn ensure_remote_pending_builds<R: tauri::Runtime>(
         &log_path,
         argv,
         "pnpm rebuild",
-        &layout.path_dirs,
+        layout,
     )
     .await?;
     let code = outcome
@@ -1173,7 +1362,7 @@ async fn ensure_remote_pending_builds<R: tauri::Runtime>(
             &log_path,
         )));
     }
-    pending = remote_pending_builds(state, target, &path).await;
+    pending = remote_pending_builds(state, target, &path).await?;
     if !pending.is_empty() {
         let shown = pending
             .iter()
@@ -1194,11 +1383,15 @@ async fn remote_pending_builds(
     state: &State<'_, AppState>,
     target: &crate::ssh::RemoteHost,
     modules_yaml: &str,
-) -> Vec<String> {
-    match state.host_transport.read_file(target, modules_yaml).await {
-        Ok(bytes) => parse_pending_builds(&String::from_utf8_lossy(&bytes)),
-        Err(_) => Vec::new(),
-    }
+) -> Result<Vec<String>, RemoteStepFailure> {
+    let bytes = crate::remote::read_file_optional(&*state.host_transport, target, modules_yaml)
+        .await
+        .map_err(|e| {
+            RemoteStepFailure::unconfirmed(format!("读取远端依赖构建清单 {modules_yaml} 失败：{e}"))
+        })?;
+    Ok(parse_pending_builds(&String::from_utf8_lossy(
+        bytes.as_deref().unwrap_or_default(),
+    )))
 }
 
 fn remote_argv(
@@ -1259,32 +1452,26 @@ fn remote_step_log_path(data_dir: &Path, task_id: &str, step: &str) -> String {
 }
 
 #[derive(Debug)]
-struct RemoteStepFailure {
-    message: String,
-    log_lost: bool,
+enum RemoteStepFailure {
+    Confirmed(String),
+    Unconfirmed(String),
+    Cancelled,
 }
 
 impl RemoteStepFailure {
     fn failed(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            log_lost: false,
-        }
+        Self::Confirmed(message.into())
     }
 
-    fn log_lost(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            log_lost: true,
-        }
+    fn unconfirmed(message: impl Into<String>) -> Self {
+        Self::Unconfirmed(message.into())
     }
 
     fn message(self) -> String {
-        self.message
-    }
-
-    fn discardable(&self) -> bool {
-        !self.log_lost
+        match self {
+            Self::Confirmed(message) | Self::Unconfirmed(message) => message,
+            Self::Cancelled => "任务已取消".to_string(),
+        }
     }
 }
 
@@ -1318,25 +1505,22 @@ async fn run_remote_streamed<R: tauri::Runtime>(
     log_path: &str,
     argv: Vec<String>,
     what: &str,
-    path_dirs: &[String],
+    layout: &InstallLayout,
 ) -> Result<RemoteStepRun, RemoteStepFailure> {
     if !task_is_running(state, task_id).await {
-        return Ok(RemoteStepRun {
-            outcome: RemoteCommandOutcome::Cancelled,
-            output: Vec::new(),
-        });
+        return Err(RemoteStepFailure::Cancelled);
     }
 
-    push_task_log(app, state, task_id, &format!("$ {}", argv.join(" "))).await;
+    push_task_log(app, state, task_id, &format!("正在远端执行 {what}…")).await;
 
     let transport = state.host_transport.clone();
-    let run = spawn_remote_run(state, target, &argv, log_path, path_dirs)
+    let argv = layout.remote_claim(task_id).owned_argv(&argv);
+    let run = spawn_remote_run(state, target, &argv, log_path, &layout.path_dirs)
         .await
-        .map_err(|e| match e.kind {
-            crate::ssh::HostErrorKind::Timeout => RemoteStepFailure::log_lost(format!(
-                "{what} 启动失败：{e}。没能确认那条命令在那台机器上有没有起来。"
-            )),
-            _ => RemoteStepFailure::failed(format!("{what} 启动失败：{e}")),
+        .map_err(|e| {
+            RemoteStepFailure::unconfirmed(format!(
+                "没能确认 {what} 是否已在远端启动：{e}。远端日志：{log_path}"
+            ))
         })?;
     {
         let mut tasks = state.tasks.lock().await;
@@ -1390,7 +1574,7 @@ async fn follow_remote_log<R: tauri::Runtime>(
                     tokio::time::sleep(FOLLOW_TIMEOUT_PAUSE).await;
                     continue;
                 }
-                return Err(RemoteStepFailure::log_lost(format!(
+                return Err(RemoteStepFailure::unconfirmed(format!(
                     "{what} 读取远端日志失败：{e}。读不到日志不等于命令失败：那台机器上它可能还在跑。"
                 )));
             }
@@ -1406,7 +1590,7 @@ async fn follow_remote_log<R: tauri::Runtime>(
             let last = crate::remote::tail(&**transport, &run.host, log_path, offset, run.pid, 0)
                 .await
                 .map_err(|e| {
-                    RemoteStepFailure::log_lost(format!(
+                    RemoteStepFailure::unconfirmed(format!(
                         "{what} 读取远端日志失败：{e}。读不到日志不等于命令失败：那台机器上它可能还在跑。"
                     ))
                 })?;
@@ -1422,7 +1606,9 @@ async fn follow_remote_log<R: tauri::Runtime>(
             ));
         }
         if !task_is_running(state, task_id).await {
-            stop_run_on_cancel(state, task_id, run).await;
+            stop_run_on_cancel(state, task_id, run)
+                .await
+                .map_err(RemoteStepFailure::unconfirmed)?;
             return Ok((RemoteCommandOutcome::Cancelled, output));
         }
     }
@@ -1474,25 +1660,44 @@ fn push_capped(lines: &mut Vec<String>, line: String) {
 async fn ensure_remote_build_scripts_allowed(
     state: &State<'_, AppState>,
     target: &crate::ssh::RemoteHost,
-    dir: &Path,
+    layout: &InstallLayout,
+    task_id: &str,
     approve: &[String],
-) -> Result<(), String> {
-    let manifest = dir.join("pnpm-workspace.yaml");
+) -> Result<(), RemoteStepFailure> {
+    let manifest = layout.dir.join("pnpm-workspace.yaml");
     let path = manifest.to_string_lossy().to_string();
-    let raw = state
-        .host_transport
-        .read_file(target, &path)
+    let bytes = crate::remote::read_file_optional(&*state.host_transport, target, &path)
         .await
-        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-        .unwrap_or_default();
-    let Some(document) = crate::plugins::build_scripts_manifest(&raw, approve) else {
+        .map_err(|e| {
+            RemoteStepFailure::unconfirmed(format!("读取远端安装工作区配置 {path} 失败：{e}"))
+        })?;
+    let raw = std::str::from_utf8(bytes.as_deref().unwrap_or_default()).map_err(|e| {
+        RemoteStepFailure::unconfirmed(format!("远端安装工作区配置 {path} 无法解码：{e}"))
+    })?;
+    let Some(document) = crate::plugins::build_scripts_manifest(raw, approve) else {
         return Ok(());
     };
-    state
-        .host_transport
-        .write_file(target, &path, document.into_bytes())
+    let claim = layout.remote_claim(task_id);
+    let script = crate::remote::replace_install_workspace_script(
+        &path,
+        bytes.as_deref(),
+        document.as_bytes(),
+    );
+    let replaced = claim
+        .run_owned(&*state.host_transport, target, script)
         .await
-        .map_err(|e| format!("写入那台机器上的 pnpm-workspace.yaml 失败：{e}"))
+        .and_then(|out| crate::remote::decode_file_replacement(&out))
+        .map_err(|e| {
+            RemoteStepFailure::unconfirmed(format!(
+                "没能确认是否写入远端安装工作区配置 {path}：{e}"
+            ))
+        })?;
+    if !replaced {
+        return Err(RemoteStepFailure::unconfirmed(format!(
+            "远端安装工作区配置 {path} 已更改，请重试"
+        )));
+    }
+    Ok(())
 }
 
 async fn spawn_remote_run(
@@ -1541,34 +1746,45 @@ async fn stop_remote_run(state: &AppState, run: &RemoteRun) -> Result<(), String
     Ok(())
 }
 
-async fn stop_run_on_cancel(state: &AppState, task_id: &str, run: &RemoteRun) {
-    if let Err(e) = stop_remote_run(state, run).await {
-        crate::log_warn!(
-            "任务 {task_id} 取消后，那台机器上的安装进程（pid {}）没能确认停止：{e}",
-            run.pid
-        );
-    }
+async fn stop_run_on_cancel(
+    state: &AppState,
+    task_id: &str,
+    run: &RemoteRun,
+) -> Result<(), String> {
+    stop_remote_run(state, run)
+        .await
+        .map_err(|e| format!("任务 {task_id} 取消后，没能确认那台机器上的安装进程已停止：{e}"))
 }
 
 async fn remove_remote_dir(
     state: &State<'_, AppState>,
     target: &crate::ssh::RemoteHost,
-    path: &Path,
-    data_dir: &Path,
-) {
-    if !inside(data_dir, path) {
-        crate::log_warn!(
+    layout: &InstallLayout,
+    task_id: &str,
+) -> Result<(), RemoteStepFailure> {
+    let path = &layout.dir;
+    if !inside(&layout.data_dir, path) {
+        return Err(RemoteStepFailure::unconfirmed(format!(
             "拒绝删除远端数据目录之外的路径 {}（{}）",
             path.display(),
-            data_dir.display()
-        );
-        return;
+            layout.data_dir.display()
+        )));
     }
-    if let Err(e) =
-        crate::remote::remove_dir(&*state.host_transport, target, &path.to_string_lossy()).await
-    {
-        crate::log_warn!("清理远端目录 {} 失败: {e}", path.display());
-    }
+    layout
+        .remote_claim(task_id)
+        .run_owned(
+            &*state.host_transport,
+            target,
+            crate::remote::remove_dir_script(&path.to_string_lossy()),
+        )
+        .await
+        .and_then(|out| crate::remote::decode_ack(&out))
+        .map_err(|e| {
+            RemoteStepFailure::unconfirmed(format!(
+                "没能确认远端目录 {} 已清理：{e}",
+                path.display()
+            ))
+        })
 }
 
 pub(crate) fn inside(root: &Path, path: &Path) -> bool {
@@ -1812,23 +2028,26 @@ async fn install_via_pnpm<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &State<'_, AppState>,
     task_id: &str,
-    dir: &std::path::Path,
-    store_dir: &std::path::Path,
+    layout: &InstallLayout,
     pnpm_prog: &std::path::Path,
     version: &str,
 ) -> Result<(), String> {
     const MAX_ATTEMPTS: u32 = 3;
     let mut attempt: u32 = 1;
     let mut approvals = BuildApprovals::default();
+    let dir = &layout.dir;
     loop {
+        if !task_is_running(state, task_id).await {
+            return Err("任务已取消".to_string());
+        }
         crate::plugins::ensure_build_scripts_allowed(dir, approvals.approved())?;
 
         let mut cmd = tokio::process::Command::new(pnpm_prog);
         crate::process::hide_console(&mut cmd);
         cmd.args(crate::toolchain::pnpm_install_args(
             dir,
-            store_dir,
-            crate::toolchain::registry_mirror().as_deref(),
+            &layout.store_dir,
+            layout.registry.as_deref(),
             &format!("@deepseek-ai/dsh@{version}"),
         ));
         crate::toolchain::apply_pnpm_network_env(&mut cmd);
@@ -1868,16 +2087,7 @@ async fn install_via_pnpm<R: tauri::Runtime>(
                     return Err("任务已取消".to_string());
                 }
                 if attempt + 1 == MAX_ATTEMPTS {
-                    push_task_log(
-                        app,
-                        state,
-                        task_id,
-                        "清空 pnpm 缓存存储与版本目录后进行最后一次重试…",
-                    )
-                    .await;
-                    if let Err(e) = std::fs::remove_dir_all(store_dir) {
-                        crate::log_warn!("清理 pnpm store 失败: {e}");
-                    }
+                    push_task_log(app, state, task_id, "清理本版本目录后进行最后一次重试…").await;
                     if let Err(e) = std::fs::remove_dir_all(dir) {
                         crate::log_warn!("清理版本目录失败: {e}");
                     }
@@ -1943,43 +2153,29 @@ async fn ensure_pending_builds<R: tauri::Runtime>(
     Ok(())
 }
 
-fn register_version(
-    state: &State<'_, AppState>,
-    version: &str,
-    dir: PathBuf,
-    host_id: &str,
-) -> Result<DshVersion, String> {
-    let record = DshVersion {
+fn installed_version(version: &str, dir: PathBuf, host_id: &str) -> DshVersion {
+    DshVersion {
         id: new_id("v"),
         version: version.to_string(),
         dir,
         host_id: host_id.to_string(),
-    };
-    let mut cfg = state.config.lock().unwrap();
-    if let Some(existing) = cfg
-        .versions
-        .iter()
-        .find(|v| v.version == *version && v.host_id == host_id)
-    {
-        return Ok(existing.clone());
     }
-    cfg.versions.push(record.clone());
-    crate::commands::save_state(state, &cfg)?;
-    Ok(record)
 }
 
-async fn npm_has_version(version: &str) -> bool {
-    let mut cmd = tokio::process::Command::new(crate::process::npm());
-    crate::process::hide_console(&mut cmd);
-    crate::proxy::apply_to_command(&mut cmd);
-    cmd.args(["view", &format!("@deepseek-ai/dsh@{version}"), "version"]);
-    if let Some(registry) = crate::toolchain::registry_mirror() {
-        cmd.args(["--registry", &registry]);
+async fn verify_local_install(dir: &Path) -> Result<(), String> {
+    for _ in 0..5 {
+        if crate::launch::version_bin_ready(dir) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
-    match cmd.output().await {
-        Ok(out) => out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        Err(_) => true,
+    if crate::launch::version_bin_ready(dir) {
+        return Ok(());
     }
+    Err(format!(
+        "安装后未找到可用的 CLI 入口 {}，请查看任务日志",
+        crate::launch::version_bin(dir).display()
+    ))
 }
 
 async fn github_tag_exists(version: &str) -> Result<bool, String> {
@@ -2001,16 +2197,19 @@ async fn install_version_from_repo<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &State<'_, AppState>,
     task_id: &str,
+    layout: &InstallLayout,
     version: &str,
+    host_id: &str,
 ) -> Result<DshVersion, String> {
-    let dir = state.data_dir.join("versions").join(version);
+    let dir = &layout.dir;
     let tag = format!("dsh-v{version}");
     let repo_url = format!("https://github.com/{}.git", crate::commands::DSH_REPO);
-    let store_dir = crate::toolchain::store_dir(&state.data_dir);
-
+    if !task_is_running(state, task_id).await {
+        return Err("任务已取消".to_string());
+    }
     if !dir.join("apps").join("cli").join("package.json").exists() {
         if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| format!("清理残留源码目录失败: {e}"))?;
+            std::fs::remove_dir_all(dir).map_err(|e| format!("清理残留源码目录失败: {e}"))?;
         }
         push_task_log(
             app,
@@ -2022,7 +2221,7 @@ async fn install_version_from_repo<R: tauri::Runtime>(
         let mut cmd = tokio::process::Command::new("git");
         crate::process::hide_console(&mut cmd);
         cmd.args(["clone", "--depth", "1", "--branch", &tag, &repo_url])
-            .arg(&dir)
+            .arg(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("CI", "true");
         run_streamed_command(app, state, task_id, cmd, "git clone")
@@ -2049,29 +2248,28 @@ async fn install_version_from_repo<R: tauri::Runtime>(
     .await;
     let mut cmd = tokio::process::Command::new(&pnpm_prog);
     crate::process::hide_console(&mut cmd);
-    cmd.current_dir(&dir)
+    cmd.current_dir(dir)
         .args(["install", "--frozen-lockfile"])
-        .args(crate::toolchain::pnpm_store_flags(&store_dir, "http"));
+        .args(crate::toolchain::pnpm_store_flags_with(
+            &layout.store_dir,
+            "http",
+            layout.registry.as_deref(),
+        ));
     crate::toolchain::apply_pnpm_network_env(&mut cmd);
     cmd.env("CI", "true");
     run_streamed_command(app, state, task_id, cmd, "pnpm install（源码）").await?;
-    ensure_pending_builds(app, state, task_id, &dir, &pnpm_prog).await?;
+    ensure_pending_builds(app, state, task_id, dir, &pnpm_prog).await?;
 
     push_task_log(app, state, task_id, "构建（pnpm run build）…").await;
     let mut cmd = tokio::process::Command::new(&pnpm_prog);
     crate::process::hide_console(&mut cmd);
-    cmd.current_dir(&dir)
+    cmd.current_dir(dir)
         .args(["run", "build"])
         .env("CI", "true");
     run_streamed_command(app, state, task_id, cmd, "pnpm run build").await?;
 
-    if !crate::launch::version_bin_ready(&dir) {
-        return Err(format!(
-            "构建完成后未找到 CLI 入口 {}，请查看任务日志中的构建输出",
-            crate::launch::version_bin(&dir).display()
-        ));
-    }
-    register_version(state, version, dir, crate::config::LOCAL_HOST_ID)
+    verify_local_install(dir).await?;
+    Ok(installed_version(version, dir.clone(), host_id))
 }
 
 fn pending_builds(dir: &std::path::Path) -> Vec<String> {
@@ -2202,25 +2400,17 @@ async fn record_stream_line<R: tauri::Runtime>(
     if line.is_empty() {
         return None;
     }
-    let percent = {
-        let mut tasks = state.tasks.lock().await;
-        match tasks.get_mut(task_id) {
-            Some(task) if task.state == TaskState::Running => {
-                push_log_locked(task, &line);
-                let pct = (task.percent + 1).min(90);
-                task.percent = pct;
-                if task.logs.len() % 20 == 0 {
-                    Some(pct)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+    let mut tasks = state.tasks.lock().await;
+    if let Some(task) = tasks
+        .get_mut(task_id)
+        .filter(|task| task.state == TaskState::Running)
+    {
+        push_log_locked(task, &line);
+        task.percent = (task.percent + 1).min(90);
+        emit_log(app, task_id, task.logs.last().unwrap());
+        if task.logs.len() % 20 == 0 {
+            emit_progress(app, task_id, TaskState::Running, task.percent, None, None);
         }
-    };
-    emit_log(app, task_id, &line);
-    if let Some(pct) = percent {
-        emit_progress(app, task_id, TaskState::Running, pct, None, None);
     }
     Some(line)
 }
@@ -2229,7 +2419,12 @@ pub(crate) fn push_log_locked(task: &mut TaskInfo, line: &str) {
     if task.logs.len() >= MAX_LOG_LINES {
         task.logs.remove(0);
     }
-    task.logs.push(line.to_string());
+    let line = crate::applog::redact_urls(line);
+    let mut end = line.len().min(crate::remote::MAX_LOG_LINE_BYTES);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    task.logs.push(line[..end].to_string());
 }
 
 pub(crate) fn emit_progress<R: tauri::Runtime>(
@@ -2297,21 +2492,25 @@ async fn run_streamed_command_collecting<R: tauri::Runtime>(
 
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{what} 启动失败: {e}（请确认已安装 Node.js 与 pnpm）"))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let shared_child: Arc<Mutex<Option<tokio::process::Child>>> = Arc::new(Mutex::new(Some(child)));
-
-    {
+    let (shared_child, stdout, stderr) = {
         let mut tasks = state.tasks.lock().await;
-        if let Some(task) = tasks.get_mut(task_id) {
-            task.child = Some(shared_child.clone());
-        }
-    }
+        let task = tasks
+            .get_mut(task_id)
+            .filter(|task| task.state == TaskState::Running)
+            .ok_or_else(|| "任务已取消".to_string())?;
+        let mut child = cmd
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("{what} 启动失败: {e}（请确认已安装 Node.js 与 pnpm）"))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let shared_child = Arc::new(Mutex::new(Some(child)));
+        task.child = Some(shared_child.clone());
+        (shared_child, stdout, stderr)
+    };
 
     let collected: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let mut pipe_readers = Vec::new();
@@ -2359,9 +2558,7 @@ async fn run_streamed_command_collecting<R: tauri::Runtime>(
                 } else {
                     break;
                 }
-                let pct = task.percent;
-                drop(tasks);
-                emit_progress(&app2, &tid, TaskState::Running, pct, None, None);
+                emit_progress(&app2, &tid, TaskState::Running, task.percent, None, None);
             }
         });
     }
@@ -2486,8 +2683,12 @@ mod tests {
         assert!(parse_pending_builds("{\"other\": 1}").is_empty());
     }
 
+    fn test_tmp_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tmp")
+    }
+
     fn patch_fixture(profile: &str, raw: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_tmp_dir().join(format!(
             "dsh-lan-bind-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2576,11 +2777,13 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
     }
 
     fn state_with(transport: Arc<dyn crate::ssh::HostTransport>) -> AppState {
+        let root = test_tmp_dir().join(new_id("install-test"));
         AppState {
-            config_path: PathBuf::from("/tmp/dsh-launcher-t5/config.json"),
-            data_dir: PathBuf::from("/tmp/dsh-launcher-t5"),
+            config_path: root.join("config.json"),
+            data_dir: root,
             config: std::sync::Mutex::new(crate::config::Config::default()),
             running: tokio::sync::Mutex::new(Default::default()),
+            lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(Default::default()),
             host_transport: transport,
             host_statuses: Default::default(),
@@ -2613,6 +2816,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
                 instance_id: None,
                 instance_name: None,
                 reserved_home_path: None,
+                install_worker_active: true,
                 logs: Vec::new(),
                 child: None,
                 remote: None,
@@ -2644,6 +2848,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
                         instance_id: None,
                         instance_name: None,
                         reserved_home_path: None,
+                        install_worker_active: true,
                         logs: (0..MAX_LOG_LINES)
                             .map(|line| format!("第 {line} 行"))
                             .collect(),
@@ -2656,7 +2861,17 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
 
         for index in 0..total {
             let id = format!("t-{index}");
-            finish_task(app.handle(), &state, &id, Ok::<(), String>(()), |_, _| {}).await;
+            let result = if index == total - 1 {
+                cancel_install(app.handle().clone(), &state, &id)
+                    .await
+                    .unwrap();
+                Err("任务已取消".to_string())
+            } else if index == total - 2 {
+                Err("依赖安装失败".to_string())
+            } else {
+                Ok(())
+            };
+            finish_task(app.handle(), &state, &id, result, |_, ()| {}).await;
         }
 
         {
@@ -2676,6 +2891,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
                     instance_id: None,
                     instance_name: None,
                     reserved_home_path: None,
+                    install_worker_active: true,
                     logs: vec!["正在下载".to_string(), "正在解包".to_string()],
                     child: None,
                     remote: None,
@@ -2708,13 +2924,23 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
         }
 
         let listed = list_tasks(app.state::<AppState>()).await.unwrap();
-        assert!(
-            listed
+        assert!(listed
+            .iter()
+            .filter(|task| task.state == TaskState::Done)
+            .all(|task| task.logs.is_empty()));
+        for terminal_state in [TaskState::Error, TaskState::Cancelled] {
+            let task = listed
                 .iter()
-                .filter(|task| task.state != TaskState::Running)
-                .all(|task| task.logs.is_empty()),
-            "终态任务的日志不随列表下发"
-        );
+                .find(|task| task.state == terminal_state)
+                .unwrap();
+            assert_eq!(task.logs.len(), TERMINAL_LOG_LINES);
+            let suffix = if task.state == TaskState::Error {
+                "error: 依赖安装失败".to_string()
+            } else {
+                format!("第 {} 行", MAX_LOG_LINES - 1)
+            };
+            assert_eq!(task.logs.last(), Some(&suffix));
+        }
         let running = listed
             .iter()
             .find(|task| task.id == "t-running")
@@ -2779,15 +3005,12 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
 <<<DSH-EXIT>>>127<<<DSH-END>>>\n";
 
     fn answer_one_install_round(fake: &Arc<FakeTransport>, log: &str) {
-        fake.answering(FakeAnswer::fail(
-            crate::ssh::HostErrorKind::RemoteCommand,
-            "cat: 没有那个文件或目录",
-        ))
-        .answering(FakeAnswer::Done)
-        .answering(FakeAnswer::Pid(4242))
-        .answering(FakeAnswer::stdout(
-            crate::remote::testing::tail_stdout_after_exit(log, 0),
-        ));
+        fake.answering(FakeAnswer::failed(2, "没有工作区文件"))
+            .answering(FakeAnswer::stdout(marked(r#"{"replaced":true}"#)))
+            .answering(FakeAnswer::Pid(4242))
+            .answering(FakeAnswer::stdout(
+                crate::remote::testing::tail_stdout_after_exit(log, 0),
+            ));
     }
 
     #[tokio::test]
@@ -2823,7 +3046,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             "同一份拒绝不能被反复重试，一共起了 {starts} 次安装"
         );
         assert!(
-            err.discardable(),
+            matches!(&err, RemoteStepFailure::Confirmed(_)),
             "这是安装自己的失败，那半棵树可以清掉：{err:?}"
         );
         let said = err.message();
@@ -2843,10 +3066,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             &fake,
             "Done in 30.9s using pnpm v12.11.2\n<<<DSH-EXIT>>>0<<<DSH-END>>>\n",
         );
-        fake.answering(FakeAnswer::fail(
-            crate::ssh::HostErrorKind::RemoteCommand,
-            "cat: 没有那个文件或目录",
-        ));
+        fake.answering(FakeAnswer::failed(2, "没有模块清单"));
         let app = install_app(state_with(fake.clone()));
         running_install_task(&app, "t-1").await;
         let state = app.state::<AppState>();
@@ -2864,13 +3084,19 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
         .await;
         assert!(outcome.is_ok(), "{outcome:?}");
 
+        use base64::Engine as _;
+        let replacement =
+            regex::Regex::new(r"printf %s [^A-Za-z0-9]*([A-Za-z0-9+/=]{24,})").unwrap();
         let written: Vec<String> = fake
             .calls()
             .iter()
             .filter_map(|call| match call {
-                FakeCall::WriteFile(path, bytes) if path.ends_with("pnpm-workspace.yaml") => {
-                    Some(String::from_utf8_lossy(bytes).to_string())
-                }
+                FakeCall::Run(script) => replacement.captures(script).map(|parts| {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&parts[1])
+                        .unwrap();
+                    String::from_utf8(bytes).unwrap()
+                }),
                 _ => None,
             })
             .collect();
@@ -2890,13 +3116,9 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
         answer_one_install_round(&fake, IGNORED_BUILDS_LOG);
         answer_one_install_round(&fake, POSTINSTALL_FAILURE_LOG);
         answer_one_install_round(&fake, POSTINSTALL_FAILURE_LOG);
-        fake.answering(FakeAnswer::stdout(crate::remote::testing::marked(
-            "{\"ok\":true}",
-        )))
-        .answering(FakeAnswer::stdout(crate::remote::testing::marked(
-            "{\"ok\":true}",
-        )));
+        fake.answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
         answer_one_install_round(&fake, POSTINSTALL_FAILURE_LOG);
+        fake.answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
 
         let app = install_app(state_with(fake.clone()));
         running_install_task(&app, "t-1").await;
@@ -2905,7 +3127,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             install_layout(&remote_host(), Path::new("/launcher"), "0.1.0-rc.6").unwrap();
         layout.path_dirs = vec!["/home/demo/.nvm/versions/node/v22.14.0/bin".to_string()];
 
-        let outcome = install_remote_from_npm(
+        let outcome = run_remote_install_steps(
             app.handle(),
             &state,
             "t-1",
@@ -2913,11 +3135,11 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             &layout,
             Path::new("/home/demo/.local/share/pnpm/pnpm"),
             "0.1.0-rc.6",
+            true,
         )
         .await;
 
-        let err = outcome.expect_err("postinstall 失败不是安装成功");
-        let said = err.message();
+        let said = outcome.expect_err("postinstall 失败不是安装成功");
         assert!(
             said.contains("构建脚本执行失败"),
             "要说清是依赖的构建脚本失败：{said}"
@@ -2936,6 +3158,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 _ => None,
             })
             .collect();
+        assert_version_cleanups(&fake, &layout, 2);
         assert_eq!(spawns.len(), 4, "三轮失败加最后一次重试：{spawns:?}");
         for script in &spawns {
             assert!(
@@ -2946,12 +3169,148 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
         }
     }
 
+    fn assert_version_cleanups(fake: &FakeTransport, layout: &InstallLayout, expected: usize) {
+        let calls = fake.calls();
+        let cleanup_scripts: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                FakeCall::Run(script) if script.contains("rm -rf") => Some(script),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cleanup_scripts.len(), expected);
+        for script in cleanup_scripts {
+            assert!(script.contains(layout.dir.to_str().unwrap()), "{script}");
+            assert!(
+                !script.contains(layout.store_dir.to_str().unwrap()),
+                "{script}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_manifest_read_error_does_not_delete_or_build_the_checkout() {
+        for reply in [
+            FakeAnswer::failed(3, "Permission denied"),
+            FakeAnswer::fail(crate::ssh::HostErrorKind::Unreachable, "connection closed"),
+            FakeAnswer::stdout(marked(r#"{"data":"invalid base64"}"#)),
+        ] {
+            let fake = FakeTransport::new().answering(reply);
+            let app = install_app(state_with(fake.clone()));
+            running_install_task(&app, "t-1").await;
+            let state = app.state::<AppState>();
+            let layout =
+                install_layout(&remote_host(), Path::new("/launcher"), "0.1.0-rc.6").unwrap();
+
+            let err = run_remote_install_steps(
+                app.handle(),
+                &state,
+                "t-1",
+                &remote_target(),
+                &layout,
+                Path::new("/usr/bin/pnpm"),
+                "0.1.0-rc.6",
+                false,
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                err.contains("读取远端源码清单") && err.contains("未继续清理"),
+                "{err}"
+            );
+            assert!(matches!(fake.calls().as_slice(), [FakeCall::Run(script)]
+                if script.contains("apps/cli/package.json")));
+            assert_version_cleanups(&fake, &layout, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn source_install_cleans_the_version_after_a_confirmed_clone_or_build_failure() {
+        const EXIT_OK: &str = "<<<DSH-EXIT>>>0<<<DSH-END>>>\n";
+        const EXIT_FAILED: &str = "fixture command failure\n<<<DSH-EXIT>>>1<<<DSH-END>>>\n";
+        let tail = |log| crate::remote::testing::tail_stdout_after_exit(log, 0);
+        for clone_failed in [true, false] {
+            let fake = FakeTransport::new();
+            if clone_failed {
+                fake.answering(FakeAnswer::failed(2, "没有源码清单"))
+                    .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)))
+                    .answering(FakeAnswer::Pid(4242))
+                    .answering(FakeAnswer::stdout(tail(EXIT_FAILED)));
+            } else {
+                fake.answering(FakeAnswer::stdout(marked(r#"{"data":"e30="}"#)))
+                    .answering(FakeAnswer::Pid(4242))
+                    .answering(FakeAnswer::stdout(tail(EXIT_OK)))
+                    .answering(FakeAnswer::failed(2, "没有模块清单"))
+                    .answering(FakeAnswer::Pid(4243))
+                    .answering(FakeAnswer::stdout(tail(EXIT_FAILED)));
+            }
+            fake.answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
+            let app = install_app(state_with(fake.clone()));
+            running_install_task(&app, "t-1").await;
+            let state = app.state::<AppState>();
+            let layout =
+                install_layout(&remote_host(), Path::new("/launcher"), "0.1.0-rc.6").unwrap();
+
+            let err = run_remote_install_steps(
+                app.handle(),
+                &state,
+                "t-1",
+                &remote_target(),
+                &layout,
+                Path::new("/usr/bin/pnpm"),
+                "0.1.0-rc.6",
+                false,
+            )
+            .await
+            .unwrap_err();
+
+            let step = if clone_failed {
+                "-clone.log"
+            } else {
+                "-build.log"
+            };
+            assert!(err.contains(step), "{err}");
+            let calls = fake.calls();
+            assert!(
+                matches!(calls.last(), Some(FakeCall::Run(script)) if script.contains("rm -rf"))
+            );
+            assert_version_cleanups(&fake, &layout, if clone_failed { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_pending_builds_read_does_not_mark_the_install_complete() {
+        let fake = FakeTransport::new();
+        answer_install_start(&fake);
+        fake.answering(FakeAnswer::stdout(
+            crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
+        ))
+        .answering(FakeAnswer::failed(3, "Permission denied"));
+        let (state, root, host) = state_for_install(fake.clone(), "modules-read");
+        let app = install_app(state);
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+
+        let err = install_version_remote(app.handle(), &state, "t-1", &host, "0.1.0-rc.6")
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.contains("读取远端依赖构建清单") && err.contains("Permission denied"),
+            "{err}"
+        );
+        assert!(matches!(fake.calls().last(), Some(FakeCall::Run(script))
+            if script.contains("node_modules/.modules.yaml")));
+        assert!(!removed_anything(&fake));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn state_for_install(
         transport: Arc<dyn crate::ssh::HostTransport>,
         tag: &str,
     ) -> (AppState, PathBuf, Host) {
-        let root =
-            std::env::temp_dir().join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        let root = test_tmp_dir().join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         let host = Host {
             id: format!("host-{tag}"),
@@ -2965,6 +3324,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 ..Default::default()
             }),
             running: Default::default(),
+            lifecycle: Default::default(),
             tasks: Default::default(),
             host_transport: transport,
             host_statuses: Default::default(),
@@ -2981,7 +3341,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
         })
     }
 
-    fn answer_install_start(fake: &Arc<FakeTransport>) {
+    fn answer_install_tools_and_registry(fake: &Arc<FakeTransport>) {
         fake.answering(FakeAnswer::stdout(
             crate::remote::testing::environment_stdout(
                 crate::remote::testing::remote_tool(
@@ -2997,13 +3357,15 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 &["brew"],
             ),
         ))
-        .answering(FakeAnswer::stdout(marked("{\"exists\":true}")))
-        .answering(FakeAnswer::fail(
-            crate::ssh::HostErrorKind::RemoteCommand,
-            "cat: 没有那个文件或目录",
-        ))
-        .answering(FakeAnswer::Done)
-        .answering(FakeAnswer::Pid(4242));
+        .answering(FakeAnswer::stdout(marked(r#"{"complete":false}"#)))
+        .answering(FakeAnswer::stdout(marked(r#"["0.1.0-rc.6"]"#)));
+    }
+
+    fn answer_install_start(fake: &Arc<FakeTransport>) {
+        answer_install_tools_and_registry(fake);
+        fake.answering(FakeAnswer::failed(2, "没有工作区文件"))
+            .answering(FakeAnswer::stdout(marked(r#"{"replaced":true}"#)))
+            .answering(FakeAnswer::Pid(4242));
     }
 
     #[tokio::test]
@@ -3020,10 +3382,8 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 0,
             ),
         ))
-        .answering(FakeAnswer::fail(
-            crate::ssh::HostErrorKind::RemoteCommand,
-            "cat: 没有那个文件或目录",
-        ));
+        .answering(FakeAnswer::failed(2, "没有模块清单"))
+        .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
         let (state, root, host) = state_for_install(fake.clone(), "follow-timeout");
         let app = install_app(state);
         running_install_task(&app, "t-1").await;
@@ -3072,6 +3432,143 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             "没有装成的东西不该被登记"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn losing_the_spawn_receipt_preserves_directory_and_blocks_a_competing_retry() {
+        let fake = FakeTransport::new();
+        answer_install_tools_and_registry(&fake);
+        fake.answering(FakeAnswer::failed(2, "没有工作区文件"))
+            .answering(FakeAnswer::stdout(marked(r#"{"replaced":true}"#)))
+            .answering(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "transport closed before returning the receipt",
+            ));
+        let (state, root, host) = state_for_install(fake.clone(), "spawn-receipt");
+        let app = install_app(state);
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let err = install_version_remote(app.handle(), &state, "t-1", &host, "0.1.0-rc.6")
+            .await
+            .unwrap_err();
+        assert!(err.contains("没能确认"), "{err}");
+        assert!(!removed_anything(&fake));
+
+        fake.answering(FakeAnswer::failed(3, "无法确认远端安装已结束，目录已保留"));
+        running_install_task(&app, "t-2").await;
+        let retry = install_version_remote(app.handle(), &state, "t-2", &host, "0.1.0-rc.6")
+            .await
+            .unwrap_err();
+        assert!(retry.contains("安装占位"), "{retry}");
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| matches!(call, FakeCall::Spawn(_)))
+                .count(),
+            1
+        );
+        assert!(!removed_anything(&fake));
+
+        fake.answering(FakeAnswer::stdout(marked(r#"{"complete":false}"#)))
+            .answering(FakeAnswer::stdout(marked(r#"["0.1.0-rc.6"]"#)))
+            .answering(FakeAnswer::failed(2, "没有工作区文件"))
+            .answering(FakeAnswer::stdout(marked(r#"{"replaced":true}"#)))
+            .answering(FakeAnswer::Pid(4243))
+            .answering(FakeAnswer::stdout(
+                crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
+            ))
+            .answering(FakeAnswer::failed(2, "没有模块清单"))
+            .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
+        running_install_task(&app, "t-3").await;
+        install_version_remote(app.handle(), &state, "t-3", &host, "0.1.0-rc.6")
+            .await
+            .unwrap();
+        assert!(!removed_anything(&fake));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retry_uses_the_completed_install_when_its_previous_receipt_was_lost() {
+        let fake = FakeTransport::new();
+        answer_install_start(&fake);
+        fake.answering(FakeAnswer::stdout(
+            crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
+        ))
+        .answering(FakeAnswer::failed(2, "没有模块清单"))
+        .answering(FakeAnswer::fail(
+            crate::ssh::HostErrorKind::Unreachable,
+            "完成状态回执丢失",
+        ));
+        let (state, root, host) = state_for_install(fake.clone(), "completion-receipt");
+        let app = install_app(state);
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let err = install_version_remote(app.handle(), &state, "t-1", &host, "0.1.0-rc.6")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("没能确认") && err.contains("目录已保留"),
+            "{err}"
+        );
+
+        let previous_calls = fake.calls().len();
+        fake.answering(FakeAnswer::stdout(marked(r#"{"complete":true}"#)));
+        running_install_task(&app, "t-2").await;
+        let record = install_version_remote(app.handle(), &state, "t-2", &host, "0.1.0-rc.6")
+            .await
+            .unwrap();
+        assert_eq!(record.version, "0.1.0-rc.6");
+        assert_eq!(fake.calls().len(), previous_calls + 1);
+        assert!(!removed_anything(&fake));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_workspace_read_leaves_existing_remote_files_alone() {
+        let fake = FakeTransport::new();
+        answer_install_tools_and_registry(&fake);
+        fake.answering(FakeAnswer::failed(3, "Permission denied"));
+        let (state, root, host) = state_for_install(fake.clone(), "workspace-read");
+        let app = install_app(state);
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let err = install_version_remote(app.handle(), &state, "t-1", &host, "0.1.0-rc.6")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("读取远端安装工作区配置") && err.contains("Permission denied"),
+            "{err}"
+        );
+        assert!(!removed_anything(&fake));
+        assert!(!fake.calls().iter().any(
+            |call| matches!(call, FakeCall::Run(script) if script.contains("dsh_expected="))
+                || matches!(call, FakeCall::Spawn(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_workspace_edit_is_not_overwritten_or_cleaned_up() {
+        let fake = FakeTransport::new();
+        answer_install_tools_and_registry(&fake);
+        fake.answering(FakeAnswer::stdout(marked(
+            r#"{"data":"cGFja2FnZXM6IFsuXQo="}"#,
+        )))
+        .answering(FakeAnswer::stdout(marked(r#"{"replaced":false}"#)));
+        let (state, root, host) = state_for_install(fake.clone(), "workspace-edit");
+        let app = install_app(state);
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let err = install_version_remote(app.handle(), &state, "t-1", &host, "0.1.0-rc.6")
+            .await
+            .unwrap_err();
+        assert!(err.contains("pnpm-workspace.yaml 已更改"), "{err}");
+        assert!(!removed_anything(&fake));
+        assert!(!fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, FakeCall::Spawn(_))));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -3219,7 +3716,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     }
 
     fn local_install_scratch(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_tmp_dir().join(format!(
             "dsh-install-{tag}-{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -3232,6 +3729,197 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
         std::fs::read_to_string(root.join(format!("runs-{tag}")))
             .map(|log| log.lines().count())
             .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    fn write_test_tool(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_install(
+        state: &State<'_, AppState>,
+        id: &str,
+        ready: impl Fn(&TaskInfo) -> bool,
+    ) -> TaskInfo {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(task) = state.tasks.lock().await.get(id).filter(|task| ready(task)) {
+                    break task.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("安装任务未达到预期状态")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_can_retry_after_template_failure_and_cancellation() {
+        let root = local_install_scratch("template-retry");
+        let mut state = state_with(crate::remote::testing::idle());
+        state.config_path = root.join("config.json");
+        state.data_dir = root.join("data");
+        let tool_bin = root.join("tools");
+        std::fs::create_dir_all(&tool_bin).unwrap();
+        let node = tool_bin.join("node");
+        let npm = tool_bin.join("npm");
+        let pnpm = tool_bin.join("pnpm");
+        let registry = "https://registry.example.invalid/npm";
+        let npm_versions = r#"
+[ "$(command -v node)" = "$(dirname -- "$0")/node" ]
+[ "$*" = "view @deepseek-ai/dsh versions --json --registry https://registry.example.invalid/npm" ]
+printf '["0.1.0-rc.6"]'
+"#;
+        write_test_tool(&npm, "echo 'fixture registry failure' >&2; exit 1");
+        write_test_tool(
+            &pnpm,
+            r#"
+if [ "$1" = "--version" ]; then printf '12.11.2\n'; exit; fi
+[ "$1" = "install" ]
+case " $* " in *" --registry https://registry.example.invalid/npm "*) ;; *) exit 1 ;; esac
+mkdir -p "$3/node_modules/@deepseek-ai/dsh/lib"
+printf 'fixture\n' > "$3/node_modules/@deepseek-ai/dsh/lib/bin.js"
+"#,
+        );
+        write_test_tool(&node, "echo 'fixture template failure' >&2; exit 1");
+        let host = &mut state.config.get_mut().unwrap().hosts[0];
+        host.registry = Some(format!(" {registry} "));
+        host.toolchain_overrides.node = Some(node.clone());
+        host.toolchain_overrides.pnpm = Some(pnpm);
+        host.toolchain.node = Some(crate::config::BoundTool {
+            path: node.clone(),
+            version: "v26.0.0".to_string(),
+        });
+        let app = install_app(state);
+        let state = app.state::<AppState>();
+        let start = || {
+            start_create_instance_task(
+                app.handle().clone(),
+                app.state::<AppState>(),
+                "0.1.0-rc.6".to_string(),
+                "0.1.0-rc.6".to_string(),
+                None,
+                true,
+                None,
+            )
+        };
+
+        let failed_lookup = start().await.unwrap();
+        let failed = wait_for_install(&state, &failed_lookup, |task| {
+            task.state == TaskState::Error
+        })
+        .await;
+        assert!(failed
+            .logs
+            .iter()
+            .any(|line| line.contains("fixture registry failure")));
+        assert!(!state.data_dir.join("versions").exists());
+
+        write_test_tool(&npm, npm_versions);
+        let first = start().await.unwrap();
+        let failed = wait_for_install(&state, &first, |task| task.state == TaskState::Error).await;
+        assert!(failed
+            .logs
+            .iter()
+            .any(|line| line.contains("fixture template failure")));
+        {
+            let cfg = state.config.lock().unwrap();
+            assert!(cfg.versions.is_empty() && cfg.homes.is_empty() && cfg.instances.is_empty());
+        }
+        assert!(!state.config_path.exists());
+
+        write_test_tool(&node, "echo 'fixture warmup started'; exec /bin/sleep 10");
+        let second = start().await.unwrap();
+        wait_for_install(&state, &second, |task| {
+            task.logs
+                .iter()
+                .any(|line| line.contains("fixture warmup started"))
+        })
+        .await;
+        cancel_install(app.handle().clone(), &state, &second)
+            .await
+            .unwrap();
+        let cancelled = wait_for_install(&state, &second, |task| !task.holds_install_slot()).await;
+        assert_eq!(cancelled.state, TaskState::Cancelled);
+        assert!(cancelled
+            .logs
+            .iter()
+            .any(|line| line.contains("fixture warmup started")));
+        assert!(!state.config_path.exists());
+
+        write_test_tool(
+            &node,
+            r#"
+mkdir -p "$DSH_HOME/profiles/web"
+printf '{}\n' > "$DSH_HOME/profiles/web/package.json"
+printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
+"#,
+        );
+        let third = start().await.unwrap();
+        let done = wait_for_install(&state, &third, |task| task.state == TaskState::Done).await;
+        assert!(done.logs.iter().any(|line| line.contains("dsh web: http")));
+        assert!(done
+            .logs
+            .iter()
+            .all(|line| !line.contains("fixture-secret")));
+        let cfg: crate::config::Config =
+            serde_json::from_slice(&std::fs::read(&state.config_path).unwrap()).unwrap();
+        assert_eq!(
+            (cfg.versions.len(), cfg.homes.len(), cfg.instances.len()),
+            (1, 1, 1)
+        );
+        assert_eq!(cfg.instances[0].home_id, cfg.homes[0].id);
+        assert_eq!(cfg.instances[0].version_id, cfg.versions[0].id);
+        assert!(cfg.homes[0]
+            .path
+            .join("profiles/__temp__/package.json")
+            .is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_worker_keeps_the_version_slot_until_cleanup_finishes() {
+        let app = install_app(state_with(crate::remote::testing::idle()));
+        running_install_task(&app, "t-old").await;
+        let state = app.state::<AppState>();
+        {
+            let mut tasks = state.tasks.lock().await;
+            let old = tasks.get_mut("t-old").unwrap();
+            old.host_id = crate::config::LOCAL_HOST_ID.to_string();
+        }
+        cancel_install(app.handle().clone(), &state, "t-old")
+            .await
+            .unwrap();
+        let err = start_create_instance_task(
+            app.handle().clone(),
+            app.state::<AppState>(),
+            "0.1.0-rc.6".to_string(),
+            "0.1.0-rc.6".to_string(),
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("收尾"), "{err}");
+        assert!(remove_task(app.state::<AppState>(), "t-old".to_string())
+            .await
+            .is_err());
+        finish_task(
+            app.handle(),
+            &state,
+            "t-old",
+            Err::<(), _>("任务已取消".to_string()),
+            |_, _| {},
+        )
+        .await;
+        assert!(remove_task(app.state::<AppState>(), "t-old".to_string())
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -3247,8 +3935,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
             app.handle(),
             &state,
             "t-1",
-            &dir,
-            &root.join("store"),
+            &install_layout(&Host::local(), &root, "0.1.0-rc.6").unwrap(),
             &pnpm,
             "0.1.0-rc.6",
         )
@@ -3268,7 +3955,6 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     #[tokio::test]
     async fn a_local_install_that_keeps_refusing_ends_in_a_failure() {
         let root = local_install_scratch("local-refuse");
-        let dir = root.join("versions/0.1.0-rc.6");
         let pnpm = fake_pnpm(&root, "refuse", None);
         let app = install_app(state_with(crate::remote::testing::idle()));
         running_install_task(&app, "t-1").await;
@@ -3278,8 +3964,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
             app.handle(),
             &state,
             "t-1",
-            &dir,
-            &root.join("store"),
+            &install_layout(&Host::local(), &root, "0.1.0-rc.6").unwrap(),
             &pnpm,
             "0.1.0-rc.6",
         )
@@ -3299,23 +3984,18 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
     #[tokio::test]
     async fn a_local_build_script_failure_after_approval_is_not_reported_as_an_unknown_approval() {
         let root = local_install_scratch("local-postinstall");
-        let dir = root.join("versions/0.1.0-rc.6");
+        let layout = install_layout(&Host::local(), &root, "0.1.0-rc.6").unwrap();
+        let other_task = layout.store_dir.join("other-download");
+        std::fs::create_dir_all(&layout.store_dir).unwrap();
+        std::fs::write(&other_task, "用作另一个任务的缓存").unwrap();
         let pnpm = fake_pnpm_that_fails_a_build_script(&root, "postinstall");
         let app = install_app(state_with(crate::remote::testing::idle()));
         running_install_task(&app, "t-1").await;
         let state = app.state::<AppState>();
 
-        let err = install_via_pnpm(
-            app.handle(),
-            &state,
-            "t-1",
-            &dir,
-            &root.join("store"),
-            &pnpm,
-            "0.1.0-rc.6",
-        )
-        .await
-        .expect_err("postinstall 失败不是安装成功");
+        let err = install_via_pnpm(app.handle(), &state, "t-1", &layout, &pnpm, "0.1.0-rc.6")
+            .await
+            .expect_err("postinstall 失败不是安装成功");
 
         assert!(
             err.contains("postinstall") && err.contains("127"),
@@ -3325,6 +4005,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
             !err.contains("还不认识的批准方式"),
             "第 1 轮的拒绝不能拿来解释后面的失败：{err}"
         );
+        assert!(other_task.is_file());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -3499,7 +4180,7 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
             pid: 4242,
         };
 
-        stop_run_on_cancel(&state, "t-1", &run).await;
+        stop_run_on_cancel(&state, "t-1", &run).await.unwrap();
 
         assert_eq!(
             fake.calls()[0],

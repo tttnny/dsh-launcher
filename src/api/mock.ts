@@ -39,6 +39,7 @@ interface MockDb {
   settings: LauncherSettings
   running: Record<string, InstanceStatus>
   path_link: Record<string, string | null>
+  iconSources?: Record<string, string>
 }
 
 function localHost(): Host {
@@ -218,6 +219,52 @@ function saveDb(db: MockDb) {
   localStorage.setItem(MOCK_KEY, JSON.stringify(db))
 }
 
+const mockIconImages = [
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQiZ0GAAHYASCYQfSoAAAAAElFTkSuQmCC',
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOodJgKAAKEAU84sH/RAAAAAElFTkSuQmCC',
+]
+
+function newMockFileIcon(): string {
+  return 'local:' + uuid()
+}
+
+function dedicatedHomesOf(db: MockDb, host: Host, version: DshVersion) {
+  return db.homes.filter(
+    (home) =>
+      (home.host_id ?? LOCAL_HOST_ID) === host.id &&
+      home.path === version.dedicated_home,
+  )
+}
+
+function dedicatedHomeUsers(db: MockDb, host: Host, version: DshVersion) {
+  const ids = new Set(
+    dedicatedHomesOf(db, host, version).map((home) => home.id),
+  )
+  return db.instances
+    .filter(
+      (instance) =>
+        (instance.host_id ?? LOCAL_HOST_ID) === host.id &&
+        instance.version_id !== version.id &&
+        ids.has(instance.home_id),
+    )
+    .map((instance) => instance.name)
+}
+
+function refuseRunningProfile(db: MockDb, homeId: string, profile: string) {
+  const users = db.instances.filter((instance) => {
+    const status = db.running[instance.id]
+    return (
+      instance.home_id === homeId &&
+      status?.profile === profile &&
+      (status.state === 'running' || status.state === 'starting')
+    )
+  })
+  if (users.length)
+    throw new Error(
+      `请先停止正在使用该 Profile 的实例：${users.map((instance) => instance.name).join('、')}`,
+    )
+}
+
 function uuid(): string {
   return 'xxxxxxxx-xxxx-4xxx'.replace(/x/g, () =>
     ((Math.random() * 16) | 0).toString(16),
@@ -239,6 +286,23 @@ function emitTaskLog(l: TaskLog) {
 }
 
 const mockTasks = new Map<string, TaskInfo>()
+const terminalTaskLogLines = 50
+
+export function snapshotTaskLogs({
+  state,
+  logs,
+}: Pick<TaskInfo, 'state' | 'logs'>) {
+  switch (state) {
+    case 'done':
+      return []
+    case 'error':
+    case 'cancelled':
+      return logs.slice(-terminalTaskLogLines)
+    case 'running':
+      return logs.slice()
+  }
+}
+
 const mockProfiles: Record<string, string[]> = {}
 const mockNativeStore: Record<string, PluginView> = {}
 const mockToolchainOverrides: Record<
@@ -829,6 +893,7 @@ export async function mockCall<T>(
         .filter((v) => (v.host_id ?? LOCAL_HOST_ID) === host.id)
         .map((v) => ({
           ...v,
+          dedicated_home_users: dedicatedHomeUsers(db, host, v),
           bin_ready: v.bin_ready ?? true,
           path_linked: (db.path_link[host.id] ?? null) === v.id,
         })) as T
@@ -1065,9 +1130,9 @@ export async function mockCall<T>(
       return mockRuntimeStatus(hostId) as T
     }
     case 'list_tasks': {
-      return [...mockTasks.values()].sort(
-        (a, b) => b.created_at - a.created_at,
-      ) as T
+      return [...mockTasks.values()]
+        .sort((a, b) => b.created_at - a.created_at)
+        .map((task) => ({ ...task, logs: snapshotTaskLogs(task) })) as T
     }
     case 'remove_task': {
       const id = String(args?.id)
@@ -1096,26 +1161,36 @@ export async function mockCall<T>(
       const id = String(args?.id)
       const host = hostOf(db, hostIdArg(cmd, args))
       refuseUnreachable(host)
-      if (db.instances.some((i) => i.version_id === id))
-        fail('该版本仍被实例引用，无法删除')
       const removed = db.versions.find(
-        (v) => v.id === id && (v.host_id ?? LOCAL_HOST_ID) === host.id,
+        (version) =>
+          version.id === id && (version.host_id ?? LOCAL_HOST_ID) === host.id,
       )
-      db.versions = db.versions.filter((v) => v.id !== id)
-      if (removed) {
-        const same = (a: string, b: string) =>
-          host.id === LOCAL_HOST_ID
-            ? a.replace(/\\/g, '/').toLowerCase() ===
-              b.replace(/\\/g, '/').toLowerCase()
-            : a === b
-        db.homes = db.homes.filter(
-          (h) =>
-            !(
-              (h.host_id ?? LOCAL_HOST_ID) === host.id &&
-              same(h.path, removed.dedicated_home)
-            ),
+      if (!removed) fail('该主机下没有这个版本')
+      if (
+        args?.expectedDedicatedHome &&
+        removed.dedicated_home !== args.expectedDedicatedHome
+      )
+        fail('专属数据目录已更改，请重新确认删除版本')
+      if (
+        !args?.keepDedicatedHome &&
+        dedicatedHomeUsers(db, host, removed).length === 0
+      ) {
+        const ids = new Set(
+          dedicatedHomesOf(db, host, removed).map((home) => home.id),
         )
+        db.homes = db.homes.filter((home) => !ids.has(home.id))
       }
+      for (const instance of db.instances.filter(
+        (entry) => entry.version_id === id,
+      )) {
+        delete db.running[instance.id]
+        if (db.settings.last_instance_id === instance.id)
+          db.settings.last_instance_id = null
+      }
+      db.instances = db.instances.filter(
+        (instance) => instance.version_id !== id,
+      )
+      db.versions = db.versions.filter((version) => version.id !== id)
       if (db.path_link[host.id] === id) db.path_link[host.id] = null
       saveDb(db)
       return undefined as T
@@ -1187,6 +1262,7 @@ export async function mockCall<T>(
         fail('实例不存在')
       db.instances = db.instances.filter((i) => i.id !== id)
       delete db.running[id]
+      if (db.iconSources) delete db.iconSources[id]
       if (db.settings.last_instance_id === id)
         db.settings.last_instance_id = null
       saveDb(db)
@@ -1216,7 +1292,20 @@ export async function mockCall<T>(
         input.port <= 65535
           ? input.port
           : null
-      const updated = { ...input, port, host_id: existing.host_id }
+      const homeChanged = existing.home_id !== input.home_id
+      const status = db.running[input.id]?.state
+      if (homeChanged && (status === 'running' || status === 'starting'))
+        fail('请先停止实例，再更改数据目录')
+      const updated = {
+        ...input,
+        port,
+        host_id: existing.host_id,
+        icon:
+          homeChanged &&
+          (existing.icon === 'local' || existing.icon?.startsWith('local:'))
+            ? newMockFileIcon()
+            : existing.icon,
+      }
       db.instances = db.instances.map((i) => (i.id === input.id ? updated : i))
       saveDb(db)
       return updated as T
@@ -1297,6 +1386,7 @@ export async function mockCall<T>(
         ),
       )
       const oldName = String(args?.old_name ?? '')
+      refuseRunningProfile(db, homeId, oldName)
       const newName = String(args?.new_name ?? '').trim()
       if (!newName) fail('Profile 名称不能为空')
       if (newName === '__temp__' || newName === 'node_modules')
@@ -1332,6 +1422,7 @@ export async function mockCall<T>(
         ),
       )
       const name = String(args?.name ?? '')
+      refuseRunningProfile(db, homeId, name)
       if (name === '__temp__' || name === 'node_modules')
         fail(`「${name}」为保留名称，不能删除`)
       const home = db.homes.find((h) => h.id === homeId)
@@ -1509,13 +1600,36 @@ export async function mockCall<T>(
     }
     case 'get_launcher_directory':
       return LOCAL_DATA_DIR as T
-    case 'pending_deep_link':
+    case 'take_window_action':
       return null as T
     case 'set_instance_icon':
     case 'clear_instance_icon':
+    case 'read_instance_icon': {
+      const instanceId = String(args?.instanceId)
+      const instance = db.instances.find((entry) => entry.id === instanceId)
+      if (!instance) fail('实例不存在')
+      const sources = (db.iconSources ??= {})
+      if (cmd === 'read_instance_icon') {
+        const source = sources[instanceId]
+        if (!instance.icon || !source) return null as T
+        const index = [...source].reduce(
+          (sum, char) => sum + char.charCodeAt(0),
+          0,
+        )
+        return mockIconImages[index % mockIconImages.length] as T
+      }
+      if (cmd === 'clear_instance_icon') {
+        instance.icon = null
+        delete sources[instanceId]
+      } else {
+        const source = String(args?.source ?? '').trim()
+        if (!source) fail('图标来源不能为空')
+        instance.icon = /^https?:\/\//.test(source) ? source : newMockFileIcon()
+        sources[instanceId] = source
+      }
+      saveDb(db)
       return undefined as T
-    case 'read_instance_icon':
-      return null as T
+    }
     case 'open_instance_terminal':
       return `DSH ${String(argOf(args, cmd, 'instanceId') ?? '')}` as T
     case 'list_instance_status': {
@@ -1606,6 +1720,7 @@ export async function mockCall<T>(
         return refusal('unknown-plugin') as T
       bundle.enabled = input.enabled
       return {
+        instanceId,
         changed: true,
         application: 'applied',
         stage: 'enable',
@@ -1638,6 +1753,7 @@ export async function mockCall<T>(
       }
       view.bundles.splice(index, 1)
       return {
+        instanceId,
         changed: true,
         application: 'applied',
         stage: 'remove',

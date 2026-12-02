@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Modal } from '@arco-design/web-vue'
+import { Message, Modal } from '@arco-design/web-vue'
 import { api } from '@/api'
 import { useAction } from '@/composables/useAction'
 import { useCopy } from '@/composables/useCopy'
@@ -18,8 +18,8 @@ const {
   profilesError,
   loadForHome,
   invalidateHome,
-  forgetSelection,
-  forgetHome,
+  profilesByHome,
+  loadingByHome,
 } = useProfiles()
 
 const hostLabel = computed(() => {
@@ -87,7 +87,7 @@ const dirAction = useAction((id: string) => api.openHomeDirectory(id), {
 const removeAction = useAction(
   async (id: string, name: string) => {
     await api.removeHome(id, store.currentHostId)
-    forgetHome(id)
+    invalidateHome(id)
     await store.refreshHomes(store.currentHostId)
     return name
   },
@@ -111,9 +111,15 @@ function confirmRemoveHome(home: DshHome) {
   })
 }
 
-const profiles = ref<string[]>([])
-const profilesLoading = ref(false)
-const profilesErrorMsg = ref('')
+const profiles = computed(
+  () => profilesByHome[selectedHomeId.value ?? ''] ?? [],
+)
+const profilesLoading = computed(
+  () => !!loadingByHome[selectedHomeId.value ?? ''],
+)
+const profilesErrorMsg = computed(
+  () => profilesError[selectedHomeId.value ?? ''] ?? '',
+)
 const adding = ref(false)
 const newName = ref('')
 const renaming = ref<string | null>(null)
@@ -130,30 +136,16 @@ function resetEditors() {
   copyValue.value = ''
 }
 
-async function loadProfiles() {
+async function loadProfiles(fresh = false) {
   const homeId = selectedHomeId.value
-  profiles.value = []
-  profilesErrorMsg.value = ''
-  if (!homeId) {
-    profilesLoading.value = false
-    return
-  }
-  profilesLoading.value = true
-  const list = await loadForHome(homeId)
-  if (selectedHomeId.value !== homeId) return
-  if (list === undefined) {
-    profilesErrorMsg.value = profilesError[homeId] || '读取失败'
-  } else {
-    profiles.value = list
-  }
-  profilesLoading.value = false
+  if (homeId) await loadForHome(homeId, fresh)
 }
 
 watch(
   selectedHomeId,
   () => {
     resetEditors()
-    void loadProfiles()
+    void loadProfiles(true)
   },
   { immediate: true },
 )
@@ -195,6 +187,7 @@ async function submitAdd() {
 }
 
 function startRename(name: string) {
+  if (warnIfRunning(name)) return
   adding.value = false
   copying.value = null
   renaming.value = name
@@ -222,13 +215,10 @@ async function submitRename() {
     renaming.value = null
     return
   }
+  if (warnIfRunning(oldName)) return
   const renamed = await renameAction.run(homeId, oldName, next)
   if (renamed === undefined) return
   invalidateHome(homeId)
-  forgetSelection(
-    oldName,
-    store.instancesOfHome(homeId).map((i) => i.id),
-  )
   await store.refreshInstances()
   renaming.value = null
   await loadProfiles()
@@ -287,6 +277,28 @@ function lastUsersOf(name: string) {
   )
 }
 
+function runningUsersOf(name: string) {
+  return homeInstances.value.filter((inst) => {
+    const status = store.statusOf(inst.id)
+    return (
+      (status.state === 'starting' || status.state === 'running') &&
+      status.profile === name
+    )
+  })
+}
+
+function runningImpact(name: string): string {
+  const users = runningUsersOf(name)
+  if (!users.length) return ''
+  return `实例「${users.map((inst) => inst.name).join('」「')}」正在使用这个 Profile。请先停止这些实例，再重命名或删除。`
+}
+
+function warnIfRunning(name: string): boolean {
+  const impact = runningImpact(name)
+  if (impact) Message.warning(impact)
+  return !!impact
+}
+
 function deleteImpact(name: string): string {
   const defaults = defaultUsersOf(name).map((i) => i.name)
   const lasts = lastUsersOf(name).map((i) => i.name)
@@ -303,6 +315,7 @@ function deleteImpact(name: string): string {
 }
 
 function onDeleteProfile(name: string) {
+  if (warnIfRunning(name)) return
   const homeId = selectedHomeId.value
   if (!homeId) return
   Modal.confirm({
@@ -317,13 +330,10 @@ function onDeleteProfile(name: string) {
     cancelText: '取消',
     okButtonProps: { status: 'danger' },
     onOk: async () => {
+      if (warnIfRunning(name)) return
       const deleted = await deleteAction.run(homeId, name)
       if (deleted === undefined) return
       invalidateHome(homeId)
-      forgetSelection(
-        name,
-        store.instancesOfHome(homeId).map((i) => i.id),
-      )
       await store.refreshInstances()
       await loadProfiles()
     },
@@ -570,6 +580,9 @@ function busyProfile(name: string): boolean {
                   >{{ inst.name }}</span
                 >
               </div>
+              <span v-if="runningImpact(p)" class="row-meta">
+                {{ runningImpact(p) }}
+              </span>
             </div>
             <a-dropdown trigger="click" position="br" :hide-on-select="true">
               <button class="icon-btn" title="更多">

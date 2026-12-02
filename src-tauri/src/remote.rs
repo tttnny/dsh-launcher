@@ -4,6 +4,7 @@ use crate::ssh::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::Duration;
 
 pub const MARK: &str = "<<<DSH-JSON>>>";
@@ -209,6 +210,7 @@ pub struct TailChunk {
     pub text: String,
     pub offset: u64,
     pub alive: bool,
+    pub ready_url: Option<String>,
 }
 
 pub const MAX_TAIL_BYTES: usize = 256 * 1024;
@@ -227,13 +229,46 @@ pub async fn tail(
     pid: i32,
     wait_secs: u64,
 ) -> Result<TailChunk, HostError> {
+    read_tail(
+        transport,
+        host,
+        tail_script(log_path, offset, pid, wait_secs),
+        wait_secs,
+    )
+    .await
+}
+
+pub(crate) async fn tail_instance(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    log_path: &str,
+    offset: u64,
+    pid: i32,
+    wait_secs: u64,
+) -> Result<TailChunk, HostError> {
+    read_tail(
+        transport,
+        host,
+        instance_tail_script(log_path, offset, pid, wait_secs, READ_INSTANCE_READY),
+        wait_secs,
+    )
+    .await
+}
+
+async fn read_tail(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    script: String,
+    wait_secs: u64,
+) -> Result<TailChunk, HostError> {
     #[derive(Deserialize)]
     struct Chunk {
         offset: u64,
         data: String,
         alive: bool,
+        #[serde(default)]
+        ready: String,
     }
-    let script = tail_script(log_path, offset, pid, wait_secs);
     let out = transport
         .run(host, RemoteCall::within(script, budget_for(wait_secs)))
         .await?;
@@ -246,6 +281,7 @@ pub async fn tail(
         text: String::from_utf8_lossy(&bytes).to_string(),
         offset: chunk.offset,
         alive: chunk.alive,
+        ready_url: decode_ready_url(&chunk.ready)?,
     })
 }
 
@@ -364,34 +400,67 @@ pub async fn log_size(
     Ok(parse_marked::<Size>(&out)?.offset)
 }
 
-pub async fn file_ready(
-    transport: &dyn HostTransport,
-    host: &RemoteHost,
-    path: &str,
-) -> Result<bool, HostError> {
-    #[derive(Deserialize)]
-    struct Ready {
-        ready: bool,
-    }
-    let out = transport
-        .run(host, RemoteCall::new(file_ready_script(path)))
-        .await?;
-    Ok(parse_marked::<Ready>(&out)?.ready)
-}
-
 pub async fn process_start_time(
     transport: &dyn HostTransport,
     host: &RemoteHost,
     pid: i32,
 ) -> Result<Option<u64>, HostError> {
-    #[derive(Deserialize)]
-    struct Started {
-        started_at: Option<u64>,
-    }
+    Ok(observe_process_start(transport, host, pid)
+        .await?
+        .started_at)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProcessStart {
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub gone: bool,
+}
+
+pub(crate) async fn observe_process_start(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    pid: i32,
+) -> Result<ProcessStart, HostError> {
     let out = transport
         .run(host, RemoteCall::new(start_time_script(pid)))
         .await?;
-    Ok(parse_marked::<Started>(&out)?.started_at)
+    parse_marked(&out)
+}
+
+pub(crate) async fn cli_layout(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    version_dir: &Path,
+) -> Result<(bool, bool), HostError> {
+    #[derive(Deserialize)]
+    struct Layout {
+        checkout: bool,
+        ready: bool,
+    }
+    let out = transport
+        .run(host, RemoteCall::new(cli_layout_script(version_dir)))
+        .await?;
+    let layout = parse_marked::<Layout>(&out)?;
+    Ok((layout.checkout, layout.ready))
+}
+
+fn cli_layout_script(version_dir: &Path) -> String {
+    format!(
+        "{}\nprintf '<<<DSH-JSON>>>{{\"checkout\":%s,\"ready\":%s}}<<<DSH-END>>>' \"$dsh_checkout\" \"$dsh_ready\"",
+        cli_layout_probe(version_dir)
+    )
+}
+
+fn cli_layout_probe(version_dir: &Path) -> String {
+    format!(
+        "dsh_checkout=false\ndsh_ready=false\n\
+         if [ -f {} ]; then dsh_checkout=true; dsh_bin={}; else dsh_bin={}; fi\n\
+         if [ -f \"$dsh_bin\" ] && [ -s \"$dsh_bin\" ]; then dsh_ready=true; fi",
+        quote(&version_dir.join("apps/cli/package.json").to_string_lossy()),
+        quote(&crate::launch::version_bin_for_layout(version_dir, true).to_string_lossy()),
+        quote(&crate::launch::version_bin_for_layout(version_dir, false).to_string_lossy()),
+    )
 }
 
 pub async fn read_file_optional(
@@ -421,23 +490,176 @@ pub async fn remove_dir(
     decode_ack(&out)
 }
 
+pub async fn remove_file(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    path: &str,
+) -> Result<(), HostError> {
+    let script = format!(
+        "rm -f -- {} && printf '%s' '{}' ",
+        quote(path),
+        r#"<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>"#,
+    );
+    let out = transport.run(host, RemoteCall::new(script)).await?;
+    decode_ack(&out)
+}
+
+pub(crate) async fn copy_icon_file(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    from: &str,
+    to: &str,
+) -> Result<(), HostError> {
+    let out = transport
+        .run(host, RemoteCall::new(copy_icon_file_script(from, to)))
+        .await?;
+    decode_ack(&out)
+}
+
+fn copy_icon_file_script(from: &str, to: &str) -> String {
+    format!(
+        "dsh_from={}\ndsh_to={}\n{COPY_ICON_FILE}",
+        quote(from),
+        quote(to)
+    )
+}
+
 pub async fn npm_has_version(
     transport: &dyn HostTransport,
     host: &RemoteHost,
-    package: &str,
+    version: &str,
     registry: Option<&str>,
 ) -> Result<bool, HostError> {
-    #[derive(Deserialize)]
-    struct Answer {
-        exists: bool,
-    }
     let out = transport
         .run(
             host,
-            RemoteCall::new(npm_has_version_script(package, registry)).with_login_shell(),
+            RemoteCall::within(npm_version_list_script(registry), NPM_VIEW_TIMEOUT)
+                .with_login_shell(),
         )
         .await?;
-    Ok(parse_marked::<Answer>(&out)?.exists)
+    let versions = parse_marked::<Vec<String>>(&out)?;
+    Ok(versions.iter().any(|published| published == version))
+}
+
+pub(crate) struct InstallClaim {
+    node: String,
+    records: String,
+    complete: String,
+    owner: String,
+    bin_probe: String,
+}
+
+impl InstallClaim {
+    pub(crate) fn new(
+        node: &Path,
+        data_dir: &Path,
+        version_dir: &Path,
+        version: &str,
+        task_id: &str,
+    ) -> Self {
+        Self {
+            node: node.to_string_lossy().into_owned(),
+            records: data_dir
+                .join(".install-locks")
+                .join(format!("{version}.owners"))
+                .to_string_lossy()
+                .into_owned(),
+            complete: version_dir
+                .join(".dsh-launcher-install-complete")
+                .to_string_lossy()
+                .into_owned(),
+            owner: task_id.to_string(),
+            bin_probe: cli_layout_probe(version_dir),
+        }
+    }
+
+    pub(crate) async fn acquire(
+        &self,
+        transport: &dyn HostTransport,
+        host: &RemoteHost,
+    ) -> Result<bool, HostError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            complete: bool,
+        }
+        let out = self.run(transport, host, "claim", &[]).await?;
+        Ok(parse_marked::<Answer>(&out)?.complete)
+    }
+
+    pub(crate) async fn run_owned(
+        &self,
+        transport: &dyn HostTransport,
+        host: &RemoteHost,
+        script: String,
+    ) -> Result<RemoteOutput, HostError> {
+        let argv = ["/bin/bash".to_string(), "-c".to_string(), script];
+        self.run(transport, host, "run", &argv).await
+    }
+
+    pub(crate) async fn mark_complete(
+        &self,
+        transport: &dyn HostTransport,
+        host: &RemoteHost,
+    ) -> Result<(), HostError> {
+        let out = self
+            .run(transport, host, "run", &self.complete_argv())
+            .await?;
+        decode_ack(&out)
+    }
+
+    fn complete_argv(&self) -> [String; 5] {
+        [
+            "/bin/bash".to_string(),
+            "-c".to_string(),
+            format!("{}\n{COMPLETE_INSTALL}", self.bin_probe),
+            "dsh-install-complete".to_string(),
+            self.complete.clone(),
+        ]
+    }
+
+    pub(crate) fn owned_argv(&self, argv: &[String]) -> Vec<String> {
+        self.argv("run", argv)
+    }
+
+    fn argv(&self, action: &str, argv: &[String]) -> Vec<String> {
+        let mut result = vec![
+            self.node.clone(),
+            "-e".to_string(),
+            INSTALL_COORDINATOR.to_string(),
+            "--".to_string(),
+            self.records.clone(),
+            self.complete.clone(),
+            self.owner.clone(),
+            action.to_string(),
+        ];
+        result.extend_from_slice(argv);
+        result
+    }
+
+    async fn run(
+        &self,
+        transport: &dyn HostTransport,
+        host: &RemoteHost,
+        action: &str,
+        argv: &[String],
+    ) -> Result<RemoteOutput, HostError> {
+        let command = [
+            "/bin/bash".to_string(),
+            "-c".to_string(),
+            "setsid \"$@\" & wait \"$!\"".to_string(),
+            "dsh-install".to_string(),
+        ]
+        .into_iter()
+        .chain(self.argv(action, argv))
+        .map(|word| quote(&word))
+        .collect::<Vec<_>>()
+        .join(" ");
+        let out = transport.run(host, RemoteCall::new(command)).await?;
+        if out.status != 0 {
+            return Err(failed(&out, "远端安装占位操作失败"));
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -1010,9 +1232,22 @@ printf '<<<DSH-JSON>>>{"home":"%s","dsh_home":"%s","exists":%s}<<<DSH-END>>>' \
 const PROFILES: &str = r#"set -u
 %%ESCAPER%%
 dsh_dir=%%DIR%%
+dsh_unreadable() {
+  printf '无法读取远端 Profile 目录：%s\n' "$dsh_dir" >&2
+  exit 2
+}
+if [ ! -e "$dsh_dir" ] && [ ! -L "$dsh_dir" ]; then
+  dsh_parent=$(dirname "$dsh_dir") || dsh_unreadable
+  while [ ! -e "$dsh_parent" ] && [ ! -L "$dsh_parent" ]; do
+    dsh_parent=$(dirname "$dsh_parent") || dsh_unreadable
+  done
+  [ -d "$dsh_parent" ] && [ -x "$dsh_parent" ] || dsh_unreadable
+else
+  [ -d "$dsh_dir" ] && [ -x "$dsh_dir" ] && ls -a "$dsh_dir" >/dev/null || dsh_unreadable
+fi
 dsh_names=
 dsh_sep=
-for dsh_entry in "$dsh_dir"/*/ "$dsh_dir"/.[!.]*/; do
+for dsh_entry in "$dsh_dir"/*/ "$dsh_dir"/.[!.]*/ "$dsh_dir"/..?*/; do
   [ -d "$dsh_entry" ] || continue
   dsh_name=${dsh_entry%/}
   dsh_name=${dsh_name##*/}
@@ -1067,7 +1302,7 @@ printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'
 
 const DELETE_PROFILE: &str = r#"set -u
 dsh_target=%%PATH%%
-if [ ! -d "$dsh_target" ]; then
+if [ -e "$dsh_target" ] && [ ! -d "$dsh_target" ]; then
   printf '远端没有这个 Profile 目录：%s\n' "$dsh_target" >&2
   exit 2
 fi
@@ -1570,20 +1805,102 @@ pub async fn profile_packages(
     decode_profile_packages(&out)
 }
 
-const READ_FILE: &str = r#"set -u
+const CHECK_ABSENT: &str = r#"dsh_check_absent() {
+  dsh_parent=$1
+  while [ "$dsh_parent" != / ] && [ "$dsh_parent" != . ]; do
+    if [ -e "$dsh_parent" ] || [ -L "$dsh_parent" ]; then
+      if [ "$dsh_parent" = "$1" ] || [ ! -d "$dsh_parent" ] || [ ! -x "$dsh_parent" ]; then
+        printf '无法读取远端文件：%s\n' "$1" >&2
+        return 1
+      fi
+    fi
+    dsh_parent=$(dirname -- "$dsh_parent") || return 1
+  done
+}
+"#;
+
+const READ_FILE: &str = r#"set -uo pipefail
+%%CHECK_ABSENT%%
 dsh_path=%%PATH%%
 if [ ! -f "$dsh_path" ]; then
+  dsh_check_absent "$dsh_path" || exit 3
   printf '远端没有这个文件：%s\n' "$dsh_path" >&2
   exit 2
 fi
-dsh_data=$(base64 < "$dsh_path" | tr -d '\n')
+dsh_data=$(base64 < "$dsh_path" | tr -d '\n') || exit 3
 printf '<<<DSH-JSON>>>{"data":"%s"}<<<DSH-END>>>' "$dsh_data"
 "#;
+
+const REPLACE_FILE_IF_UNCHANGED: &str = r#"set -uo pipefail
+%%CHECK_ABSENT%%
+dsh_path=%%PATH%%
+dsh_expected=%%EXPECTED%%
+umask 077
+dsh_dir=$(dirname -- "$dsh_path") || exit 3
+mkdir -p -- "$dsh_dir" || exit 3
+%%STAGING%%
+dsh_tmp="$dsh_stage/${dsh_path##*/}"
+trap 'rm -f -- "$dsh_tmp"; rmdir -- "$dsh_stage"' EXIT
+trap 'exit 3' HUP INT TERM
+if [ -f "$dsh_path" ] && [ ! -L "$dsh_path" ]; then
+  dsh_current=$(base64 < "$dsh_path" | tr -d '\n') || exit 3
+else
+  dsh_check_absent "$dsh_path" || exit 3
+  dsh_current=missing
+fi
+if [ "$dsh_current" != "$dsh_expected" ]; then
+  printf '<<<DSH-JSON>>>{"replaced":false}<<<DSH-END>>>'
+  exit 0
+fi
+printf %s %%BASE64%% | base64 -d > "$dsh_tmp" || exit 3
+mv -f -- "$dsh_tmp" "${dsh_dir%/}/" || exit 3
+printf '<<<DSH-JSON>>>{"replaced":true}<<<DSH-END>>>'
+"#;
+
+const LOCKED_REPLACEMENT_DIR: &str = r#"
+dsh_lock="$dsh_path.lock.d"
+dsh_wait=0
+until dsh_lock_error=$(mkdir -- "$dsh_lock" 2>&1); do
+  if [ -L "$dsh_lock" ] || { [ -e "$dsh_lock" ] && [ ! -d "$dsh_lock" ]; }; then
+    printf '远端文件锁不是普通目录：%s\n' "$dsh_lock" >&2
+    exit 3
+  fi
+  if [ "$dsh_wait" -ge 10 ] || [ ! -w "$dsh_dir" ] || [ ! -x "$dsh_dir" ]; then
+    printf '无法锁定远端文件（%s）：%s\n' "$dsh_lock" "$dsh_lock_error" >&2
+    exit 3
+  fi
+  sleep 1 || exit 3
+  dsh_wait=$((dsh_wait + 1))
+done
+dsh_stage="$dsh_lock"
+"#;
+
+const INSTALL_REPLACEMENT_DIR: &str =
+    r#"dsh_stage=$(mktemp -d "$dsh_dir/.dsh-workspace.XXXXXXXX") || exit 3"#;
 
 const WRITE_FILE: &str = r#"set -u
 dsh_path=%%PATH%%
 mkdir -p "$(dirname "$dsh_path")" || exit 2
 printf %s %%BASE64%% | base64 -d > "$dsh_path" || exit 3
+printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'
+"#;
+
+const COPY_ICON_FILE: &str = r#"set -u
+[ -f "$dsh_from" ] || { printf '无法读取原图标：%s\n' "$dsh_from" >&2; exit 2; }
+umask 077
+mkdir -p -- "$(dirname -- "$dsh_to")" || exit 3
+if [ -e "$dsh_to" ] || [ -L "$dsh_to" ]; then
+  printf '图标副本路径已存在：%s\n' "$dsh_to" >&2
+  exit 3
+fi
+set -C
+exec 9> "$dsh_to" || exit 3
+dsh_complete=false
+trap 'if [ "$dsh_complete" = false ]; then rm -f -- "$dsh_to"; fi' EXIT
+trap 'exit 4' HUP INT TERM
+cat < "$dsh_from" >&9 || exit 4
+exec 9>&-
+dsh_complete=true
 printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'
 "#;
 
@@ -1809,34 +2126,63 @@ if [ -z "$dsh_bytes" ]; then dsh_bytes=0; fi
 printf '<<<DSH-JSON>>>{"offset":%s}<<<DSH-END>>>' "$dsh_bytes"
 "#;
 
-const FILE_READY: &str = r#"set -u
-if [ -s %%PATH%% ]; then dsh_ready=true; else dsh_ready=false; fi
-printf '<<<DSH-JSON>>>{"ready":%s}<<<DSH-END>>>' "$dsh_ready"
-"#;
-
 const STDOUT_TAIL: &str = r#"set -u
 %%ESCAPER%%
 dsh_pid=%%PID%%
 dsh_bytes=%%BYTES%%
+dsh_log=%%LOG%%
+%%READ_READY%%
 dsh_target=$(readlink "/proc/$dsh_pid/fd/1" 2>/dev/null || true)
 if [ -z "$dsh_target" ] || [ ! -f "$dsh_target" ]; then
-  printf '<<<DSH-JSON>>>{"path":null,"data":""}<<<DSH-END>>>'
+  printf '<<<DSH-JSON>>>{"path":null,"data":"","ready":"%s"}<<<DSH-END>>>' "$dsh_ready"
   exit 0
 fi
 dsh_data=$(tail -c "$dsh_bytes" "$dsh_target" 2>/dev/null | base64 | tr -d '\n')
 dsh_quoted=$(dsh_esc "$dsh_target")
-printf '<<<DSH-JSON>>>{"path":"%s","data":"%s"}<<<DSH-END>>>' "$dsh_quoted" "$dsh_data"
+printf '<<<DSH-JSON>>>{"path":"%s","data":"%s","ready":"%s"}<<<DSH-END>>>' "$dsh_quoted" "$dsh_data" "$dsh_ready"
 "#;
+
+const READ_INSTANCE_READY: &str = r#"dsh_ready=
+dsh_ready_fd="/proc/$dsh_pid/fd/8"
+dsh_ready_target=$(readlink -- "$dsh_ready_fd" 2>/dev/null || true)
+case "$dsh_ready_target" in
+  */"${dsh_log##*/}".ready.*" (deleted)")
+    dsh_log_dir=$(cd -P -- "${dsh_log%/*}" 2>/dev/null && pwd) || dsh_log_dir=
+    case "$dsh_ready_target" in
+      "$dsh_log_dir/${dsh_log##*/}".ready.*" (deleted)")
+        if [ -f "$dsh_ready_fd" ] &&
+           IFS= read -r dsh_url < <(head -c 65537 -- "$dsh_ready_fd" 2>/dev/null); then
+          dsh_ready=$(printf '%s' "$dsh_url" | base64 | tr -d '\n')
+        fi
+        ;;
+    esac
+    ;;
+esac"#;
+
+fn decode_ready_url(encoded: &str) -> Result<Option<String>, HostError> {
+    use base64::Engine as _;
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(Some)
+        .ok_or_else(|| HostError::remote_command("远端实例就绪地址无法解码"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StdoutTail {
     pub path: Option<String>,
     pub text: String,
+    pub ready_url: Option<String>,
 }
 
 pub async fn stdout_tail(
     transport: &dyn HostTransport,
     host: &RemoteHost,
+    log_path: &str,
     pid: i32,
     max_bytes: usize,
 ) -> Result<StdoutTail, HostError> {
@@ -1844,9 +2190,14 @@ pub async fn stdout_tail(
     struct Answer {
         path: Option<String>,
         data: String,
+        #[serde(default)]
+        ready: String,
     }
     let out = transport
-        .run(host, RemoteCall::new(stdout_tail_script(pid, max_bytes)))
+        .run(
+            host,
+            RemoteCall::new(stdout_tail_script(log_path, pid, max_bytes)),
+        )
         .await?;
     let answer: Answer = parse_marked(&out)?;
     use base64::Engine as _;
@@ -1856,6 +2207,7 @@ pub async fn stdout_tail(
     Ok(StdoutTail {
         path: answer.path,
         text: String::from_utf8_lossy(&bytes).to_string(),
+        ready_url: decode_ready_url(&answer.ready)?,
     })
 }
 
@@ -1865,12 +2217,20 @@ dsh_stat=$(cat "/proc/$dsh_pid/stat" 2>/dev/null || true)
 dsh_rest=${dsh_stat##*') '}
 dsh_started=$(printf '%s' "$dsh_rest" | awk '{print $20}' 2>/dev/null || true)
 case "$dsh_started" in
-  ''|*[!0-9]*) printf '<<<DSH-JSON>>>{"started_at":null}<<<DSH-END>>>' ;;
+  ''|*[!0-9]*)
+    dsh_gone=false
+    if [ "$dsh_pid" -gt 0 ] && [ -r "/proc/$$/stat" ] && [ ! -d "/proc/$dsh_pid" ]; then
+      dsh_probe=$(LC_ALL=C kill -0 "$dsh_pid" 2>&1) || case "$dsh_probe" in
+        *'No such process'*) dsh_gone=true ;;
+      esac
+    fi
+    printf '<<<DSH-JSON>>>{"started_at":null,"gone":%s}<<<DSH-END>>>' "$dsh_gone"
+    ;;
   *) printf '<<<DSH-JSON>>>{"started_at":%s}<<<DSH-END>>>' "$dsh_started" ;;
 esac
 "#;
 
-const TAIL: &str = r#"set -u
+const TAIL: &str = r#"set -uo pipefail
 dsh_log=%%LOG%%
 dsh_offset=%%OFFSET%%
 dsh_pid=%%PID%%
@@ -1883,27 +2243,32 @@ dsh_alive() {
 }
 
 dsh_size() {
-  dsh_bytes=$(wc -c < "$dsh_log" 2>/dev/null | tr -d ' ')
-  if [ -z "$dsh_bytes" ]; then dsh_bytes=0; fi
-  printf '%s' "$dsh_bytes"
+  [ -f "$dsh_log" ] || { printf '无法读取远端日志：%s\n' "$dsh_log" >&2; return 1; }
+  wc -c < "$dsh_log" | tr -d ' '
 }
 
-dsh_now=$(dsh_size)
+dsh_now=$(dsh_size) || exit 3
 dsh_i=0
 while [ "$dsh_i" -lt "$dsh_wait" ] && [ "$dsh_now" -le "$dsh_offset" ] && dsh_alive; do
   sleep 1
   dsh_i=$((dsh_i + 1))
-  dsh_now=$(dsh_size)
+  dsh_now=$(dsh_size) || exit 3
 done
 
-dsh_end=$(dsh_size)
+dsh_end=$(dsh_size) || exit 3
 dsh_from=$((dsh_offset + 1))
 if [ "$dsh_end" -gt "$dsh_offset" ] && [ $((dsh_end - dsh_offset)) -gt "$dsh_max" ]; then
   dsh_from=$((dsh_end - dsh_max + 1))
 fi
-dsh_data=$(tail -c "+$dsh_from" "$dsh_log" 2>/dev/null | head -c "$dsh_max" | base64 | tr -d '\n')
+dsh_data=$(
+  tail -c "+$dsh_from" -- "$dsh_log" | head -c "$dsh_max" | base64 | tr -d '\n'
+  dsh_codes=("${PIPESTATUS[@]}")
+  { [ "${dsh_codes[0]}" = 0 ] || [ "${dsh_codes[0]}" = 141 ]; } &&
+    [ "${dsh_codes[1]}" = 0 ] && [ "${dsh_codes[2]}" = 0 ] && [ "${dsh_codes[3]}" = 0 ]
+) || exit 3
 if dsh_alive; then dsh_living=true; else dsh_living=false; fi
-printf '<<<DSH-JSON>>>{"offset":%s,"data":"%s","alive":%s}<<<DSH-END>>>' "$dsh_end" "$dsh_data" "$dsh_living"
+%%READ_READY%%
+printf '<<<DSH-JSON>>>{"offset":%s,"data":"%s","alive":%s,"ready":"%s"}<<<DSH-END>>>' "$dsh_end" "$dsh_data" "$dsh_living" "$dsh_ready"
 "#;
 
 const REMOVE_DIR: &str = r#"set -u
@@ -1912,25 +2277,206 @@ rm -rf -- "$dsh_path" || { printf '删不掉远端目录 %s\n' "$dsh_path" >&2; 
 printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'
 "#;
 
-const NPM_HAS_VERSION: &str = r#"set -u
+const NPM_VERSION_LIST: &str = r#"set -u
 dsh_npm=$(command -v npm 2>/dev/null || true)
 if [ -z "$dsh_npm" ]; then
   printf '这台机器上没有 npm\n' >&2
   exit 2
 fi
-dsh_said=$("$dsh_npm" view %%PACKAGE%% version %%REGISTRY%% 2>/dev/null | head -n 1 || true)
-dsh_has=false
-if [ -n "$dsh_said" ]; then dsh_has=true; fi
-printf '<<<DSH-JSON>>>{"exists":%s}<<<DSH-END>>>' "$dsh_has"
+dsh_versions=$("$dsh_npm" view @deepseek-ai/dsh versions --json %%REGISTRY%%) || exit 3
+printf '<<<DSH-JSON>>>%s<<<DSH-END>>>' "$dsh_versions"
+"#;
+
+const INSTALL_COORDINATOR: &str = r#"const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const { setTimeout } = require('node:timers/promises');
+const [records, completePath, owner, action, ...argv] = process.argv.slice(1);
+
+function latestRecord() {
+  let index = 0n;
+  for (const name of fs.readdirSync(records)) {
+    if (/^[1-9][0-9]*$/.test(name) && BigInt(name) > index) index = BigInt(name);
+  }
+  if (index === 0n) return { index, owner: null, group: null };
+  const state = JSON.parse(fs.readFileSync(path.join(records, String(index)), 'utf8'));
+  if (typeof state.owner !== 'string' ||
+      (state.group !== null && (!Number.isSafeInteger(state.group) || state.group <= 1))) {
+    throw new Error('远端安装归属记录无法解析，目录已保留。');
+  }
+  return { index, owner: state.owner, group: state.group };
+}
+
+function groupAlive(group) {
+  if (group === null) return false;
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    if (error.code === 'EPERM') return true;
+    throw error;
+  }
+}
+
+function appendRecord(index, group) {
+  const staged = path.join(records, '.' + randomUUID());
+  fs.writeFileSync(staged, JSON.stringify({ owner, group }), { flag: 'wx', mode: 0o600 });
+  try {
+    fs.linkSync(staged, path.join(records, String(index + 1n)));
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    fs.unlinkSync(staged);
+  }
+}
+
+function complete() {
+  const stat = fs.lstatSync(completePath, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (stat.isDirectory()) return true;
+  throw new Error('无法确认远端版本的完成标记，目录已保留。');
+}
+
+async function main() {
+  fs.mkdirSync(records, { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    const state = latestRecord();
+    if (!groupAlive(state.group)) {
+      const finished = complete();
+      if (action === 'claim') {
+        if (finished || appendRecord(state.index, null)) {
+          process.stdout.write('<<<DSH-JSON>>>' + JSON.stringify({ complete: finished }) + '<<<DSH-END>>>');
+          return;
+        }
+      } else {
+        if (finished || state.owner !== owner) {
+          throw new Error('远端版本目录已由其他任务接管或安装完成，目录已保留。');
+        }
+        if (!groupAlive(process.pid)) throw new Error('无法确认远端安装进程组，目录已保留。');
+        if (appendRecord(state.index, process.pid)) {
+          const child = spawnSync(argv[0], argv.slice(1), { stdio: 'inherit' });
+          if (child.error) throw child.error;
+          process.exitCode = child.status ?? 3;
+          return;
+        }
+      }
+    }
+    await setTimeout(50);
+  }
+  throw new Error('无法确认远端安装已结束，目录已保留，请稍后重试。');
+}
+
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 3;
+});
+"#;
+
+const COMPLETE_INSTALL: &str = r#"if [ "$dsh_ready" != true ]; then
+  printf '远端安装未生成可用的 CLI 入口：%s\n' "$dsh_bin" >&2
+  exit 3
+fi
+mkdir -- "$1" || exit "$?"
+printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'
 "#;
 
 const SPAWN: &str = r#"set -u
 dsh_log=%%LOG%%
 mkdir -p "$(dirname "$dsh_log")" || exit 2
 %%PATH_PREPEND%%
-nohup setsid %%ARGV%% >> "$dsh_log" 2>&1 < /dev/null &
+dsh_mask=$(umask)
+umask 077
+exec 9>> "$dsh_log" || exit 3
+umask "$dsh_mask"
+nohup setsid %%ARGV%% >&9 2>&1 9>&- < /dev/null &
 printf '<<<DSH-JSON>>>{"pid":%s}<<<DSH-END>>>' "$!"
 "#;
+
+const INSTANCE_OUTPUT: &str = r#"set -u
+dsh_node=$1
+dsh_filter=$2
+dsh_log=$3
+shift 3
+dsh_ready=$(mktemp -- "$dsh_log.ready.XXXXXXXX") || exit 3
+if ! exec 8<> "$dsh_ready"; then
+  rm -f -- "$dsh_ready"
+  exit 3
+fi
+rm -- "$dsh_ready" || exit 3
+exec "$@" > >("$dsh_node" -e "$dsh_filter") 2>&1
+"#;
+
+const INSTANCE_OUTPUT_FILTER: &str = r#"const fs = require('node:fs');
+const maxLine = 64 * 1024;
+let pending = '';
+let lineBytes = 0;
+let dropped = false;
+let ready = false;
+
+function flush(newline) {
+  if (dropped) {
+    fs.writeFileSync(1, '[远端输出行超过大小上限，已省略]' + newline);
+  } else {
+    const url = !ready && pending.match(/dsh web: (https?:\/\/[^\p{White_Space}]+)/u)?.[1];
+    if (url) {
+      fs.writeFileSync(8, url + '\n');
+      ready = true;
+    }
+    const safe = pending.replace(/(?:https?|dsh-launcher):\/\/[^\p{White_Space}<>"'`]+/giu, raw => {
+      const start = raw.indexOf('://') + 3;
+      const rest = raw.slice(start);
+      const address = rest.split(/[?#]/, 1)[0];
+      const authority = address.split('/', 1)[0];
+      const userinfo = authority.lastIndexOf('@');
+      if (userinfo < 0 && address === rest) return raw;
+      return raw.slice(0, start) + address.slice(userinfo + 1) + '[已隐藏]';
+    });
+    fs.writeFileSync(1, safe + newline);
+  }
+  pending = '';
+  lineBytes = 0;
+  dropped = false;
+}
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => {
+  const parts = chunk.split('\n');
+  for (let i = 0; i < parts.length; i++) {
+    if (!dropped) {
+      lineBytes += Buffer.byteLength(parts[i]);
+      if (lineBytes > maxLine) {
+        dropped = true;
+        pending = '';
+      } else {
+        pending += parts[i];
+      }
+    }
+    if (i + 1 < parts.length) flush('\n');
+  }
+});
+process.stdin.on('end', () => {
+  if (pending || dropped) flush('');
+});
+"#;
+
+pub(crate) fn instance_output_argv(node: &Path, log_path: &str, argv: Vec<String>) -> Vec<String> {
+    let mut wrapped = vec![
+        "/bin/bash".to_string(),
+        "-c".to_string(),
+        INSTANCE_OUTPUT.to_string(),
+        "dsh-instance-output".to_string(),
+        node.to_string_lossy().into_owned(),
+        INSTANCE_OUTPUT_FILTER.to_string(),
+        log_path.to_string(),
+    ];
+    wrapped.extend(argv);
+    wrapped
+}
 
 fn fill(script: &str, slots: &[(&str, String)]) -> String {
     let mut out = script.to_string();
@@ -1941,7 +2487,58 @@ fn fill(script: &str, slots: &[(&str, String)]) -> String {
 }
 
 pub fn read_file_script(path: &str) -> String {
-    fill(READ_FILE, &[("%%PATH%%", quote(path))])
+    fill(
+        READ_FILE,
+        &[
+            ("%%CHECK_ABSENT%%", CHECK_ABSENT.to_string()),
+            ("%%PATH%%", quote(path)),
+        ],
+    )
+}
+
+pub(crate) fn replace_file_if_unchanged_script(
+    path: &str,
+    expected: Option<&[u8]>,
+    contents: &[u8],
+) -> String {
+    replace_file_script(path, expected, contents, LOCKED_REPLACEMENT_DIR)
+}
+
+pub(crate) fn replace_install_workspace_script(
+    path: &str,
+    expected: Option<&[u8]>,
+    contents: &[u8],
+) -> String {
+    replace_file_script(path, expected, contents, INSTALL_REPLACEMENT_DIR)
+}
+
+fn replace_file_script(
+    path: &str,
+    expected: Option<&[u8]>,
+    contents: &[u8],
+    staging: &str,
+) -> String {
+    use base64::Engine as _;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let expected = expected.map_or_else(|| "missing".to_string(), |bytes| base64.encode(bytes));
+    fill(
+        REPLACE_FILE_IF_UNCHANGED,
+        &[
+            ("%%CHECK_ABSENT%%", CHECK_ABSENT.to_string()),
+            ("%%EXPECTED%%", quote(&expected)),
+            ("%%BASE64%%", quote(&base64.encode(contents))),
+            ("%%STAGING%%", staging.to_string()),
+            ("%%PATH%%", quote(path)),
+        ],
+    )
+}
+
+pub(crate) fn decode_file_replacement(out: &RemoteOutput) -> Result<bool, HostError> {
+    #[derive(Deserialize)]
+    struct Replacement {
+        replaced: bool,
+    }
+    Ok(parse_marked::<Replacement>(out)?.replaced)
 }
 
 pub fn write_file_script(path: &str, contents: &[u8]) -> String {
@@ -1979,21 +2576,25 @@ pub fn remove_dir_script(path: &str) -> String {
     fill(REMOVE_DIR, &[("%%PATH%%", quote(path))])
 }
 
-pub fn npm_has_version_script(package: &str, registry: Option<&str>) -> String {
+fn npm_version_list_script(registry: Option<&str>) -> String {
     let registry_arg = match registry.map(str::trim).filter(|r| !r.is_empty()) {
         Some(registry) => format!("--registry {}", quote(registry)),
         None => String::new(),
     };
-    fill(
-        NPM_HAS_VERSION,
-        &[
-            ("%%PACKAGE%%", quote(package)),
-            ("%%REGISTRY%%", registry_arg),
-        ],
-    )
+    fill(NPM_VERSION_LIST, &[("%%REGISTRY%%", registry_arg)])
 }
 
 pub fn tail_script(log_path: &str, offset: u64, pid: i32, wait_secs: u64) -> String {
+    instance_tail_script(log_path, offset, pid, wait_secs, "dsh_ready=")
+}
+
+fn instance_tail_script(
+    log_path: &str,
+    offset: u64,
+    pid: i32,
+    wait_secs: u64,
+    read_ready: &str,
+) -> String {
     fill(
         TAIL,
         &[
@@ -2002,6 +2603,7 @@ pub fn tail_script(log_path: &str, offset: u64, pid: i32, wait_secs: u64) -> Str
             ("%%PID%%", pid.to_string()),
             ("%%WAIT%%", wait_secs.to_string()),
             ("%%MAX%%", MAX_TAIL_BYTES.to_string()),
+            ("%%READ_READY%%", read_ready.to_string()),
         ],
     )
 }
@@ -2010,21 +2612,19 @@ pub fn log_size_script(log_path: &str) -> String {
     fill(LOG_SIZE, &[("%%LOG%%", quote(log_path))])
 }
 
-pub fn file_ready_script(path: &str) -> String {
-    fill(FILE_READY, &[("%%PATH%%", quote(path))])
-}
-
 pub fn start_time_script(pid: i32) -> String {
     fill(START_TIME, &[("%%PID%%", pid.to_string())])
 }
 
-pub fn stdout_tail_script(pid: i32, max_bytes: usize) -> String {
+pub fn stdout_tail_script(log_path: &str, pid: i32, max_bytes: usize) -> String {
     fill(
         STDOUT_TAIL,
         &[
             ("%%ESCAPER%%", ESCAPER.to_string()),
             ("%%PID%%", pid.to_string()),
             ("%%BYTES%%", max_bytes.to_string()),
+            ("%%LOG%%", quote(log_path)),
+            ("%%READ_READY%%", READ_INSTANCE_READY.to_string()),
         ],
     )
 }
@@ -2113,6 +2713,7 @@ pub const LOG_TAIL_BYTES: usize = 256 * 1024;
 pub struct LogTail {
     pub text: String,
     pub exists: bool,
+    pub omitted_prefix: bool,
 }
 
 pub async fn log_tail(
@@ -2131,29 +2732,37 @@ pub fn log_tail_script(log_path: &str, max_bytes: usize) -> String {
     fill(
         LOG_TAIL,
         &[
+            ("%%CHECK_ABSENT%%", CHECK_ABSENT.to_string()),
             ("%%LOG%%", quote(log_path)),
             ("%%BYTES%%", max_bytes.to_string()),
         ],
     )
 }
 
-const LOG_TAIL: &str = r#"set -u
+const LOG_TAIL: &str = r#"set -uo pipefail
+%%CHECK_ABSENT%%
 dsh_log=%%LOG%%
 dsh_bytes=%%BYTES%%
+dsh_omitted=false
 if [ -f "$dsh_log" ]; then
   dsh_there=true
-  dsh_data=$(tail -c "$dsh_bytes" "$dsh_log" 2>/dev/null | base64 | tr -d '\n')
+  dsh_data=$(tail -c "$dsh_bytes" -- "$dsh_log" | base64 | tr -d '\n') || exit 3
+  dsh_size=$(wc -c < "$dsh_log") || exit 3
+  if [ "$dsh_size" -gt "$dsh_bytes" ]; then dsh_omitted=true; fi
 else
+  dsh_check_absent "$dsh_log" || exit 3
   dsh_there=false
   dsh_data=
 fi
-printf '<<<DSH-JSON>>>{"exists":%s,"data":"%s"}<<<DSH-END>>>' "$dsh_there" "$dsh_data"
+printf '<<<DSH-JSON>>>{"exists":%s,"omitted_prefix":%s,"data":"%s"}<<<DSH-END>>>' "$dsh_there" "$dsh_omitted" "$dsh_data"
 "#;
 
 pub fn decode_log_tail(out: &RemoteOutput) -> Result<LogTail, HostError> {
     #[derive(Deserialize)]
     struct Tail {
         exists: bool,
+        #[serde(default)]
+        omitted_prefix: bool,
         data: String,
     }
     use base64::Engine as _;
@@ -2164,6 +2773,7 @@ pub fn decode_log_tail(out: &RemoteOutput) -> Result<LogTail, HostError> {
     Ok(LogTail {
         text: String::from_utf8_lossy(&bytes).to_string(),
         exists: tail.exists,
+        omitted_prefix: tail.omitted_prefix,
     })
 }
 
@@ -2328,6 +2938,11 @@ pub(crate) mod testing {
         Names(Vec<String>),
         Done,
         Fail(HostError),
+        Paused {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            answer: Box<FakeAnswer>,
+        },
     }
 
     impl FakeAnswer {
@@ -2354,6 +2969,7 @@ pub(crate) mod testing {
 
     pub(crate) struct FakeTransport {
         calls: Mutex<Vec<FakeCall>>,
+        run_targets: Mutex<Vec<String>>,
         answers: Mutex<VecDeque<FakeAnswer>>,
     }
 
@@ -2361,6 +2977,7 @@ pub(crate) mod testing {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
+                run_targets: Mutex::new(Vec::new()),
                 answers: Mutex::new(VecDeque::new()),
             })
         }
@@ -2372,6 +2989,10 @@ pub(crate) mod testing {
 
         pub(crate) fn calls(&self) -> Vec<FakeCall> {
             self.calls.lock().unwrap().clone()
+        }
+
+        pub(crate) fn run_targets(&self) -> Vec<String> {
+            self.run_targets.lock().unwrap().clone()
         }
 
         pub(crate) fn last_script(&self) -> String {
@@ -2478,7 +3099,7 @@ pub(crate) mod testing {
     pub(crate) fn prime_home_answers(ready_url: &str) -> Vec<FakeAnswer> {
         vec![
             FakeAnswer::stdout(marked(r#"{"profiles":[]}"#)),
-            FakeAnswer::stdout(marked(r#"{"ready":true}"#)),
+            FakeAnswer::stdout(marked(r#"{"checkout":true,"ready":true}"#)),
             FakeAnswer::stdout(environment_stdout(
                 remote_tool("/home/linuxbrew/.linuxbrew/bin/node", "v26.4.0", "system"),
                 remote_tool_missing(vec![]),
@@ -2558,12 +3179,24 @@ pub(crate) mod testing {
     impl HostTransport for FakeTransport {
         fn run<'a>(
             &'a self,
-            _host: &'a RemoteHost,
+            host: &'a RemoteHost,
             call: RemoteCall,
         ) -> HostFuture<'a, Result<RemoteOutput, HostError>> {
             Box::pin(async move {
+                self.run_targets.lock().unwrap().push(host.target.clone());
                 self.calls.lock().unwrap().push(FakeCall::Run(call.script));
-                match self.answer()? {
+                let mut answer = self.answer()?;
+                if let FakeAnswer::Paused {
+                    entered,
+                    release,
+                    answer: pending,
+                } = answer
+                {
+                    entered.notify_one();
+                    release.notified().await;
+                    answer = *pending;
+                }
+                match answer {
                     FakeAnswer::Output {
                         status,
                         stdout,
@@ -2573,6 +3206,7 @@ pub(crate) mod testing {
                         stdout,
                         stderr,
                     }),
+                    FakeAnswer::Fail(err) => Err(err),
                     other => Err(wrong_shape(&other)),
                 }
             })
@@ -2675,6 +3309,34 @@ pub(crate) mod testing {
             })
         }
 
+        fn replace_file_if_unchanged<'a>(
+            &'a self,
+            _host: &'a RemoteHost,
+            path: &'a str,
+            _expected: Option<&'a [u8]>,
+            contents: Vec<u8>,
+        ) -> HostFuture<'a, Result<bool, HostError>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(FakeCall::WriteFile(path.to_string(), contents));
+                match self.answer()? {
+                    FakeAnswer::Done => Ok(true),
+                    FakeAnswer::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    } => decode_file_replacement(&RemoteOutput {
+                        status,
+                        stdout,
+                        stderr,
+                    }),
+                    other => Err(wrong_shape(&other)),
+                }
+            })
+        }
+
         fn open_forward<'a>(
             &'a self,
             host: &'a RemoteHost,
@@ -2767,6 +3429,243 @@ mod tests {
             status: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).to_string(),
             stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_lock_recovers_without_flock_and_fences_old_owners() {
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+        let node = match std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            out => out.unwrap(),
+        };
+        assert!(node.status.success());
+        let node = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+        let root = scratch("dsh-install-ownership");
+        let lock_program = root.join("flock");
+        let called_flock = root.join("flock-was-called");
+        std::fs::write(
+            &lock_program,
+            format!(
+                "#!/bin/sh\ntouch {}\nexit 127\n",
+                quote(&called_flock.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&lock_program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let test_path =
+            std::env::join_paths([root.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let run = |argv: &[String]| {
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("PATH", &test_path)
+                .process_group(0)
+                .output()
+                .unwrap();
+            RemoteOutput {
+                status: output.status.code().unwrap(),
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+            }
+        };
+        let successful_claim = |out: &RemoteOutput, complete: bool| {
+            assert_eq!(out.status, 0, "{}", out.stderr);
+            assert_eq!(
+                parse_marked::<serde_json::Value>(out).unwrap(),
+                serde_json::json!({"complete": complete})
+            );
+        };
+        let wait_until = |condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "测试进程未达到预期状态"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let version = root.join("versions/1.2.3");
+        let previous = InstallClaim::new(&node, &root, &version, "1.2.3", "previous");
+        let current = InstallClaim::new(&node, &root, &version, "1.2.3", "current");
+        let retry = InstallClaim::new(&node, &root, &version, "1.2.3", "retry");
+        let acquire = |claim: &InstallClaim| run(&claim.argv("claim", &[]));
+        let bash = |script: String| ["/bin/bash".to_string(), "-c".to_string(), script];
+        successful_claim(&acquire(&previous), false);
+        successful_claim(&acquire(&current), false);
+
+        let started = root.join("started");
+        let release = root.join("release");
+        let writer = format!(
+            "touch {}\nfor ((i=0; i<120; i++)); do [ -e {} ] && exit 0; sleep 0.05; done",
+            quote(&started.to_string_lossy()),
+            quote(&release.to_string_lossy()),
+        );
+        let writer = current.owned_argv(&bash(writer));
+        let parent = std::process::Command::new(&node)
+            .args(["-e", "const [cmd, ...argv] = process.argv.slice(1); const child = require('node:child_process').spawn(cmd, argv, {detached:true,stdio:'ignore'}); console.log(child.pid); child.unref()", "--"])
+            .args(writer)
+            .env("PATH", &test_path)
+            .output()
+            .unwrap();
+        assert!(parent.status.success());
+        let coordinator: i32 = String::from_utf8(parent.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(coordinator > 1);
+        wait_until(&|| started.is_file());
+        assert_eq!(unsafe { libc::kill(coordinator, libc::SIGKILL) }, 0);
+        let busy = acquire(&retry);
+        assert_ne!(busy.status, 0);
+        assert!(
+            busy.stderr.contains("无法确认远端安装已结束"),
+            "{}",
+            busy.stderr
+        );
+
+        std::fs::write(release, "").unwrap();
+        successful_claim(&acquire(&retry), false);
+        let bin = crate::launch::version_bin_for_layout(&version, false);
+        let create_cli = format!(
+            "mkdir -p {} && printf 'fresh install fixture' > {}",
+            quote(&bin.parent().unwrap().to_string_lossy()),
+            quote(&bin.to_string_lossy()),
+        );
+        let built = run(&retry.owned_argv(&bash(create_cli)));
+        assert_eq!(built.status, 0, "{}", built.stderr);
+        let cleanup = bash(remove_dir_script(&version.to_string_lossy()));
+        let late_cleanup = run(&current.owned_argv(&cleanup));
+        assert_ne!(late_cleanup.status, 0);
+        assert!(
+            late_cleanup.stderr.contains("其他任务接管"),
+            "{}",
+            late_cleanup.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bin).unwrap(),
+            "fresh install fixture"
+        );
+        let mark = run(&retry.owned_argv(&retry.complete_argv()));
+        decode_ack(&mark).unwrap();
+        successful_claim(&acquire(&previous), true);
+        assert_ne!(run(&retry.owned_argv(&cleanup)).status, 0);
+        assert!(bin.is_file());
+        assert!(!called_flock.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn portable_remote_record_update_creates_a_file_and_serializes_real_competing_shells() {
+        let dir = scratch("dsh-remote-record-cas");
+        let record = dir.join("run 'fixture'.json");
+        let path = record.to_string_lossy();
+        let lock = dir.join("run 'fixture'.json.lock.d");
+        let initial = br#"{"other":{}}"#;
+        let a = br#"{"other":{},"a":{}}"#;
+        let b = br#"{"other":{},"b":{}}"#;
+        let create = replace_file_if_unchanged_script(&path, None, initial);
+        let out = record_fixture_output(record_fixture_command(&create).output().unwrap());
+        assert!(decode_file_replacement(&out).unwrap());
+        assert_eq!(std::fs::read(&record).unwrap(), initial);
+
+        std::fs::create_dir(&lock).unwrap();
+        let spawn_writer = |contents| {
+            let script = replace_file_if_unchanged_script(&path, Some(initial), contents);
+            record_fixture_command(&script).spawn().unwrap()
+        };
+        let mut write_a = spawn_writer(a);
+        let mut write_b = spawn_writer(b);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(write_a.try_wait().unwrap().is_none());
+        assert!(write_b.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(&record).unwrap(), initial);
+        std::fs::remove_dir(&lock).unwrap();
+
+        let replaced = |child: std::process::Child| {
+            decode_file_replacement(&record_fixture_output(child.wait_with_output().unwrap()))
+                .unwrap()
+        };
+        let a_won = replaced(write_a);
+        let b_won = replaced(write_b);
+        assert_ne!(a_won, b_won);
+        assert_eq!(std::fs::read(&record).unwrap(), if a_won { a } else { b });
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_remote_record_update_distinguishes_unreadable_files_and_cleans_up_failed_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("dsh-remote-record-errors");
+        let record = dir.join("running.json");
+        let lock = dir.join("running.json.lock.d");
+        let initial = br#"{"other":{}}"#;
+        std::fs::write(&record, initial).unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = if std::fs::File::open(&record).is_err() {
+            record.clone()
+        } else {
+            let non_file = dir.join("not-a-file.json");
+            std::fs::create_dir(&non_file).unwrap();
+            non_file
+        };
+        let unreadable = unreadable.to_string_lossy();
+        let read = read_file_script(&unreadable);
+        let out = record_fixture_output(record_fixture_command(&read).output().unwrap());
+        assert_eq!(out.status, 3, "{out:?}");
+        assert!(decode_blob(&out).is_err());
+        let replace = replace_file_if_unchanged_script(&unreadable, Some(initial), b"new");
+        let out = record_fixture_output(record_fixture_command(&replace).output().unwrap());
+        assert_eq!(out.status, 3, "{out:?}");
+        assert!(decode_file_replacement(&out).is_err());
+        assert!(!PathBuf::from(format!("{unreadable}.lock.d")).exists());
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&record).unwrap(), initial);
+
+        let path = record.to_string_lossy();
+        let script = replace_file_if_unchanged_script(&path, Some(initial), &[b'x'; 16 * 1024]);
+        let limited_write = format!("ulimit -f 1 || exit 99\n{script}");
+        let out = record_fixture_output(record_fixture_command(&limited_write).output().unwrap());
+        assert_eq!(out.status, 3, "{out:?}");
+        assert!(decode_file_replacement(&out).is_err());
+        assert_eq!(std::fs::read(&record).unwrap(), initial);
+        assert!(!lock.exists());
+        let retry = replace_file_if_unchanged_script(&path, Some(initial), b"retry");
+        let out = record_fixture_output(record_fixture_command(&retry).output().unwrap());
+        assert!(decode_file_replacement(&out).unwrap());
+        assert_eq!(std::fs::read(&record).unwrap(), b"retry");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn record_fixture_command(script: &str) -> std::process::Command {
+        use std::process::Stdio;
+
+        let mut command = std::process::Command::new("/bin/bash");
+        command
+            .args(["--noprofile", "--norc", "-c", script])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn record_fixture_output(out: std::process::Output) -> RemoteOutput {
+        RemoteOutput {
+            status: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         }
     }
 
@@ -3517,6 +4416,139 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn detached_instance_redacts_output_before_append_and_keeps_readiness_with_the_cli_pid() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tmp")
+            .join(crate::config::new_id("dsh-remote-output"));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        if cfg!(target_os = "macos") {
+            let setsid = root.join("setsid");
+            std::fs::write(&setsid, "#!/bin/bash\nexec \"$@\"\n").unwrap();
+            std::fs::set_permissions(&setsid, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = std::env::join_paths(std::iter::once(root.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let fixture = r#"const fs = require('node:fs');
+const url = 'http://127.0.0.1:3100/?token=fixture-token';
+process.stdout.write('dsh web: ' + url.slice(0, -5));
+setTimeout(() => {
+  process.stderr.write(url.slice(-5) + '\n');
+  process.stderr.write('ordinary output https://example.invalid/ok\n');
+  process.stdout.write('x'.repeat(65536) + ' overlong-secret\n');
+}, 25);
+const deadline = Date.now() + 5000;
+const wait = setInterval(() => {
+  const bytes = Buffer.alloc(1024);
+  const size = fs.readSync(8, bytes, 0, bytes.length, 0);
+  if (bytes.subarray(0, size).toString() === url + '\n') {
+    clearInterval(wait);
+    const file = fs.fstatSync(8);
+    if (file.nlink !== 0 || (file.mode & 0o077) !== 0) throw Error('unsafe readiness file');
+    console.log('fixture CLI PID ' + process.pid);
+    const t = setInterval(() => {
+      if (fs.existsSync(process.argv[1]) || Date.now() > deadline) {
+        clearInterval(t);
+        process.stderr.write('last output HTTPS://fixture-user:fixture-pass@example.invalid/a?fixture-query#fixture-fragment');
+      }
+    }, 10);
+  } else if (Date.now() > deadline) {
+    throw Error('readiness missing');
+  }
+}, 10);
+"#;
+        let log = root.join("instance's output.log");
+        let release = root.join("release");
+        let log_path = log.to_str().unwrap();
+        std::fs::write(&log, "previous output\n").unwrap();
+        let argv = instance_output_argv(
+            Path::new("node"),
+            log_path,
+            vec![
+                "node".into(),
+                "-e".into(),
+                fixture.into(),
+                release.to_str().unwrap().into(),
+            ],
+        );
+        let answer = Command::new("/bin/bash")
+            .args(["-c", &spawn_script(&argv, log_path, &[])])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let pid = decode_pid(&RemoteOutput {
+            status: answer.status.code().unwrap(),
+            stdout: String::from_utf8(answer.stdout).unwrap(),
+            stderr: String::from_utf8(answer.stderr).unwrap(),
+        })
+        .unwrap();
+        let wait_for_log = |needle: &str| {
+            let start = std::time::Instant::now();
+            loop {
+                let stored = std::fs::read_to_string(&log).unwrap();
+                if stored.contains(needle) {
+                    return stored;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "{stored}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for_log(&format!("fixture CLI PID {pid}\n"));
+        if cfg!(target_os = "linux") {
+            for script in [
+                instance_tail_script(log_path, 0, pid, 0, READ_INSTANCE_READY),
+                stdout_tail_script(log_path, pid, 65536),
+            ] {
+                let answer: serde_json::Value = parse_marked(&local_shell(&script)).unwrap();
+                assert_eq!(
+                    decode_ready_url(answer["ready"].as_str().unwrap())
+                        .unwrap()
+                        .as_deref(),
+                    Some("http://127.0.0.1:3100/?token=fixture-token"),
+                );
+            }
+        }
+        std::fs::write(&release, "").unwrap();
+        let stored = wait_for_log("last output HTTPS://example.invalid/a[已隐藏]");
+        assert!(stored.starts_with("previous output\n"));
+        assert!(stored.contains("dsh web: http://127.0.0.1:3100/[已隐藏]\n"));
+        assert!(stored.contains("ordinary output https://example.invalid/ok\n"));
+        for secret in [
+            "fixture-token",
+            "overlong-secret",
+            "fixture-user",
+            "fixture-pass",
+            "fixture-query",
+            "fixture-fragment",
+        ] {
+            assert!(!stored.contains(secret));
+        }
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            if cfg!(target_os = "macos") { 3 } else { 2 }
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn install_completion_returns_the_mkdir_failure_without_a_success_marker() {
+        let out = local_shell(&format!(
+            "set -- {}\ndsh_ready=true\n{COMPLETE_INSTALL}",
+            quote(env!("CARGO_MANIFEST_DIR")),
+        ));
+        assert_eq!(out.status, 1);
+        assert!(!out.stdout.contains(MARK));
+        let error = decode_ack(&out).unwrap_err();
+        assert!(error.message.contains("退出码 1"));
+        assert!(error.message.contains("mkdir"));
+    }
+
     #[test]
     fn the_real_transport_would_dial_with_the_script_built_here() {
         let host = host();
@@ -4172,13 +5204,10 @@ mod tests {
 
     #[test]
     fn the_version_lookup_asks_that_machines_own_npm() {
-        let with_registry = npm_has_version_script(
-            "@deepseek-ai/dsh@1.2.3",
-            Some("https://mirror.example/it's"),
-        );
+        let with_registry = npm_version_list_script(Some("https://mirror.example/it's"));
         assert!(with_registry.contains("command -v npm"), "{with_registry}");
         assert!(
-            with_registry.contains("'@deepseek-ai/dsh@1.2.3'"),
+            with_registry.contains("view @deepseek-ai/dsh versions --json"),
             "{with_registry}"
         );
         assert!(
@@ -4186,11 +5215,52 @@ mod tests {
             "主机自己的 registry 要带进去：{with_registry}"
         );
 
-        let plain = npm_has_version_script("@deepseek-ai/dsh@1.2.3", None);
+        let plain = npm_version_list_script(None);
         assert!(
             !plain.contains("--registry"),
             "主机没配 registry 时用那台机器自己的 npm 配置：{plain}"
         );
+    }
+
+    #[tokio::test]
+    async fn install_registry_lookup_distinguishes_absence_from_an_unusable_listing() {
+        let host = host();
+        for answer in [
+            FakeAnswer::failed(3, "registry connection failed"),
+            FakeAnswer::stdout(marked("null")),
+            FakeAnswer::stdout(marked(r#"{"error":"unavailable"}"#)),
+        ] {
+            let fake = FakeTransport::new().answering(answer);
+            assert!(npm_has_version(&*fake, &host, "2.0.0", None).await.is_err());
+        }
+        let fake = FakeTransport::new().answering(FakeAnswer::stdout(marked(r#"["1.0.0"]"#)));
+        assert!(!npm_has_version(&*fake, &host, "2.0.0", None).await.unwrap());
+    }
+
+    #[test]
+    fn install_workspace_reader_distinguishes_missing_and_unusable_files() {
+        let root = std::env::temp_dir().join(crate::config::new_id("install-workspace"));
+        let path = root.join("version/pnpm-workspace.yaml");
+        let script = read_file_script(&path.to_string_lossy());
+        let run = || {
+            let out = std::process::Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-c", &script])
+                .output()
+                .unwrap();
+            RemoteOutput {
+                status: out.status.code().unwrap(),
+                stdout: String::from_utf8(out.stdout).unwrap(),
+                stderr: String::from_utf8(out.stderr).unwrap(),
+            }
+        };
+        assert_eq!(run().status, READ_FILE_MISSING);
+        std::fs::create_dir_all(&path).unwrap();
+        assert_eq!(run().status, 3);
+        std::fs::remove_dir(&path).unwrap();
+        let existing = b"registry: https://example.invalid\n";
+        std::fs::write(&path, existing).unwrap();
+        assert_eq!(decode_blob(&run()).unwrap(), existing);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4318,33 +5388,24 @@ mod tests {
     }
 
     #[test]
-    fn the_file_ready_script_asks_that_machines_shell_whether_the_file_is_there_and_not_empty() {
+    fn the_cli_layout_checks_the_selected_bin_on_that_machine() {
         let dir = scratch("dsh-remote-file-ready");
-        let bin = dir.join("versions 0.1.0/bin.js");
-        let path = bin.to_string_lossy().to_string();
-
-        #[derive(serde::Deserialize)]
-        struct Ready {
-            ready: bool,
-        }
-        let missing: Ready = parse_marked(&local_shell(&file_ready_script(&path))).unwrap();
-        assert!(!missing.ready, "文件不在：没装好");
-
-        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, "").unwrap();
-        let empty: Ready = parse_marked(&local_shell(&file_ready_script(&path))).unwrap();
-        assert!(!empty.ready, "空文件：装到一半");
-
-        std::fs::write(&bin, "#!/usr/bin/env node\n").unwrap();
-        let there: Ready = parse_marked(&local_shell(&file_ready_script(&path))).unwrap();
-        assert!(there.ready);
-
-        let fake = FakeTransport::new().answering(FakeAnswer::stdout(marked(r#"{"ready":true}"#)));
-        assert!(block_on(file_ready(&*fake, &host(), &path)).unwrap());
-        assert!(
-            fake.last_script().contains(&path),
-            "问的是那台机器上的这个文件"
-        );
+        let version = dir.join("version 'with spaces'");
+        let npm = crate::launch::version_bin_for_layout(&version, false);
+        let checkout = crate::launch::version_bin_for_layout(&version, true);
+        let probe = || {
+            parse_marked::<serde_json::Value>(&local_shell(&cli_layout_script(&version))).unwrap()
+        };
+        assert_eq!(probe(), serde_json::json!({"checkout":false,"ready":false}));
+        std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+        std::fs::write(&npm, "node entry").unwrap();
+        assert_eq!(probe(), serde_json::json!({"checkout":false,"ready":true}));
+        std::fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+        std::fs::write(version.join("apps/cli/package.json"), "{}").unwrap();
+        std::fs::write(&checkout, "").unwrap();
+        assert_eq!(probe(), serde_json::json!({"checkout":true,"ready":false}));
+        std::fs::write(&checkout, "checkout entry").unwrap();
+        assert_eq!(probe(), serde_json::json!({"checkout":true,"ready":true}));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4447,7 +5508,40 @@ mod tests {
         let out = local_shell(&profiles_script(&empty.join("profiles").to_string_lossy()));
         assert!(decode_profiles(&out).unwrap().is_empty());
 
+        let blocked = home.join("not-a-directory");
+        std::fs::write(&blocked, "").unwrap();
+        let out = local_shell(&profiles_script(
+            &blocked.join("profiles").to_string_lossy(),
+        ));
+        assert!(decode_profiles(&out)
+            .unwrap_err()
+            .message
+            .contains("无法读取远端 Profile 目录"));
+
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn copying_an_icon_preserves_bytes_and_refuses_to_overwrite_a_file() {
+        let home = crate::test_scratch_path("remote-icon-copy");
+        std::fs::create_dir_all(&home).unwrap();
+        let original = home.join("old '%%TO%% icon.png");
+        let destination = home.join("new/icons/copy.png");
+        let bytes = b"\0\x89PNG\r\nfixture bytes";
+        std::fs::write(&original, bytes).unwrap();
+        let copy = || {
+            local_shell(&copy_icon_file_script(
+                &original.to_string_lossy(),
+                &destination.to_string_lossy(),
+            ))
+        };
+        decode_ack(&copy()).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        std::fs::write(&destination, b"unrelated file").unwrap();
+        assert!(decode_ack(&copy()).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"unrelated file");
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

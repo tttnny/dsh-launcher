@@ -127,6 +127,12 @@ pub(crate) async fn withdraw_host(state: &AppState, host_id: &str) {
         }
     }
     for host in hosts {
+        let shared_target = state.config.lock().unwrap().hosts.iter().any(|other| {
+            !other.builtin && other.id != host_id && other.ssh_target.trim() == host.target
+        });
+        if shared_target {
+            continue;
+        }
         if let Err(e) = state.host_transport.close_connection(&host).await {
             crate::log_warn!("关闭到 {} 的连接失败：{e}", host.target);
         }
@@ -166,9 +172,6 @@ pub(crate) async fn close_all(state: &AppState) {
 }
 
 pub(crate) fn close_all_blocking(state: &AppState) {
-    if state.forwards.open.blocking_lock().is_empty() {
-        return;
-    }
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -185,24 +188,24 @@ pub(crate) fn close_all_blocking(state: &AppState) {
 
 fn target_of(remote_url: &str) -> Result<(String, u16), String> {
     let url = reqwest::Url::parse(remote_url.trim())
-        .map_err(|e| format!("远端实例的地址无法解析（{remote_url}）：{e}"))?;
+        .map_err(|e| format!("远端实例的地址无法解析：{e}"))?;
     let host = url
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| format!("远端实例的地址里没有主机名（{remote_url}）"))?;
+        .ok_or_else(|| "远端实例的地址里没有主机名".to_string())?;
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| format!("远端实例的地址里没有端口（{remote_url}）"))?;
+        .ok_or_else(|| "远端实例的地址里没有端口".to_string())?;
     Ok((host.to_string(), port))
 }
 
 fn local_url(remote_url: &str, local_port: u16) -> Result<String, String> {
     let mut url = reqwest::Url::parse(remote_url.trim())
-        .map_err(|e| format!("远端实例的地址无法解析（{remote_url}）：{e}"))?;
+        .map_err(|e| format!("远端实例的地址无法解析：{e}"))?;
     url.set_host(Some(LOOPBACK))
-        .map_err(|e| format!("无法把远端实例的地址改到本机（{remote_url}）：{e}"))?;
+        .map_err(|e| format!("无法把远端实例的地址改到本机：{e}"))?;
     url.set_port(Some(local_port))
-        .map_err(|_| format!("无法把远端实例的地址改到本机（{remote_url}）：{local_port}"))?;
+        .map_err(|_| format!("无法把远端实例的地址改到本机端口 {local_port}"))?;
     Ok(url.to_string())
 }
 
@@ -220,8 +223,14 @@ fn free_port() -> Result<u16, String> {
 }
 
 fn tunnel_failure(target: &str, remote_url: &str, detail: &str) -> String {
+    let mut safe_address = reqwest::Url::parse(remote_url.trim()).unwrap();
+    safe_address.set_query(None);
+    safe_address.set_fragment(None);
+    let _ = safe_address.set_username("");
+    let _ = safe_address.set_password(None);
+    let detail = crate::applog::redact_urls(detail);
     format!(
-        "隧道没通（{detail}）：实例还在「{target}」上运行，它的地址是 {remote_url}。\
+        "隧道没通（{detail}）：实例还在「{target}」上运行，它的地址是 {safe_address}。\
          这是本机到那台机器的连接断了，不是 DSH 拒绝了这次操作。\
          可以先在本机终端里执行 ssh {target} 确认能登录，再重试。"
     )
@@ -246,6 +255,7 @@ mod tests {
             data_dir: Default::default(),
             config: Default::default(),
             running: tokio::sync::Mutex::new(HashMap::new()),
+            lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(HashMap::new()),
             host_transport: transport,
             host_statuses: Default::default(),
@@ -504,7 +514,7 @@ mod tests {
     async fn a_broken_tunnel_says_so_and_offers_the_ssh_command() {
         let fake = FakeTransport::new().answering(FakeAnswer::fail(
             HostErrorKind::Unreachable,
-            "ssh: connect to host zjq_aliyun port 22: Connection refused",
+            "ssh: Connection refused at https://fixture:password@remote.invalid/?token=detail-secret",
         ));
         let url = instance_url(free_local_port());
 
@@ -513,7 +523,11 @@ mod tests {
             .unwrap_err();
 
         assert!(reason.contains("隧道"), "{reason}");
-        assert!(reason.contains(&url), "远端原始地址要念出来：{reason}");
+        assert!(reason.contains(url.split('?').next().unwrap()), "{reason}");
+        assert!(!reason.contains(TOKEN), "{reason}");
+        assert!(reason.contains("Connection refused"), "{reason}");
+        assert!(!reason.contains("detail-secret"), "{reason}");
+        assert!(!reason.contains("password"), "{reason}");
         assert!(
             reason.contains("ssh zjq_aliyun"),
             "给出可直接执行的命令：{reason}"

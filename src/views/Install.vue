@@ -50,7 +50,6 @@ async function pickHost(id: string) {
 
 onMounted(async () => {
   void store.refreshRemoteVersions()
-  void store.refreshInstallTasks()
   try {
     await store.loadHostResources(store.currentHostId)
   } finally {
@@ -69,7 +68,25 @@ const installedSet = computed(
 )
 
 const installable = computed(() =>
-  [...store.remoteVersions]
+  [
+    ...new Map<string, RemoteVersion>([
+      ...Object.values(store.installingVersions)
+        .filter(
+          (task) =>
+            task.host_id === store.currentHostId && task.state !== 'done',
+        )
+        .map(
+          (task) =>
+            [
+              task.version,
+              { version: task.version, released_at: null },
+            ] as const,
+        ),
+      ...store.remoteVersions.map(
+        (version) => [version.version, version] as const,
+      ),
+    ]).values(),
+  ]
     .sort((a, b) => collator.compare(b.version, a.version))
     .filter((v) => !installedSet.value.has(v.version)),
 )
@@ -113,8 +130,8 @@ const installAction = useAction(
   async (version: string) => {
     const hostId = store.currentHostId
     const host = currentHostLabel.value
-    const taskId = await api.startInstallVersionTask(version, hostId)
-    return { taskId, hostId, version, host }
+    await api.startInstallVersionTask(version, hostId)
+    return { version, host }
   },
   {
     key: (version) => version,
@@ -138,7 +155,9 @@ function onInstall(row: RemoteVersion) {
     onOk: async () => {
       const started = await installAction.run(row.version)
       if (started === undefined) return
-      await store.watchInstallTask(started.taskId, started.hostId, row.version)
+      await store
+        .refreshInstallTasks()
+        .catch((error) => Message.error(String(error)))
     },
   })
 }
@@ -150,7 +169,6 @@ const cancelAction = useAction((id: string) => api.cancelTask(id), {
 
 async function onCancel(task: TaskInfo) {
   await cancelAction.run(task.id)
-  await store.refreshInstallTasks()
 }
 
 const openLogs = ref<Record<string, boolean>>({})
@@ -158,10 +176,8 @@ function toggleLogs(version: string) {
   openLogs.value[version] = !openLogs.value[version]
 }
 
-const LOG_TAIL = 12
-function recentLogs(task: TaskInfo): string {
-  const lines = task.logs.slice(-LOG_TAIL)
-  return lines.length ? lines.join('\n') : '（还没有日志）'
+function installLogs(task: TaskInfo): string {
+  return task.logs.length ? task.logs.join('\n') : '（还没有日志）'
 }
 
 function latestLog(task: TaskInfo): string {
@@ -169,16 +185,20 @@ function latestLog(task: TaskInfo): string {
 }
 
 const removeAction = useAction(
-  async (id: string, version: string) => {
-    const hostId = store.currentHostId
-    await api.removeVersion(id, hostId)
+  async (version: DshVersion, hostId: string) => {
+    await api.removeVersion(
+      version.id,
+      hostId,
+      version.dedicated_home,
+      !!version.dedicated_home_users?.length,
+    )
     await store.refreshVersions(hostId)
     await store.refreshInstances()
     await store.refreshHomes(hostId)
-    return version
+    return version.version
   },
   {
-    key: (id) => id,
+    key: (version) => version.id,
     success: (version) => `版本 ${version} 已删除`,
   },
 )
@@ -188,17 +208,22 @@ function removeContent(v: DshVersion): string {
   const affected = names.length
     ? `实例「${names.join('」「')}」会一并移除，`
     : ''
-  return `在「${currentHostLabel.value}」上删除版本 ${v.version}？${affected}这个版本专属的 DSH_HOME「${v.dedicated_home}」也会一起删除，其中包含会话历史和凭据，删除后无法恢复。`
+  const retained = v.dedicated_home_users ?? []
+  const homeEffect = retained.length
+    ? `专属 DSH_HOME「${v.dedicated_home}」仍被实例「${retained.join('」「')}」使用，会保留该目录、会话历史和凭据。`
+    : `这个版本专属的 DSH_HOME「${v.dedicated_home}」也会一起删除，其中包含会话历史和凭据，删除后无法恢复。`
+  return `在「${currentHostLabel.value}」上删除版本 ${v.version}？${affected}${homeEffect}`
 }
 
 function onRemove(v: DshVersion) {
+  const hostId = store.currentHostId
   Modal.confirm({
     title: `删除版本 ${v.version}`,
     content: removeContent(v),
     okText: '删除',
     cancelText: '取消',
     okButtonProps: { status: 'danger' },
-    onOk: () => removeAction.run(v.id, v.version),
+    onOk: () => removeAction.run(v, hostId),
   })
 }
 
@@ -394,14 +419,17 @@ function onTogglePathLink(v: DshVersion) {
       </div>
 
       <div
-        v-else-if="store.remoteLoading && !installable.length"
+        v-if="store.remoteLoading && !installable.length"
         class="surface loading-state"
       >
         <span class="spinner" />
         <span>正在向这台机器查询可安装的版本…</span>
       </div>
 
-      <div v-else-if="!installableRows.length" class="surface">
+      <div
+        v-else-if="!installableRows.length && !store.remoteError"
+        class="surface"
+      >
         <EmptyState
           icon="search"
           :title="emptyTitle"
@@ -409,7 +437,7 @@ function onTogglePathLink(v: DshVersion) {
         />
       </div>
 
-      <div v-else class="surface">
+      <div v-else-if="installableRows.length" class="surface">
         <div
           v-for="row in installableRows"
           :key="row.version"
@@ -475,17 +503,6 @@ function onTogglePathLink(v: DshVersion) {
                 />
               </div>
               <div class="latest-log mono">{{ latestLog(row.task) }}</div>
-              <div class="install-log-actions">
-                <button
-                  class="btn btn--ghost btn--sm"
-                  @click="toggleLogs(row.version)"
-                >
-                  {{ openLogs[row.version] ? '收起日志' : '查看日志' }}
-                </button>
-              </div>
-              <pre v-if="openLogs[row.version]" class="install-log mono">{{
-                recentLogs(row.task)
-              }}</pre>
             </template>
             <div v-else class="notice notice--danger">
               <div class="notice-body">
@@ -497,6 +514,20 @@ function onTogglePathLink(v: DshVersion) {
                 <div>{{ row.task.message || '可以重试一次。' }}</div>
               </div>
             </div>
+            <div
+              v-if="row.task.state === 'running' || row.task.logs.length"
+              class="install-log-actions"
+            >
+              <button
+                class="btn btn--ghost btn--sm"
+                @click="toggleLogs(row.task.id)"
+              >
+                {{ openLogs[row.task.id] ? '收起日志' : '查看日志' }}
+              </button>
+            </div>
+            <pre v-if="openLogs[row.task.id]" class="install-log mono">{{
+              installLogs(row.task)
+            }}</pre>
           </div>
         </div>
       </div>

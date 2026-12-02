@@ -136,6 +136,10 @@ impl Host {
             ))
         }
     }
+
+    pub fn same_connection_settings(&self, other: &Self) -> bool {
+        self.ssh_target == other.ssh_target && self.data_dir == other.data_dir
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +155,8 @@ pub struct HostStatus {
     pub state: HostState,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(skip)]
+    pub(crate) probe_id: Option<uuid::Uuid>,
 }
 
 impl HostStatus {
@@ -158,6 +164,7 @@ impl HostStatus {
         Self {
             state: HostState::Connecting,
             message: None,
+            probe_id: Some(uuid::Uuid::new_v4()),
         }
     }
 
@@ -165,6 +172,7 @@ impl HostStatus {
         Self {
             state: HostState::Reachable,
             message: None,
+            probe_id: None,
         }
     }
 
@@ -172,6 +180,7 @@ impl HostStatus {
         Self {
             state: HostState::Unreachable,
             message: Some(message.into()),
+            probe_id: None,
         }
     }
 }
@@ -202,7 +211,7 @@ pub struct LauncherSettings {
     pub terminal: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolchainOverrides {
     #[serde(default)]
     pub node: Option<PathBuf>,
@@ -433,7 +442,7 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     let document = match &raw {
         Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
             Ok(document) => document,
-            Err(_) => return Ok(backup_and_reset(path, "配置不是合法的 JSON")),
+            Err(_) => return backup_and_reset(path, raw, "配置不是合法的 JSON"),
         },
         None => serde_json::Value::Object(serde_json::Map::new()),
     };
@@ -443,25 +452,46 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
             let hosts_changed = migrate_hosts(&mut cfg);
             let adopted = adopt_legacy_toolchain(&document, &mut cfg);
             let local = cfg.local_host().cloned().unwrap_or_else(Host::local);
-            dedupe_homes(&local, &mut cfg);
-            cleanup_orphan_homes(&local, &mut cfg);
+            let mut homes_changed = false;
+            for host in cfg.hosts.clone() {
+                homes_changed |= dedupe_homes(&host, &mut cfg);
+            }
             ensure_user_dsh_home(&local, &mut cfg);
-            let changed = hosts_changed
-                || adopted
-                || migrate_instances_to_dedicated_homes(&local, data_dir, &mut cfg);
-            if changed || raw.is_none() {
-                let _ = save_config(path, &cfg);
+            let repaired = migrate_instances_to_dedicated_homes(data_dir, &mut cfg);
+            if hosts_changed || adopted || homes_changed || repaired || raw.is_none() {
+                save_config(path, &cfg)?;
             }
             Ok(cfg)
         }
-        Err(err) => Ok(backup_and_reset(path, &err.to_string())),
+        Err(err) => backup_and_reset(path, raw.as_deref().unwrap_or_default(), &err.to_string()),
     }
 }
 
-fn backup_and_reset(path: &Path, reason: &str) -> Config {
-    let _ = fs::copy(path, path.with_extension("json.bak"));
-    eprintln!("dsh-launcher: config corrupted, backed up: {reason}");
-    Config::default()
+fn backup_and_reset(path: &Path, raw: &str, reason: &str) -> Result<Config, String> {
+    use std::io::Write;
+    let backup = path.with_extension(format!("json.bak.{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&backup)
+        .map_err(|e| format!("备份损坏的配置失败: {e}"))?;
+    if let Err(e) = file
+        .write_all(raw.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&backup);
+        return Err(format!("备份损坏的配置失败: {e}"));
+    }
+    eprintln!("dsh-launcher: 配置已备份到 {}：{reason}", backup.display());
+    let cfg = Config::default();
+    save_config(path, &cfg)?;
+    Ok(cfg)
 }
 
 fn adopt_legacy_toolchain(document: &serde_json::Value, cfg: &mut Config) -> bool {
@@ -490,23 +520,6 @@ fn adopt_legacy_toolchain(document: &serde_json::Value, cfg: &mut Config) -> boo
     local.toolchain = binding;
     local.toolchain_overrides = overrides;
     true
-}
-
-pub fn cleanup_orphan_homes(host: &Host, cfg: &mut Config) {
-    if !host.builtin {
-        return;
-    }
-    let orphans: Vec<String> = cfg
-        .homes
-        .iter()
-        .filter(|h| h.host_id == host.id)
-        .filter(|h| !h.path.exists() && !cfg.instances.iter().any(|i| i.home_id == h.id))
-        .map(|h| h.id.clone())
-        .collect();
-    if orphans.is_empty() {
-        return;
-    }
-    cfg.homes.retain(|h| !orphans.contains(&h.id));
 }
 
 pub fn ensure_user_dsh_home(host: &Host, cfg: &mut Config) {
@@ -538,13 +551,26 @@ pub fn ensure_user_dsh_home(host: &Host, cfg: &mut Config) {
 }
 
 pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        use std::os::unix::fs::MetadataExt;
+        if a.to_string_lossy().to_lowercase() != b.to_string_lossy().to_lowercase() {
+            return false;
+        }
+        a.ancestors().zip(b.ancestors()).all(|(a, b)| {
+            a == b
+                || match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+                    (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                    _ => false,
+                }
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        a == b
+        false
     }
 }
 
@@ -552,7 +578,7 @@ pub(crate) fn dedicated_home_path(data_dir: &Path, version: &str) -> PathBuf {
     data_dir.join("homes").join(sanitize_name(version))
 }
 
-pub fn dedupe_homes(host: &Host, cfg: &mut Config) {
+pub fn dedupe_homes(host: &Host, cfg: &mut Config) -> bool {
     let mut redirect: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     {
         let mut kept: Vec<&DshHome> = Vec::new();
@@ -565,21 +591,19 @@ pub fn dedupe_homes(host: &Host, cfg: &mut Config) {
         }
     }
     if redirect.is_empty() {
-        return;
+        return false;
     }
-    for inst in &mut cfg.instances {
+    for inst in cfg.instances.iter_mut().filter(|i| i.host_id == host.id) {
         if let Some(new_id) = redirect.get(&inst.home_id) {
             inst.home_id = new_id.clone();
         }
     }
-    cfg.homes.retain(|h| !redirect.contains_key(&h.id));
+    cfg.homes
+        .retain(|h| h.host_id != host.id || !redirect.contains_key(&h.id));
+    true
 }
 
-pub fn migrate_instances_to_dedicated_homes(
-    host: &Host,
-    data_dir: &Path,
-    cfg: &mut Config,
-) -> bool {
+fn migrate_instances_to_dedicated_homes(launcher_dir: &Path, cfg: &mut Config) -> bool {
     let mut modified = false;
 
     let old_inst_len = cfg.instances.len();
@@ -589,33 +613,45 @@ pub fn migrate_instances_to_dedicated_homes(
         modified = true;
     }
 
-    for v in cfg.versions.iter().filter(|v| v.host_id == host.id) {
-        let Some(inst) = cfg.instances.iter_mut().find(|i| i.version_id == v.id) else {
+    for host in &cfg.hosts {
+        let Ok(data_dir) = host.data_dir(launcher_dir) else {
             continue;
         };
-        if cfg.homes.iter().any(|h| h.id == inst.home_id) {
-            continue;
-        }
-        let expected_home_path = dedicated_home_path(data_dir, &v.version);
-        let home_id = match cfg
-            .homes
-            .iter()
-            .find(|h| h.host_id == host.id && host.paths_equal(&h.path, &expected_home_path))
-        {
-            Some(h) => h.id.clone(),
-            None => {
-                let hid = new_id("h");
-                cfg.homes.push(DshHome {
-                    id: hid.clone(),
-                    name: v.version.clone(),
-                    path: expected_home_path,
-                    host_id: host.id.clone(),
-                });
-                hid
+        for inst in cfg.instances.iter_mut().filter(|i| i.host_id == host.id) {
+            if cfg
+                .homes
+                .iter()
+                .any(|h| h.id == inst.home_id && h.host_id == host.id)
+            {
+                continue;
             }
-        };
-        inst.home_id = home_id;
-        modified = true;
+            let Some(version) = cfg
+                .versions
+                .iter()
+                .find(|v| v.id == inst.version_id && v.host_id == host.id)
+            else {
+                continue;
+            };
+            let expected_home_path = dedicated_home_path(&data_dir, &version.version);
+            let home_id =
+                match cfg.homes.iter().find(|h| {
+                    h.host_id == host.id && host.paths_equal(&h.path, &expected_home_path)
+                }) {
+                    Some(h) => h.id.clone(),
+                    None => {
+                        let hid = new_id("h");
+                        cfg.homes.push(DshHome {
+                            id: hid.clone(),
+                            name: version.version.clone(),
+                            path: expected_home_path,
+                            host_id: host.id.clone(),
+                        });
+                        hid
+                    }
+                };
+            inst.home_id = home_id;
+            modified = true;
+        }
     }
 
     modified
@@ -627,6 +663,18 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
     fs::write(&tmp, raw).map_err(|e| format!("写入配置失败: {e}"))?;
     fs::rename(&tmp, path).map_err(|e| format!("保存配置失败: {e}"))?;
     Ok(())
+}
+
+pub fn commit<T>(
+    path: &Path,
+    current: &mut Config,
+    edit: impl FnOnce(&mut Config) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut next = current.clone();
+    let result = edit(&mut next)?;
+    save_config(path, &next)?;
+    *current = next;
+    Ok(result)
 }
 
 pub fn sanitize_name(name: &str) -> String {
@@ -712,7 +760,7 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_scratch_path(tag);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -931,11 +979,18 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
+            let scratch = scratch("local-case-path");
+            let path = scratch.join("Case");
+            let alternate = scratch.join("cASE");
+            fs::create_dir(&path).unwrap();
             let local = Host::local();
-            assert!(
-                local.paths_equal(Path::new("/Users/Me/.dsh"), Path::new("/users/me/.dsh")),
-                "本机保持原有的折叠行为"
-            );
+            if alternate.exists() {
+                assert!(local.paths_equal(&path, &alternate));
+            } else {
+                fs::create_dir(&alternate).unwrap();
+                assert!(!local.paths_equal(&path, &alternate));
+            }
+            fs::remove_dir_all(scratch).unwrap();
         }
     }
 
@@ -1012,14 +1067,15 @@ mod tests {
     }
 
     #[test]
-    fn the_orphan_sweep_leaves_another_hosts_records_alone() {
+    fn missing_home_registrations_survive_a_reload() {
+        let scratch = scratch("missing-home");
+        let path = scratch.join("config.json");
         let mut cfg = Config::default();
-        let missing = PathBuf::from(format!("/dsh-missing-{}", uuid::Uuid::new_v4()));
         cfg.hosts.push(remote_host("host-server", Some("/data")));
         cfg.homes.push(DshHome {
-            id: "h-local-orphan".to_string(),
-            name: "本机的残留".to_string(),
-            path: missing.clone(),
+            id: "h-local-missing".to_string(),
+            name: "暂未挂载".to_string(),
+            path: scratch.join("external"),
             host_id: LOCAL_HOST_ID.to_string(),
         });
         cfg.homes.push(DshHome {
@@ -1029,20 +1085,150 @@ mod tests {
             host_id: "host-server".to_string(),
         });
 
-        cleanup_orphan_homes(&Host::local(), &mut cfg);
+        save_config(&path, &cfg).unwrap();
+        let reloaded = load_config(&path).unwrap();
+        assert!(reloaded
+            .homes
+            .iter()
+            .any(|home| home.id == "h-local-missing"));
+        assert!(reloaded.homes.iter().any(|home| home.id == "h-remote"));
+        fs::remove_dir_all(scratch).unwrap();
+    }
 
-        assert_eq!(
-            cfg.homes.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
-            vec!["h-remote"],
-            "远端那条记录不能拿本机的文件系统去判"
-        );
+    #[test]
+    fn a_single_load_repairs_every_invalid_binding_and_adopts_legacy_tools() {
+        let scratch = scratch("combined-migration");
+        let path = scratch.join("config.json");
+        fs::write(
+            &path,
+            r#"{
+            "versions":[{"id":"v1","version":"1.0","dir":"/synthetic/v1"}],
+            "instances":[
+                {"id":"a","name":"A","version_id":"v1","home_id":"missing-one","icon":"local"},
+                {"id":"b","name":"B","version_id":"v1","home_id":"missing-two"}
+            ],
+            "settings":{"toolchain":{"node":{"path":"/synthetic/node","version":"v22"}}}
+        }"#,
+        )
+        .unwrap();
+        let cfg = load_config(&path).unwrap();
+        assert!(cfg.local_host().unwrap().toolchain.node.is_some());
+        let dedicated = dedicated_home_path(&scratch, "1.0");
+        let repaired = cfg
+            .homes
+            .iter()
+            .find(|home| home.path == dedicated)
+            .unwrap();
+        assert!(cfg.instances.iter().all(|inst| inst.home_id == repaired.id));
+        assert_eq!(cfg.instances[0].icon.as_deref(), Some("local"));
+        assert!(!dedicated.exists());
+        let saved: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved
+            .instances
+            .iter()
+            .all(|inst| inst.home_id == repaired.id));
+        fs::remove_dir_all(scratch).unwrap();
+    }
 
-        let remote = cfg.hosts[0].clone();
-        cleanup_orphan_homes(&remote, &mut cfg);
+    #[test]
+    fn loading_legacy_remote_homes_merges_paths_and_repairs_bindings_per_host() {
+        let scratch = scratch("remote-home-migration");
+        let path = scratch.join("config.json");
+        fs::write(
+            &path,
+            r#"{
+              "hosts":[
+                {"id":"a","display_name":"A","data_dir":"/data/a"},
+                {"id":"b","display_name":"B","data_dir":"~/dsh"}
+              ],
+              "versions":[
+                {"id":"va","version":"1.0","dir":"/data/a/versions/1.0","host_id":"a"},
+                {"id":"vb","version":"1.0","dir":"/data/b/versions/1.0","host_id":"b"}
+              ],
+              "homes":[
+                {"id":"kept","name":"Keep","path":"/srv/dsh","host_id":"a"},
+                {"id":"duplicate","name":"Duplicate","path":"/srv/dsh","host_id":"a"},
+                {"id":"case-variant","name":"Other case","path":"/srv/DSH","host_id":"a"},
+                {"id":"duplicate","name":"Host B","path":"/srv/dsh","host_id":"b"}
+              ],
+              "instances":[
+                {"id":"merged","name":"Merged","version_id":"va","home_id":"duplicate","host_id":"a"},
+                {"id":"repaired","name":"Repaired","version_id":"va","home_id":"absent","host_id":"a"},
+                {"id":"untouched","name":"Untouched","version_id":"vb","home_id":"duplicate","host_id":"b"},
+                {"id":"unresolved","name":"Unresolved","version_id":"vb","home_id":"missing","host_id":"b"}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(&path).unwrap();
         assert_eq!(
-            cfg.homes.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
-            vec!["h-remote"]
+            cfg.homes
+                .iter()
+                .filter(|h| h.host_id == "a")
+                .map(|h| &h.path)
+                .collect::<Vec<_>>(),
+            [
+                Path::new("/srv/dsh"),
+                Path::new("/srv/DSH"),
+                Path::new("/data/a/homes/1.0")
+            ]
         );
+        let repaired = &cfg
+            .homes
+            .iter()
+            .find(|h| h.path == Path::new("/data/a/homes/1.0"))
+            .unwrap()
+            .id;
+        let saved: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved
+                .instances
+                .iter()
+                .map(|i| i.home_id.as_str())
+                .collect::<Vec<_>>(),
+            ["kept", repaired.as_str(), "duplicate", "missing"]
+        );
+        assert_eq!(saved.homes.iter().filter(|h| h.host_id == "b").count(), 1);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn corrupt_documents_get_distinct_backups_before_reset() {
+        let scratch = scratch("config-backups");
+        let path = scratch.join("config.json");
+        for (contents, text) in [
+            ("{broken", "invalid JSON"),
+            (r#"{"instances":7}"#, "invalid configuration"),
+        ] {
+            fs::write(&path, contents).unwrap();
+            assert!(load_config(&path).is_ok(), "{text}");
+        }
+        let mut backups: Vec<String> = fs::read_dir(&scratch)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.bak.")
+            })
+            .map(|entry| fs::read_to_string(entry.path()).unwrap())
+            .collect();
+        backups.sort();
+        assert_eq!(backups, [r#"{"instances":7}"#, "{broken"]);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_write_failure_keeps_the_original_configuration() {
+        let scratch = scratch("config-backup-failure");
+        let path = scratch.join(format!("{}.json", "a".repeat(240)));
+        fs::write(&path, "{broken").unwrap();
+        assert!(load_config(&path).unwrap_err().contains("备份"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]

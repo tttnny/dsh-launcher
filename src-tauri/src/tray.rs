@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 const MENU_OPEN_LAUNCHER: &str = "open-launcher";
 const MENU_QUIT: &str = "quit";
@@ -78,9 +78,9 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             } else if id == MENU_OPEN_SETTINGS {
                 show_and_navigate(app, "/settings");
             } else if id == MENU_RESTART {
-                app.restart();
+                crate::finish_shutdown(app, 0, true);
             } else if id == MENU_QUIT {
-                quit(app);
+                app.exit(0);
             } else if let Some(instance_id) = id.strip_prefix(MENU_OPEN_PREFIX) {
                 open_instance_from_tray(app, instance_id);
             } else if let Some(instance_id) = id.strip_prefix(MENU_STOP_PREFIX) {
@@ -123,7 +123,7 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-pub async fn rebuild_tray_menu(app: &AppHandle) {
+pub async fn rebuild_tray_menu<R: tauri::Runtime>(app: &AppHandle<R>) {
     let snapshot = running_snapshot(app).await;
     let Some(tray) = app.tray_by_id("main") else {
         return;
@@ -138,7 +138,7 @@ pub async fn rebuild_tray_menu(app: &AppHandle) {
     }
 }
 
-async fn running_snapshot(app: &AppHandle) -> Vec<RunningItem> {
+async fn running_snapshot<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<RunningItem> {
     let state = app.state::<AppState>();
     let running = state.running.lock().await;
     let cfg = state.config.lock().unwrap();
@@ -245,7 +245,10 @@ fn failure_lines(failures: &[(String, String)]) -> String {
         .join("\n")
 }
 
-fn build_menu(app: &AppHandle, running: &[RunningItem]) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    running: &[RunningItem],
+) -> tauri::Result<Menu<R>> {
     let total: usize = app
         .try_state::<AppState>()
         .map(|s| s.config.lock().unwrap().instances.len())
@@ -274,11 +277,11 @@ fn build_menu(app: &AppHandle, running: &[RunningItem]) -> tauri::Result<Menu<ta
     let quick_install = MenuItem::with_id(app, MENU_QUICK_INSTALL, "安装", true, None::<&str>)?;
     let quick_data = MenuItem::with_id(app, MENU_QUICK_DATA, "数据", true, None::<&str>)?;
     let quick_machines = MenuItem::with_id(app, MENU_QUICK_MACHINES, "机器", true, None::<&str>)?;
-    let quick_refs: Vec<&dyn IsMenuItem<tauri::Wry>> =
+    let quick_refs: Vec<&dyn IsMenuItem<R>> =
         vec![&quick_home, &quick_install, &quick_data, &quick_machines];
     let quick_sub = Submenu::with_id_and_items(app, MENU_QUICK_SUB, "快捷入口", true, &quick_refs)?;
 
-    let mut owned: Vec<MenuItem<tauri::Wry>> = Vec::new();
+    let mut owned: Vec<MenuItem<R>> = Vec::new();
     let mut running_sub = None;
     let mut empty_hint = None;
     if !running.is_empty() {
@@ -298,10 +301,7 @@ fn build_menu(app: &AppHandle, running: &[RunningItem]) -> tauri::Result<Menu<ta
                 None::<&str>,
             )?);
         }
-        let refs: Vec<&dyn IsMenuItem<tauri::Wry>> = owned
-            .iter()
-            .map(|i| i as &dyn IsMenuItem<tauri::Wry>)
-            .collect();
+        let refs: Vec<&dyn IsMenuItem<R>> = owned.iter().map(|i| i as &dyn IsMenuItem<R>).collect();
         running_sub = Some(Submenu::with_id_and_items(
             app,
             MENU_RUNNING_SUB,
@@ -355,7 +355,7 @@ fn build_menu(app: &AppHandle, running: &[RunningItem]) -> tauri::Result<Menu<ta
     let sep_prefs = PredefinedMenuItem::separator(app)?;
     let sep_quit = PredefinedMenuItem::separator(app)?;
 
-    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = vec![
+    let mut items: Vec<&dyn IsMenuItem<R>> = vec![
         &status_header,
         &sep_top,
         &open_launcher,
@@ -387,47 +387,103 @@ fn show_launcher(app: &AppHandle) {
     crate::windows::show_or_create_main(app);
 }
 
-const EVT_MENU_NAVIGATE: &str = "menu-navigate";
-
 fn show_and_navigate(app: &AppHandle, route: &str) {
-    show_launcher(app);
-    let _ = app.emit(EVT_MENU_NAVIGATE, route.to_string());
+    use crate::window_actions::{show_and_enqueue, WindowAction};
+    show_and_enqueue(app, WindowAction::Navigate(route.into()));
 }
 
 fn start_all_instances(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let state = app.state::<AppState>();
-        let (targets, skipped) = {
-            let running = state.running.lock().await;
-            let cfg = state.config.lock().unwrap();
-            bulk_start_targets(&cfg, &running, |host_id| {
-                state.host_unreachable_reason(host_id).is_some()
-            })
-        };
-        if targets.is_empty() && skipped.is_empty() {
-            crate::log_info!("托盘：全部实例已在运行，无需启动");
-            return;
-        }
-        let mut failures: Vec<(String, String)> = Vec::new();
-        for target in targets {
-            let started =
-                process::start_instance_process(&app, &state, &target.id, &target.profile).await;
-            if let Err(reason) = started {
-                crate::log_warn!("托盘启动全部：实例 {} 启动失败: {reason}", target.id);
-                failures.push((target.label, reason));
-            }
-        }
-        if let Some(note) = start_all_report(&failures, &skipped) {
+        if let Some(note) = run_start_all(&app).await {
             report_to_user(&app, &note);
         }
     });
 }
 
+async fn run_start_all<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
+    let state = app.state::<AppState>();
+    let (targets, skipped) = {
+        let running = state.running.lock().await;
+        let cfg = state.config.lock().unwrap();
+        bulk_start_targets(&cfg, &running, |host_id| {
+            state.host_unreachable_reason(host_id).is_some()
+        })
+    };
+    if targets.is_empty() && skipped.is_empty() {
+        crate::log_info!("托盘：全部实例已在运行，无需启动");
+        return None;
+    }
+    let mut failures: Vec<(String, String)> = Vec::new();
+    let mut preflight = Vec::new();
+    for target in targets {
+        let profile = match crate::commands::list_profiles_for(&state, &target.home_id).await {
+            Ok(profiles) => preferred_start_profile(&target, &profiles)
+                .ok_or_else(|| "请先为实例设置可用的默认 Profile".to_string()),
+            Err(reason) => Err(reason),
+        };
+        let profile = match profile {
+            Ok(profile) => profile,
+            Err(reason) => {
+                failures.push((target.label, reason));
+                continue;
+            }
+        };
+        if let Some(report) = crate::commands::startup_health_report(&state, &target.id, &profile) {
+            let messages = report
+                .findings
+                .into_iter()
+                .map(|finding| {
+                    let level = match finding.level {
+                        crate::doctor::FindingLevel::Warn => "提示",
+                        crate::doctor::FindingLevel::Error => "错误",
+                    };
+                    format!("{level}：{}", finding.message)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            preflight.push(format!("{}\n{messages}", target.label));
+        }
+        let started = process::start_instance_process(app, &state, &target.id, &profile).await;
+        if let Err(reason) = started {
+            crate::log_warn!("托盘启动全部：实例 {} 启动失败: {reason}", target.id);
+            failures.push((target.label, reason));
+        }
+    }
+    let mut notes: Vec<_> = start_all_report(&failures, &skipped).into_iter().collect();
+    if !preflight.is_empty() {
+        notes.push(format!("本机实例启动预检：\n{}", preflight.join("\n\n")));
+    }
+    (!notes.is_empty()).then(|| notes.join("\n\n"))
+}
+
 struct StartTarget {
     id: String,
-    profile: String,
+    home_id: String,
+    default_profile: Option<String>,
+    last_profile: Option<String>,
     label: String,
+}
+
+fn preferred_start_profile(target: &StartTarget, profiles: &[String]) -> Option<String> {
+    let available = |name| {
+        profiles
+            .iter()
+            .find(|profile| Some(profile.as_str()) == name)
+    };
+    include_str!("../../shared/profile-preference-order.txt")
+        .lines()
+        .find_map(|source| match source {
+            "default_profile" => available(target.default_profile.as_deref()).cloned(),
+            "last_profile" => available(target.last_profile.as_deref()).cloned(),
+            "web" => available(Some("web")).cloned(),
+            "fallback" => match profiles {
+                [] => Some("web".into()),
+                [only] => Some(only.clone()),
+                _ => None,
+            },
+            _ => unreachable!("unknown profile preference: {source}"),
+        })
 }
 
 fn bulk_start_targets(
@@ -454,11 +510,9 @@ fn bulk_start_targets(
         }
         targets.push(StartTarget {
             id: inst.id.clone(),
-            profile: inst
-                .last_profile
-                .clone()
-                .or_else(|| inst.default_profile.clone())
-                .unwrap_or_else(|| "web".to_string()),
+            home_id: inst.home_id.clone(),
+            default_profile: inst.default_profile.clone(),
+            last_profile: inst.last_profile.clone(),
             label,
         });
     }
@@ -536,18 +590,12 @@ fn open_launcher_log(app: &AppHandle) {
     }
 }
 
-fn quit(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    process::kill_all(&state);
-    app.exit(0);
-}
-
 fn open_instance_from_tray(app: &AppHandle, instance_id: &str) {
     let app = app.clone();
     let id = instance_id.to_string();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        let url = match crate::process::reachable_url_for(&state, &id).await {
+        let url = match crate::process::reachable_url_and_emit(&app, &state, &id).await {
             Ok(url) => url,
             Err(reason) => {
                 crate::log_warn!("托盘打开实例 {id} 失败：{reason}");
@@ -557,10 +605,10 @@ fn open_instance_from_tray(app: &AppHandle, instance_id: &str) {
         };
         let url = url.trim().to_string();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            crate::log_warn!("托盘打开实例拒绝非 http(s) 链接: {url}");
+            crate::log_warn!("托盘打开实例拒绝非 http(s) 链接");
             return;
         }
-        crate::log_info!("托盘在系统浏览器打开实例 {id}：{url}");
+        crate::log_info!("托盘在系统浏览器打开实例 {id}");
         if let Err(e) = open::that(&url) {
             crate::log_warn!("托盘打开实例失败: {e}");
             report_to_user(&app, &format!("打开浏览器失败：{e}"));
@@ -601,7 +649,7 @@ fn handle_double_click(app: &AppHandle) {
         let target = sole_running(&running_snapshot(&app).await).map(str::to_string);
 
         let url = match target {
-            Some(id) => match crate::process::reachable_url_for(&state, &id).await {
+            Some(id) => match crate::process::reachable_url_and_emit(&app, &state, &id).await {
                 Ok(url) => Some(url),
                 Err(reason) => {
                     crate::log_warn!("托盘双击打开实例 {id} 失败：{reason}");
@@ -614,11 +662,11 @@ fn handle_double_click(app: &AppHandle) {
         if let Some(url) = url {
             let url = url.trim().to_string();
             if !(url.starts_with("http://") || url.starts_with("https://")) {
-                crate::log_warn!("托盘双击拒绝非 http(s) 链接: {url}");
+                crate::log_warn!("托盘双击拒绝非 http(s) 链接");
                 show_launcher(&app);
                 return;
             }
-            crate::log_info!("托盘双击在系统浏览器打开 {url}");
+            crate::log_info!("托盘双击在系统浏览器打开实例");
             if open::that(&url).is_err() {
                 show_launcher(&app);
             }
@@ -666,6 +714,9 @@ mod tests {
 
     fn entry(profile: &str) -> RunningInstance {
         RunningInstance {
+            home_id: String::new(),
+            local_pid: None,
+            fixed_port: None,
             kill: std::sync::Arc::new(tokio::sync::Notify::new()),
             profile: profile.to_string(),
             url: None,
@@ -707,16 +758,164 @@ mod tests {
         assert_eq!(
             targets
                 .iter()
-                .map(|t| (t.id.as_str(), t.profile.as_str(), t.label.as_str()))
+                .map(|t| (t.id.as_str(), t.home_id.as_str(), t.label.as_str()))
                 .collect::<Vec<_>>(),
-            vec![("i-local", "web", "web（本机）")],
-            "到得了的机器照常启动，带上它自己选好的 Profile"
+            vec![("i-local", "h1", "web（本机）")],
+            "到得了的机器照常启动，按绑定的数据目录检查 Profile"
         );
         assert_eq!(
             skipped,
             vec!["api（阿里云服务器）".to_string()],
             "跳过的要带名字与机器名回来，调用方才说得出来"
         );
+    }
+
+    #[tokio::test]
+    async fn start_all_reports_local_preflight_even_when_starting_fails() {
+        use crate::config::{DshHome, DshVersion};
+        use crate::remote::testing::FakeTransport;
+
+        let dir = crate::test_scratch_path("tray-preflight");
+        let home = dir.join("home");
+        let profile = crate::profile::profile_dir(&home, "web").unwrap();
+        let profile_core = profile.join("node_modules/@deepseek-ai/dsh");
+        let version_dir = dir.join("version");
+        let cli_core = version_dir.join("node_modules/@deepseek-ai/dsh");
+        for (package, version) in [(&profile_core, "2.0.0"), (&cli_core, "1.1.0")] {
+            std::fs::create_dir_all(package).unwrap();
+            std::fs::write(
+                package.join("package.json"),
+                format!(r#"{{"version":"{version}"}}"#),
+            )
+            .unwrap();
+        }
+        let mut cfg = config(vec![instance("fixture", "演示", LOCAL_HOST_ID)]);
+        cfg.homes.push(DshHome {
+            id: "h1".into(),
+            name: "fixture".into(),
+            path: home,
+            host_id: LOCAL_HOST_ID.into(),
+        });
+        cfg.versions.push(DshVersion {
+            id: "v1".into(),
+            version: "1.0.0".into(),
+            dir: version_dir,
+            host_id: LOCAL_HOST_ID.into(),
+        });
+        let transport = FakeTransport::new();
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            config_path: dir.join("config.json"),
+            data_dir: dir.clone(),
+            config: std::sync::Mutex::new(cfg),
+            running: Default::default(),
+            lifecycle: Default::default(),
+            tasks: Default::default(),
+            host_transport: transport.clone(),
+            host_statuses: Default::default(),
+            remote_scan: Default::default(),
+            forwards: Default::default(),
+        });
+
+        let note = run_start_all(app.handle()).await.unwrap();
+        assert!(note.contains("启动实例「演示（本机）」失败"));
+        assert!(note.contains("本机实例启动预检"));
+        assert!(note.contains("提示：实例选择的 DSH 版本为 1.0.0"));
+        assert!(note.contains("错误：Profile「web」的 node_modules 中存在核心包"));
+        assert!(transport.calls().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_all_reaches_startup_with_an_empty_home_but_skips_profile_read_failures() {
+        use crate::config::{DshHome, DshVersion};
+        use crate::remote::testing::FakeTransport;
+
+        let dir = crate::test_scratch_path("tray-first-start");
+        std::fs::create_dir_all(&dir).unwrap();
+        let unreadable = dir.join("not-a-directory");
+        std::fs::write(&unreadable, b"fixture").unwrap();
+        let mut blocked = instance("blocked", "读取失败", LOCAL_HOST_ID);
+        blocked.home_id = "h2".into();
+        let mut cfg = config(vec![instance("first", "首次启动", LOCAL_HOST_ID), blocked]);
+        cfg.homes.extend([
+            DshHome {
+                id: "h1".into(),
+                name: "empty".into(),
+                path: dir.join("empty-home"),
+                host_id: LOCAL_HOST_ID.into(),
+            },
+            DshHome {
+                id: "h2".into(),
+                name: "read-failure".into(),
+                path: unreadable,
+                host_id: LOCAL_HOST_ID.into(),
+            },
+        ]);
+        cfg.versions.push(DshVersion {
+            id: "v1".into(),
+            version: "1.0.0".into(),
+            dir: dir.join("missing-version"),
+            host_id: LOCAL_HOST_ID.into(),
+        });
+        let transport = FakeTransport::new();
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            config_path: dir.join("config.json"),
+            data_dir: dir.clone(),
+            config: std::sync::Mutex::new(cfg),
+            running: Default::default(),
+            lifecycle: Default::default(),
+            tasks: Default::default(),
+            host_transport: transport.clone(),
+            host_statuses: Default::default(),
+            remote_scan: Default::default(),
+            forwards: Default::default(),
+        });
+
+        let note = run_start_all(app.handle()).await.unwrap();
+        let (failures, preflight) = note.split_once("本机实例启动预检").unwrap();
+        assert!(failures.contains("首次启动（本机）") && failures.contains("安装不完整"));
+        assert!(failures.contains("读取失败（本机）") && failures.contains("读取 Profile"));
+        assert!(preflight.contains("首次启动（本机）"));
+        assert!(!preflight.contains("读取失败（本机）"));
+        assert!(transport.calls().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tray_profile_prefers_a_valid_default_and_preserves_legacy_fallbacks() {
+        let mut target = StartTarget {
+            id: "fixture".into(),
+            home_id: "fixture-home".into(),
+            default_profile: Some("daily".into()),
+            last_profile: Some("legacy".into()),
+            label: "fixture".into(),
+        };
+        let profiles = ["web", "daily", "legacy"].map(String::from);
+        assert_eq!(
+            preferred_start_profile(&target, &profiles).as_deref(),
+            Some("daily")
+        );
+        target.default_profile = Some("renamed".into());
+        assert_eq!(
+            preferred_start_profile(&target, &profiles).as_deref(),
+            Some("legacy")
+        );
+        target.last_profile = None;
+        assert_eq!(
+            preferred_start_profile(&target, &profiles).as_deref(),
+            Some("web")
+        );
+        assert_eq!(
+            preferred_start_profile(&target, &profiles[1..2]).as_deref(),
+            Some("daily")
+        );
+        assert_eq!(
+            preferred_start_profile(&target, &[]).as_deref(),
+            Some("web")
+        );
+        assert_eq!(preferred_start_profile(&target, &profiles[1..]), None);
     }
 
     #[test]

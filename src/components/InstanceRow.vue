@@ -7,7 +7,6 @@ import type { DshInstance } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
 import { useAction } from '@/composables/useAction'
 import { useCopy } from '@/composables/useCopy'
-import { useProfiles } from '@/composables/useProfiles'
 import DlIcon from '@/components/DlIcon.vue'
 import InstanceAvatar from '@/components/InstanceAvatar.vue'
 
@@ -25,8 +24,7 @@ const emit = defineEmits<{
 
 const router = useRouter()
 const store = useLauncherStore()
-const { copy } = useCopy()
-const { forgetInstance } = useProfiles()
+const { copy, copyInstanceAddress } = useCopy()
 const highlighted = ref(props.focus ?? false)
 
 watch(
@@ -131,12 +129,11 @@ function onRowClick(event: MouseEvent) {
 }
 
 async function copyAddress() {
-  if (status.value.url) await copy(status.value.url, '地址已复制')
+  await copyInstanceAddress(props.inst.id)
 }
 
 const deleteAction = useAction(async () => {
   await api.deleteInstance(props.inst.id, props.inst.host_id)
-  forgetInstance(props.inst.id)
   await store.refreshInstances()
   return true
 })
@@ -164,7 +161,12 @@ function confirmDelete() {
     :class="{ 'is-live': running, 'is-focus': highlighted }"
     @click="onRowClick"
   >
-    <InstanceAvatar :id="inst.id" :icon="inst.icon" :size="32" />
+    <InstanceAvatar
+      :id="inst.id"
+      :home-id="inst.home_id"
+      :icon="inst.icon"
+      :size="32"
+    />
 
     <div class="row-main">
       <div class="row-title">

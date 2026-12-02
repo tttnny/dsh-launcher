@@ -3,9 +3,9 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
-import type { DshInstance } from '@/api/types'
+import { LOCAL_HOST_ID, type DshInstance } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
-import { useProfiles } from '@/composables/useProfiles'
+import { preferredProfile, useProfiles } from '@/composables/useProfiles'
 import DlIcon from '@/components/DlIcon.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -16,7 +16,7 @@ import ProfilePickerDialog from '@/components/ProfilePickerDialog.vue'
 const store = useLauncherStore()
 const router = useRouter()
 const route = useRoute()
-const { loadForHome, selectionByInstance, profilesError } = useProfiles()
+const { loadForHome, profilesError } = useProfiles()
 
 const search = ref('')
 const hostFilter = ref<string>(store.allHosts ? 'all' : store.currentHostId)
@@ -102,7 +102,7 @@ function duplicate(inst: DshInstance) {
     name: inst.name,
     versionId: inst.version_id,
     homeId: inst.home_id,
-    hostId: inst.host_id,
+    hostId: inst.host_id ?? LOCAL_HOST_ID,
   }
   newDialogVisible.value = true
 }
@@ -117,25 +117,19 @@ function goLocalMachine() {
 }
 
 async function startInstance(inst: DshInstance) {
-  const list = await loadForHome(inst.home_id)
+  const list = await loadForHome(inst.home_id, true)
   if (!list) {
     Message.error(
       `读取配置失败：${profilesError[inst.home_id] ?? '请稍后重试'}`,
     )
     return
   }
-  let profile = selectionByInstance[inst.id]
-  if (!profile || !list.includes(profile)) {
-    profile =
-      (inst.last_profile &&
-        list.includes(inst.last_profile) &&
-        inst.last_profile) ||
-      (inst.default_profile &&
-        list.includes(inst.default_profile) &&
-        inst.default_profile) ||
-      undefined
-  }
-  if (!profile && list.length === 1) profile = list[0]
+  if (
+    !store.instanceById(inst.id) ||
+    store.instanceById(inst.id)?.home_id !== inst.home_id
+  )
+    return
+  const profile = preferredProfile(store.instanceById(inst.id) ?? inst, list)
   if (!profile && list.length > 1) {
     pickerInstance.value = inst
     pickerProfiles.value = list
@@ -154,7 +148,6 @@ async function startInstance(inst: DshInstance) {
 async function startWithProfile(inst: DshInstance, profile: string) {
   try {
     await api.startInstance(inst.id, profile)
-    selectionByInstance[inst.id] = profile
     if (store.settings.last_instance_id !== inst.id) {
       const settings = await api.updateSettings({ last_instance_id: inst.id })
       store.settings = settings

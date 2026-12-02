@@ -3,6 +3,7 @@ use crate::native::{
     BundleItem, NativeChangeResult, NativeClient, NativeTransport, PluginView, PluginViewMode,
     ReqwestTransport,
 };
+use crate::process::RunningEntry;
 use crate::AppState;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -37,13 +38,9 @@ pub(crate) async fn fetch_json(url: &str, cap: usize) -> Result<serde_json::Valu
     if !resp.status().is_success() {
         return Err(format!("请求失败 {url}: HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    let bytes = crate::bounded_http::read_body(resp, cap, "响应过大")
         .await
-        .map_err(|e| format!("读取响应失败 {url}: {e}"))?;
-    if bytes.len() > cap {
-        return Err(format!("响应过大 {url}"));
-    }
+        .map_err(|e| format!("{url}：{e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("解析 JSON 失败 {url}: {e}"))
 }
 
@@ -108,8 +105,8 @@ async fn list_plugins_via(
         return Ok(PluginView::readonly(mode, reason, bundles));
     }
 
-    let url = match crate::process::reachable_url_for(state, &entry.id).await {
-        Ok(url) => url,
+    let connection = match connect_to_run(state, transport, entry).await {
+        Ok(connection) => connection,
         Err(e) => {
             let bundles = profile_projection(state, &host, &home, profile).await;
             return Ok(PluginView::readonly(
@@ -119,19 +116,13 @@ async fn list_plugins_via(
             ));
         }
     };
-    let client = match NativeClient::connect_with(transport, &url).await {
-        Ok(client) => client,
-        Err(e) => {
-            let bundles = profile_projection(state, &host, &home, profile).await;
-            return Ok(PluginView::readonly(
-                PluginViewMode::Unreachable,
-                e,
-                bundles,
-            ));
-        }
-    };
-    let bundles = client.list_bundles().await?;
-    Ok(PluginView::managed(bundles, &ui_locale(state), &entry.id))
+    let bundles = connection.client.list_bundles().await?;
+    connection.entry.check_url(state, &connection.url).await?;
+    Ok(PluginView::managed(
+        bundles,
+        &ui_locale(state),
+        &connection.entry.id,
+    ))
 }
 
 fn home_and_host(state: &AppState, home_id: &str) -> Result<(DshHome, Host), String> {
@@ -313,17 +304,16 @@ pub(crate) async fn set_bundle_enabled_for(
     name: &str,
     enabled: bool,
 ) -> Result<ChangeOutcome, String> {
-    let client = write_client(state, home_id, profile, instance_id).await?;
-    let result = client.set_bundle_enabled(name, enabled).await?;
-    Ok(localize_refusal(ChangeOutcome::from_native(
-        result,
-        &ui_locale(state),
-    )))
+    write_client(state, home_id, profile, instance_id)
+        .await?
+        .change(state, name, BundleChange::SetEnabled(enabled))
+        .await
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeOutcome {
+    pub instance_id: Option<String>,
     pub changed: bool,
     pub application: String,
     pub stage: String,
@@ -343,6 +333,7 @@ impl ChangeOutcome {
             None => (None, None),
         };
         Self {
+            instance_id: None,
             changed: r.changed,
             application: r.application,
             stage: r.stage,
@@ -377,18 +368,15 @@ pub(crate) async fn remove_bundle_for(
     state: &AppState,
     input: &RemoveBundleInput,
 ) -> Result<ChangeOutcome, String> {
-    let client = write_client(
+    write_client(
         state,
         &input.home_id,
         &input.profile,
         input.instance_id.as_deref(),
     )
-    .await?;
-    let result = client.remove_bundle(&input.name).await?;
-    Ok(localize_refusal(ChangeOutcome::from_native(
-        result,
-        &ui_locale(state),
-    )))
+    .await?
+    .change(state, &input.name, BundleChange::Remove)
+    .await
 }
 
 fn linked_store_dir(profile_dir: &std::path::Path) -> Option<String> {
@@ -680,22 +668,66 @@ fn allow_builds_key(name: &str) -> String {
     yaml_double_quoted(name)
 }
 
-pub(crate) async fn write_client(
+struct ConnectedRun {
+    entry: RunningEntry,
+    url: String,
+    client: NativeClient,
+}
+
+enum BundleChange {
+    SetEnabled(bool),
+    Remove,
+}
+
+impl ConnectedRun {
+    async fn change(
+        self,
+        state: &AppState,
+        name: &str,
+        change: BundleChange,
+    ) -> Result<ChangeOutcome, String> {
+        let _lifecycle = crate::process::lock_lifecycle(state).await?;
+        self.entry.check_url(state, &self.url).await?;
+        let result = match change {
+            BundleChange::SetEnabled(enabled) => {
+                self.client.set_bundle_enabled(name, enabled).await
+            }
+            BundleChange::Remove => self.client.remove_bundle(name).await,
+        }?;
+        let mut outcome = ChangeOutcome::from_native(result, &ui_locale(state));
+        outcome.instance_id = Some(self.entry.id);
+        Ok(localize_refusal(outcome))
+    }
+}
+
+async fn connect_to_run(
+    state: &AppState,
+    transport: Arc<dyn NativeTransport>,
+    entry: RunningEntry,
+) -> Result<ConnectedRun, String> {
+    let url = entry.reachable_url(state).await?;
+    entry.check_url(state, &url).await?;
+    let client = NativeClient::connect_with(transport, &url).await?;
+    entry.check_url(state, &url).await?;
+    Ok(ConnectedRun { entry, url, client })
+}
+
+async fn write_client(
     state: &AppState,
     home_id: &str,
     profile: &str,
     instance_id: Option<&str>,
-) -> Result<crate::native::NativeClient, String> {
+) -> Result<ConnectedRun, String> {
     write_client_via(state, http_transport()?, home_id, profile, instance_id).await
 }
 
-pub(crate) async fn write_client_via(
+async fn write_client_via(
     state: &AppState,
     transport: Arc<dyn NativeTransport>,
     home_id: &str,
     profile: &str,
     instance_id: Option<&str>,
-) -> Result<crate::native::NativeClient, String> {
+) -> Result<ConnectedRun, String> {
     let (_, host) = home_and_host(state, home_id)?;
     if let Some(reason) = host_unreachable_note(state, &host) {
         return Err(reason);
@@ -712,8 +744,7 @@ pub(crate) async fn write_client_via(
             "实例未在运行，请先启动实例".to_string()
         });
     }
-    let url = crate::process::reachable_url_for(state, &entry.id).await?;
-    crate::native::NativeClient::connect_with(transport, &url).await
+    connect_to_run(state, transport, entry).await
 }
 
 pub(crate) fn refusal_reason(code: &str, diagnostic: Option<&str>) -> String {
@@ -1059,6 +1090,7 @@ mod tests {
                 hosts,
             }),
             running: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: transport,
             host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1216,6 +1248,9 @@ mod tests {
             running.insert(
                 "i1".to_string(),
                 crate::process::RunningInstance {
+                    home_id: "h1".into(),
+                    local_pid: None,
+                    fixed_port: None,
                     kill: std::sync::Arc::new(tokio::sync::Notify::new()),
                     profile: "web".to_string(),
                     url: Some("http://127.0.0.1:3089".to_string()),
@@ -1257,6 +1292,9 @@ mod tests {
             running.insert(
                 "i1".to_string(),
                 crate::process::RunningInstance {
+                    home_id: "h1".into(),
+                    local_pid: None,
+                    fixed_port: None,
                     kill: std::sync::Arc::new(tokio::sync::Notify::new()),
                     profile: "web".to_string(),
                     url: Some("http://127.0.0.1:1/?token=remembered".to_string()),
@@ -1334,6 +1372,9 @@ mod tests {
             running.insert(
                 "i1".to_string(),
                 crate::process::RunningInstance {
+                    home_id: "h1".into(),
+                    local_pid: None,
+                    fixed_port: None,
                     kill: std::sync::Arc::new(tokio::sync::Notify::new()),
                     profile: "web".to_string(),
                     url: Some("http://127.0.0.1:3089".to_string()),
@@ -1474,6 +1515,7 @@ mod tests {
     #[test]
     fn localize_refusal_folds_the_reason_into_the_outcome() {
         let refused = ChangeOutcome {
+            instance_id: None,
             changed: false,
             application: "failed".to_string(),
             stage: "enable".to_string(),
@@ -1490,6 +1532,7 @@ mod tests {
         assert_eq!(localized.error_code.as_deref(), Some("management-required"));
 
         let failed = ChangeOutcome {
+            instance_id: None,
             changed: true,
             application: "failed".to_string(),
             stage: "enable".to_string(),
@@ -1528,6 +1571,9 @@ mod tests {
             running.insert(
                 "i1".to_string(),
                 crate::process::RunningInstance {
+                    home_id: "h1".into(),
+                    local_pid: None,
+                    fixed_port: None,
                     kill: std::sync::Arc::new(tokio::sync::Notify::new()),
                     profile: "web".to_string(),
                     url: Some("http://127.0.0.1:3089".to_string()),
@@ -1601,6 +1647,9 @@ mod tests {
         remote: Option<crate::process::RemoteRun>,
     ) -> crate::process::RunningInstance {
         crate::process::RunningInstance {
+            home_id: if remote.is_some() { "h2" } else { "h1" }.into(),
+            local_pid: None,
+            fixed_port: None,
             kill: Arc::new(tokio::sync::Notify::new()),
             profile: profile.to_string(),
             url: Some(url),
@@ -1657,17 +1706,14 @@ mod tests {
             vec![remote_instance("i2")],
             hosts.clone(),
         );
-        put_running(
-            &state,
-            "i2",
-            running_entry(
-                "web",
-                stale_local_url(),
-                false,
-                Some(remote_run(&host, &remote_url())),
-            ),
-        )
-        .await;
+        let mut entry = running_entry(
+            "web",
+            stale_local_url(),
+            false,
+            Some(remote_run(&host, &remote_url())),
+        );
+        entry.url = None;
+        put_running(&state, "i2", entry).await;
 
         let server = PluginServer::new(
             COOKIE,
@@ -1798,7 +1844,7 @@ mod tests {
         let state = app_state_with(
             vec![host.clone()],
             vec![remote_home()],
-            vec![remote_instance("i2")],
+            vec![remote_instance("source"), remote_instance("i2")],
             hosts.clone(),
         );
         put_running(
@@ -1825,11 +1871,15 @@ mod tests {
         );
         let transport: Arc<dyn crate::native::NativeTransport> = server.clone();
 
-        let client = write_client_via(&state, transport, "h2", "web", Some("i2"))
+        let connection = write_client_via(&state, transport, "h2", "web", Some("source"))
             .await
             .expect("有 token 的接管实例照样能写");
-        let outcome = client.set_bundle_enabled("ds-bot", true).await.unwrap();
+        let outcome = connection
+            .change(&state, "ds-bot", BundleChange::SetEnabled(true))
+            .await
+            .unwrap();
 
+        assert_eq!(outcome.instance_id.as_deref(), Some("i2"));
         assert!(outcome.changed);
         assert_eq!(outcome.application, "restart-required");
         let forwards = forwarded(&hosts);
@@ -1846,6 +1896,126 @@ mod tests {
             sent.envelope.payload.args,
             serde_json::json!({ "name": "ds-bot", "enabled": true })
         );
+    }
+
+    #[tokio::test]
+    async fn a_selected_run_cannot_resolve_the_address_of_a_rebound_instance() {
+        let state = app_state(one_home(), one_instance());
+        put_running(
+            &state,
+            "i1",
+            running_entry("web", INSTANCE_URL.into(), false, None),
+        )
+        .await;
+        let target = crate::process::running_for_profile(&state, "h1", "web", Some("i1"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut replacement = running_entry(
+            "web",
+            "http://127.0.0.1:34568/?token=new".into(),
+            false,
+            None,
+        );
+        replacement.home_id = "h2".into();
+        state.config.lock().unwrap().instances[0].home_id = "h2".into();
+        put_running(&state, "i1", replacement).await;
+
+        let server = PluginServer::new(COOKIE, vec![]);
+        assert!(connect_to_run(&state, server.clone(), target)
+            .await
+            .is_err());
+        assert!(server.minted().is_empty());
+    }
+
+    #[derive(Default)]
+    struct DelayedMint {
+        started: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+    }
+
+    impl NativeTransport for DelayedMint {
+        fn mint<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> crate::native::NativeFuture<'a, Result<String, String>> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.finish.notified().await;
+                Ok(COOKIE.into())
+            })
+        }
+
+        fn send(
+            &self,
+            _: crate::native::NativeRequest,
+        ) -> crate::native::NativeFuture<'_, Result<crate::native::NativeResponse, String>>
+        {
+            panic!("a replaced run must not receive a plugin write");
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_writes_reject_a_restart_during_authentication_even_with_the_same_url() {
+        for change in [BundleChange::SetEnabled(false), BundleChange::Remove] {
+            let state = app_state(one_home(), one_instance());
+            put_running(
+                &state,
+                "i1",
+                running_entry("web", INSTANCE_URL.into(), false, None),
+            )
+            .await;
+            let transport = Arc::new(DelayedMint::default());
+            let write = async {
+                write_client_via(&state, transport.clone(), "h1", "web", Some("i1"))
+                    .await?
+                    .change(&state, "ds-bot", change)
+                    .await
+            };
+            let restart = async {
+                transport.started.notified().await;
+                let _lifecycle = crate::process::lock_lifecycle(&state).await.unwrap();
+                put_running(
+                    &state,
+                    "i1",
+                    running_entry("web", INSTANCE_URL.into(), false, None),
+                )
+                .await;
+                transport.finish.notify_one();
+            };
+            let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(write, restart)
+            })
+            .await
+            .unwrap();
+            assert!(outcome.unwrap_err().contains("已更换"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_rechecks_the_run_after_waiting_for_the_lifecycle_lock() {
+        let state = app_state(one_home(), one_instance());
+        put_running(
+            &state,
+            "i1",
+            running_entry("web", INSTANCE_URL.into(), false, None),
+        )
+        .await;
+        let server = PluginServer::new(COOKIE, vec![]);
+        let connection = write_client_via(&state, server, "h1", "web", Some("i1"))
+            .await
+            .unwrap();
+        let lifecycle = crate::process::lock_lifecycle(&state).await.unwrap();
+        let (outcome, ()) = tokio::join!(
+            biased;
+            connection.change(&state, "ds-bot", BundleChange::Remove),
+            async {
+                put_running(&state, "i1", running_entry("demo", INSTANCE_URL.into(), false, None)).await;
+                drop(lifecycle);
+            },
+        );
+        assert!(outcome.unwrap_err().contains("已更换"));
     }
 
     #[tokio::test]

@@ -4,7 +4,12 @@ import { api } from '@/api'
 import launcherDefaultIcon from '@/assets/launcher-icon.png'
 
 const props = withDefaults(
-  defineProps<{ id: string; icon?: string | null; size?: number }>(),
+  defineProps<{
+    id: string
+    homeId: string
+    icon?: string | null
+    size?: number
+  }>(),
   {
     size: 34,
   },
@@ -12,19 +17,20 @@ const props = withDefaults(
 
 const src = ref<string | null>(null)
 
-async function load() {
-  if (!props.icon) {
-    src.value = null
-    return
-  }
-  try {
-    src.value = await api.readInstanceIcon(props.id)
-  } catch {
-    src.value = null
-  }
-}
-
-watch(() => [props.id, props.icon], load, { immediate: true })
+watch(
+  () => [props.id, props.homeId, props.icon] as const,
+  async ([id, , icon], previous, onCleanup) => {
+    let current = true
+    onCleanup(() => {
+      current = false
+    })
+    if (!icon || previous?.[0] !== id) src.value = null
+    if (!icon) return
+    const image = await api.readInstanceIcon(id).catch(() => null)
+    if (current) src.value = image
+  },
+  { immediate: true },
+)
 </script>
 
 <template>

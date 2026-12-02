@@ -212,6 +212,20 @@ pub trait HostTransport: Send + Sync {
         contents: Vec<u8>,
     ) -> HostFuture<'a, Result<(), HostError>>;
 
+    fn replace_file_if_unchanged<'a>(
+        &'a self,
+        host: &'a RemoteHost,
+        path: &'a str,
+        expected: Option<&'a [u8]>,
+        contents: Vec<u8>,
+    ) -> HostFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move {
+            let script = crate::remote::replace_file_if_unchanged_script(path, expected, &contents);
+            let out = self.run(host, RemoteCall::new(script)).await?;
+            crate::remote::decode_file_replacement(&out)
+        })
+    }
+
     fn list_dir<'a>(
         &'a self,
         host: &'a RemoteHost,

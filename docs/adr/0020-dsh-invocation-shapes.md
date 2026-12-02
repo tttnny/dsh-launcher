@@ -26,9 +26,9 @@
 
 - **Node 用绝对路径**（`runtime::node_for_spawn_checked*` 解析出的绑定），不靠 PATH：从 Finder
   启动的应用只有最小 PATH，靠名字解析会把实例绑在「启动器碰巧继承到的环境」上。
-- **入口就绪只有一句判定**（`launch::version_bin_ready`）：装版本后的核验、启动前的检查、模板
-  生成都问它；pnpm 装完的链接可能短暂滞后，所以缺失或空文件时每 150 毫秒复查一次、最多五次。
-  最后那个分支只回答「路径存在」，调用方不能当「可读、可执行」用。
+- **本机入口就绪**（`launch::version_bin_ready`）：入口须是非空普通文件。列表、启动前和模板
+  生成各检查一次。只有安装结束后会因链接可能短暂滞后而异步复查，每隔 150 毫秒一次，最多五次。
+  这是文件形态检查，实际能否执行由 Node 启动时确定。
 - **代理的作用范围**：启用后，启动器自己的 HTTP 请求（GitHub 标签列表、图标抓取、更新检查与
   安装包下载）与版本安装执行的命令（`npm view`、`pnpm install`、`git clone`、`npm install -g`）共用
   同一份配置（`proxy::apply` / `proxy::apply_to_command`）；实例的环境注入另由一个开关控制
@@ -52,4 +52,4 @@
 ## 追加（2026-11 注释清理）
 
 - 代理地址按原串判「有没有写端口」：Url::port() 对 scheme 的默认端口返回 None，用户显式写出的 :80 也读不出来，所以显式端口按原串保留，没写才用设置里的端口；写进环境变量前再去掉末尾的 /（reqwest 会给裸主机补一个）。
-- 实例是不是 web profile 看那台机器上 profile 的 bundle 清单里有没有 @deepseek-ai/dsh-web-app，名字只在问不到清单时兜底；清单还没写下来（profile 尚未物化）时按 web 处理并给端口——这次启动正要把它物化出来，不带端口的话 DSH 会回落自己的默认 3080，撞上那台机器上已有的服务就变成一次没有解释的死掉。
+- 本机和远端启动都以 Profile 清单里的 `@deepseek-ai/dsh-web-app` Bundle 判断是否传 `--port`。清单尚未生成时，只有内置 `web` Profile 会从 Web 模板初始化，仍传固定端口或随机端口 `0`。内置 `headless`、`sdk`、`sdk-minimal`、`acp` 和没有清单的自定义名称都不传端口。见 [DSH CLI 行为参考](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/reference/README.md#profile-boot)。

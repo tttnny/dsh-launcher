@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
 import type { HostInput, HostWithStatus, SshAlias } from '@/api/types'
@@ -34,6 +34,7 @@ function emptyForm(): HostForm {
   }
 }
 
+const fieldId = useId()
 const form = ref<HostForm>(emptyForm())
 const aliases = ref<SshAlias[]>([])
 const aliasesLoaded = ref(false)
@@ -71,7 +72,7 @@ watch(
   (visible) => {
     if (!visible) return
     reset()
-    void loadAliases()
+    if (!editingBuiltin.value) void loadAliases()
   },
 )
 
@@ -137,7 +138,7 @@ async function save() {
     display_name: value.display_name.trim(),
     ssh_target: editingBuiltin.value ? '' : value.ssh_target.trim(),
     registry: value.registry.trim() || null,
-    data_dir: value.data_dir.trim() || null,
+    data_dir: editingBuiltin.value ? null : value.data_dir.trim() || null,
     extra_env: extraEnv,
   }
   const saved = await saveAction.run(props.host?.id ?? '', input)
@@ -160,8 +161,9 @@ async function save() {
     @cancel="close"
   >
     <div class="field">
-      <span class="field-label">显示名</span>
+      <label :for="fieldId + '-display_name'" class="field-label">显示名</label>
       <input
+        :id="fieldId + '-display_name'"
         v-model="form.display_name"
         class="input"
         placeholder="例如：阿里云服务器"
@@ -169,8 +171,9 @@ async function save() {
     </div>
 
     <div v-if="!editingBuiltin" class="field">
-      <span class="field-label">SSH 目标</span>
+      <label :for="fieldId + '-ssh_target'" class="field-label">SSH 目标</label>
       <input
+        :id="fieldId + '-ssh_target'"
         v-model="form.ssh_target"
         class="input input--mono"
         placeholder="zjq_aliyun 或 user@host"
@@ -193,16 +196,12 @@ async function save() {
         >整串原样交给系统 ssh；别名、user@host、user@host -p 2222 都可以。</span
       >
     </div>
-    <div v-else class="field">
-      <span class="field-hint"
-        >本机就是运行启动器的这台 Mac，没有 ssh
-        目标；这里改的是它的名字与数据目录。</span
-      >
-    </div>
-
     <div class="field">
-      <span class="field-label">registry（可选）</span>
+      <label :for="fieldId + '-registry'" class="field-label"
+        >registry（可选）</label
+      >
       <input
+        :id="fieldId + '-registry'"
         v-model="form.registry"
         class="input"
         placeholder="留空就用启动器自己的"
@@ -210,9 +209,12 @@ async function save() {
       <span class="field-hint">只有这台机器有自己的 registry 时才填。</span>
     </div>
 
-    <div class="field">
-      <span class="field-label">数据目录（可选）</span>
+    <div v-if="!editingBuiltin" class="field">
+      <label :for="fieldId + '-data_dir'" class="field-label"
+        >数据目录（可选）</label
+      >
       <input
+        :id="fieldId + '-data_dir'"
         v-model="form.data_dir"
         class="input input--mono"
         placeholder="留空就用那台机器上的默认目录"
@@ -223,8 +225,11 @@ async function save() {
     </div>
 
     <div class="field">
-      <span class="field-label">额外环境变量（可选）</span>
+      <label :for="fieldId + '-extra_env'" class="field-label"
+        >额外环境变量（可选）</label
+      >
       <textarea
+        :id="fieldId + '-extra_env'"
         v-model="form.extra_env"
         class="input input--mono"
         placeholder="每行一个：KEY=VALUE"

@@ -55,6 +55,10 @@ if [ ! -e "${SUITES[0]}" ]; then
   SUITES=()
 fi
 
+mkdir -p tmp
+VERIFY_TMPDIR=$(mktemp -d "$PWD/tmp/v.XXXXXX")
+trap 'rm -rf -- "$VERIFY_TMPDIR"' EXIT
+
 case "$MODE" in
   full) TOTAL=$((6 + ${#SUITES[@]} + 1)) ;;
   quick) TOTAL=2 ;;
@@ -79,7 +83,7 @@ run_suites() {
     return 0
   fi
   for suite in "${SUITES[@]}"; do
-    step "源码级测试 ${suite}" node --test "$suite"
+    step "源码级测试 ${suite}" env TMPDIR="$VERIFY_TMPDIR" node --test "$suite"
   done
 }
 
@@ -97,7 +101,7 @@ case "$MODE" in
     step "Clippy（warning 即错）" \
       cargo clippy --manifest-path "$MANIFEST" --workspace --all-targets --locked -- -D warnings
     step "Rust 测试" \
-      cargo test --manifest-path "$MANIFEST" --workspace --locked
+      env TMPDIR="$VERIFY_TMPDIR" cargo test --manifest-path "$MANIFEST" --workspace --locked
     ;;
   full)
     step "Rust 格式检查（cargo fmt --check）" \
@@ -105,7 +109,7 @@ case "$MODE" in
     step "Clippy（warning 即错）" \
       cargo clippy --manifest-path "$MANIFEST" --workspace --all-targets --locked -- -D warnings
     step "Rust 测试" \
-      cargo test --manifest-path "$MANIFEST" --workspace --locked
+      env TMPDIR="$VERIFY_TMPDIR" cargo test --manifest-path "$MANIFEST" --workspace --locked
     step "版本同步（package.json / Cargo.toml / tauri.conf.json）" \
       node scripts/check-versions.mjs
     step "注释基线（禁止新增注释）" \

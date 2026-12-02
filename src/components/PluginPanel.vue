@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
 import type {
@@ -9,7 +9,7 @@ import type {
   PluginView,
 } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
-import { useProfiles } from '@/composables/useProfiles'
+import { preferredProfile, useProfiles } from '@/composables/useProfiles'
 import { useAction } from '@/composables/useAction'
 import DlIcon from '@/components/DlIcon.vue'
 import BundleRow from '@/components/BundleRow.vue'
@@ -27,6 +27,7 @@ const profilesLoaded = ref(false)
 const profileError = ref('')
 
 const status = computed(() => store.statusOf(props.instance.id))
+const starting = computed(() => status.value.state === 'starting')
 const mode = computed(() => view.value?.mode ?? '')
 const managed = computed(() => mode.value === 'managed')
 const bundles = computed<BundleItem[]>(() => view.value?.bundles ?? [])
@@ -34,26 +35,31 @@ const reason = computed(() => view.value?.reason ?? '')
 
 const currentProfile = computed(() => {
   const st = status.value
-  if (st.profile) return st.profile
+  if ((st.state === 'running' || st.state === 'starting') && st.profile)
+    return st.profile
   const inst = props.instance
   const list = profileList.value
   if (profilesLoaded.value) {
-    if (inst.last_profile && list.includes(inst.last_profile))
-      return inst.last_profile
-    if (inst.default_profile && list.includes(inst.default_profile))
-      return inst.default_profile
-    return list[0] ?? ''
+    return preferredProfile(inst, list) ?? list[0] ?? ''
   }
   return inst.default_profile ?? inst.last_profile ?? ''
 })
 
+let loadRequest = 0
+
 async function load() {
+  const request = ++loadRequest
   loadError.value = ''
   profileError.value = ''
   view.value = null
+  if (starting.value) {
+    loading.value = false
+    return
+  }
   loading.value = true
   try {
     const list = await loadForHome(props.instance.home_id)
+    if (request !== loadRequest) return
     if (list) {
       profileList.value = list
       profilesLoaded.value = true
@@ -61,42 +67,52 @@ async function load() {
       profileError.value = '读不到这个数据目录的配置'
     }
     if (!currentProfile.value) return
-    view.value = await api.listPlugins(
+    const result = await api.listPlugins(
       props.instance.home_id,
       currentProfile.value,
       props.instance.id,
     )
+    if (request === loadRequest) view.value = result
   } catch (e) {
-    loadError.value = String(e)
+    if (request === loadRequest) loadError.value = String(e)
   } finally {
-    loading.value = false
+    if (request === loadRequest) loading.value = false
   }
 }
 
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  loadRequest++
+})
 
-const statusKey = computed(
-  () => `${status.value.state}:${status.value.profile ?? ''}`,
+const statusKey = computed(() =>
+  store
+    .instancesOfHome(props.instance.home_id)
+    .map((instance) => {
+      const status = store.statusOf(instance.id)
+      return `${instance.id}:${status.state}:${status.profile ?? ''}:${!!(status.url || status.remote_url)}`
+    })
+    .join('|'),
 )
 watch(statusKey, () => void load())
-watch(
-  () => props.instance.id,
-  () => {
-    profilesLoaded.value = false
-    profileList.value = []
-    void load()
-  },
+
+const restartForManagement = computed(
+  () => mode.value === 'adopted' && status.value.state === 'running',
 )
 
 const fixAction = useAction(async () => {
   const st = status.value
   const id = props.instance.id
-  if (st.state === 'unreachable') {
+  if (st.state === 'starting') return false
+  if (st.state === 'unreachable' || mode.value === 'unreachable') {
     await api.refreshInstanceStatus(id)
     return true
   }
-  if (st.state === 'running' || st.state === 'starting') {
+  if (restartForManagement.value) {
     await api.restartInstance(id)
+    return true
+  }
+  if (st.state === 'running') {
     return true
   }
   const profile = currentProfile.value
@@ -109,19 +125,18 @@ const fixAction = useAction(async () => {
 async function fix() {
   const ok = await fixAction.run()
   if (ok !== true) return
-  await new Promise((r) => setTimeout(r, 1200))
   await load()
 }
 
 const fixLabel = computed(() => {
   const st = status.value
-  if (mode.value === 'unreachable' || st.state === 'unreachable') return '重试'
+  if (restartForManagement.value) return '重启实例'
   if (
-    mode.value === 'adopted' ||
-    st.state === 'running' ||
-    st.state === 'starting'
+    mode.value === 'unreachable' ||
+    st.state === 'unreachable' ||
+    st.state === 'running'
   )
-    return '重启实例'
+    return '重试'
   return '启动实例'
 })
 
@@ -132,7 +147,9 @@ const bannerTitle = computed(() => {
     case 'adopted':
       return '需要重启实例'
     default:
-      return '实例没有在运行'
+      return status.value.state === 'running'
+        ? '补丁层管理尚未就绪'
+        : '实例没有在运行'
   }
 })
 
@@ -213,23 +230,44 @@ function showOutcome({ tone, message }: { tone: Tone; message: string }) {
   else Message.warning(message)
 }
 
-const restartNeeded = ref(false)
+const responderName = computed(() => {
+  const id = view.value?.instanceId
+  return id && id !== props.instance.id
+    ? (store.instanceById(id)?.name ?? id)
+    : ''
+})
+const restartTarget = ref<string | null>(null)
+const restartTargetName = computed(() => {
+  const id = restartTarget.value
+  return id ? (store.instanceById(id)?.name ?? id) : ''
+})
+const restartTargetRunning = computed(
+  () =>
+    !!restartTarget.value &&
+    store.statusOf(restartTarget.value).state === 'running',
+)
+const restartResponderAction = useAction(
+  async (instanceId: string) => {
+    await api.restartInstance(instanceId)
+    if (restartTarget.value === instanceId) restartTarget.value = null
+    return true
+  },
+  { success: () => '已重启提供补丁层管理的实例' },
+)
 
 function reportOutcome(
   outcome: ChangeOutcome,
   success?: { applied: string; restartRequired: string },
 ) {
-  if (outcome.changed && outcome.application === 'restart-required')
-    restartNeeded.value = true
+  if (outcome.changed && outcome.application === 'restart-required') {
+    restartTarget.value = outcome.instanceId ?? null
+    if (!restartTarget.value) {
+      Message.warning('改动需要重启后生效，未能确认处理改动的实例')
+      return
+    }
+  }
   showOutcome(renderOutcome(outcome, success))
 }
-
-const liveTick = computed(
-  () => `${status.value.state}:${status.value.url ?? ''}`,
-)
-watch(liveTick, (now, before) => {
-  if (now !== before && before) restartNeeded.value = false
-})
 
 const ownLayers = computed(() => bundles.value.filter((b) => b.removable))
 const shippedLayers = computed(() => bundles.value.filter((b) => !b.removable))
@@ -297,7 +335,11 @@ async function removeBundle(b: BundleItem) {
 
 <template>
   <section class="section plugin-panel">
-    <div v-if="loading && !view" class="surface surface--pad muted">
+    <div v-if="starting" class="surface surface--pad muted" role="status">
+      实例正在启动，启动后会自动读取插件。
+    </div>
+
+    <div v-else-if="loading && !view" class="surface surface--pad muted">
       正在读取插件…
     </div>
 
@@ -346,19 +388,27 @@ async function removeBundle(b: BundleItem) {
         </button>
       </div>
 
-      <div v-if="restartNeeded && managed" class="notice notice--info">
+      <div v-if="managed && responderName" class="notice notice--info">
+        <span>由实例「{{ responderName }}」提供补丁层管理。</span>
+      </div>
+
+      <div v-if="restartTarget" class="notice notice--info">
         <DlIcon name="restart" :size="14" />
         <div class="notice-body">
-          <div class="notice-title">补丁层的改动要重启实例后才生效</div>
+          <div class="notice-title">
+            请重启实例「{{ restartTargetName }}」以应用补丁层改动。
+          </div>
         </div>
         <button
           class="btn btn--quiet btn--sm"
-          :disabled="fixAction.busy['*']"
-          @click="fix"
+          :disabled="
+            !restartTargetRunning || !!restartResponderAction.busy['*']
+          "
+          @click="restartResponderAction.run(restartTarget)"
         >
           重启实例
         </button>
-        <button class="icon-btn" title="关闭" @click="restartNeeded = false">
+        <button class="icon-btn" title="关闭" @click="restartTarget = null">
           <DlIcon name="close" :size="12" />
         </button>
       </div>

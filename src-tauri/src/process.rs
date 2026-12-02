@@ -2,10 +2,12 @@ use crate::config::{DshInstance, DshVersion, Host, HostStatus, InstanceState, In
 use crate::AppState;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -13,7 +15,60 @@ use tokio::sync::{Mutex, Notify};
 
 pub const STATUS_EVENT: &str = "instance://status";
 
+#[derive(Default)]
+pub(crate) struct Lifecycle {
+    gate: Mutex<()>,
+    observations: std::sync::Mutex<HashMap<String, Weak<()>>>,
+    local_adoptions: std::sync::Mutex<HashMap<String, u64>>,
+    shutdown_started: AtomicBool,
+    shutdown_finished: AtomicBool,
+}
+
+pub(crate) async fn lock_lifecycle(
+    state: &AppState,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    let guard = state.lifecycle.gate.lock().await;
+    if state.lifecycle.shutdown_started.load(Ordering::Acquire) {
+        return Err("启动器正在退出".to_string());
+    }
+    Ok(guard)
+}
+
+impl Lifecycle {
+    fn observe(&self, id: &str) -> Arc<()> {
+        let mut observations = self.observations.lock().unwrap();
+        observations.retain(|_, observation| observation.strong_count() > 0);
+        let observation = Arc::new(());
+        observations.insert(id.to_string(), Arc::downgrade(&observation));
+        observation
+    }
+
+    fn still_observing(&self, id: &str, expected: &Arc<()>) -> bool {
+        self.observations
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|current| Arc::ptr_eq(&current, expected))
+    }
+
+    fn invalidate_observation(&self, id: &str) {
+        self.observations.lock().unwrap().remove(id);
+    }
+
+    pub(crate) fn begin_shutdown(&self) -> bool {
+        !self.shutdown_started.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn shutdown_finished(&self) -> bool {
+        self.shutdown_finished.load(Ordering::Acquire)
+    }
+}
+
 pub struct RunningInstance {
+    pub home_id: String,
+    pub(crate) local_pid: Option<i32>,
+    pub(crate) fixed_port: Option<u16>,
     pub kill: Arc<Notify>,
     pub profile: String,
     pub url: Option<String>,
@@ -33,6 +88,12 @@ pub struct RemoteRun {
 }
 
 impl RemoteRun {
+    fn same_process(&self, expected: &Self) -> bool {
+        self.host == expected.host
+            && self.pid == expected.pid
+            && self.started_at == expected.started_at
+    }
+
     fn of(
         host: &Host,
         run_host: crate::ssh::RemoteHost,
@@ -134,19 +195,106 @@ fn pid_alive(pid: i32) -> bool {
     }
 }
 
-async fn adopt_external_process(
-    app: &AppHandle,
+#[cfg(target_os = "macos")]
+fn local_start_time(pid: i32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "linux")]
+fn local_start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn local_start_time(_pid: i32) -> Option<u64> {
+    None
+}
+
+fn signal_local_adoption(state: &AppState, id: &str, pid: i32) -> Result<Option<u64>, String> {
+    if pid <= 0 {
+        return Err("本机运行记录没有有效的进程编号".into());
+    }
+    if !pid_alive(pid) {
+        return Ok(None);
+    }
+    let recorded = state
+        .lifecycle
+        .local_adoptions
+        .lock()
+        .unwrap()
+        .get(id)
+        .copied();
+    match (recorded, local_start_time(pid)) {
+        (Some(expected), Some(actual)) if expected == actual => {
+            if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+                return Ok(Some(expected));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            Err(format!("停止本机进程（pid {pid}）失败：{error}"))
+        }
+        (Some(_), Some(_)) => Ok(None),
+        _ => Err(format!("无法核对本机进程（pid {pid}）的启动时间")),
+    }
+}
+
+fn local_process_gone(pid: i32, started_at: u64) -> bool {
+    !pid_alive(pid) || local_start_time(pid).is_some_and(|current| current != started_at)
+}
+
+async fn adopt_external_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
-    instance_id: &str,
+    instance: &DshInstance,
     profile: &str,
     port: u16,
     host: &str,
     pid: i32,
-) {
+) -> Result<(), String> {
+    let instance_id = &instance.id;
+    {
+        let running = state.running.lock().await;
+        if let Some((id, _)) = running
+            .iter()
+            .find(|(id, entry)| *id != instance_id && entry.local_pid == Some(pid))
+        {
+            return Err(format!("端口 {port} 已由实例「{id}」使用，请修改实例端口"));
+        }
+    }
+    let started_at =
+        local_start_time(pid).ok_or_else(|| format!("无法核对本机进程（pid {pid}）的启动时间"))?;
     let data_dir = state.data_dir.clone();
     let bare = format!("http://{host}:{port}");
     let remembered = match recall_url(&data_dir, instance_id) {
-        Some(url) if crate::native::NativeClient::connect(&url).await.is_ok() => Some(url),
+        Some(url)
+            if port_of_url(&url) == Some(port)
+                && crate::native::NativeClient::connect(&url).await.is_ok() =>
+        {
+            Some(url)
+        }
         Some(_) => {
             forget_url(&data_dir, instance_id);
             None
@@ -154,15 +302,28 @@ async fn adopt_external_process(
         None => None,
     };
     let url = remembered.clone().unwrap_or(bare);
+    let kill = Arc::new(Notify::new());
     {
         let mut running = state.running.lock().await;
         if running.contains_key(instance_id) {
-            return;
+            return Err("实例已在运行".to_string());
         }
+        if local_start_time(pid) != Some(started_at) {
+            return Err(format!("本机进程（pid {pid}）已退出或身份已变化，请重试"));
+        }
+        state
+            .lifecycle
+            .local_adoptions
+            .lock()
+            .unwrap()
+            .insert(instance_id.clone(), started_at);
         running.insert(
             instance_id.to_string(),
             RunningInstance {
-                kill: Arc::new(Notify::new()),
+                home_id: instance.home_id.clone(),
+                local_pid: Some(pid),
+                fixed_port: instance.port,
+                kill: kill.clone(),
                 profile: profile.to_string(),
                 url: Some(url.clone()),
                 adopted: Some(Adopted {
@@ -207,20 +368,21 @@ async fn adopt_external_process(
                 let running = state.running.lock().await;
                 running
                     .get(&watcher_id)
-                    .map(|r| r.adopted.as_ref().map(|a| a.pid) == Some(pid))
+                    .map(|r| Arc::ptr_eq(&r.kill, &kill))
                     .unwrap_or(false)
             };
             if !still_ours {
                 return;
             }
-            if pid_alive(pid) {
+            if !local_process_gone(pid, started_at) {
                 continue;
             }
             crate::log_info!("实例 {watcher_id} 收养的外部进程（pid {pid}）已退出");
-            unregister_running(
+            unregister_local_entry(
                 &watcher_app,
                 &state,
                 &watcher_id,
+                &kill,
                 InstanceStatus {
                     id: watcher_id.clone(),
                     state: InstanceState::Exited,
@@ -234,6 +396,7 @@ async fn adopt_external_process(
             return;
         }
     });
+    Ok(())
 }
 
 fn url_re() -> &'static Regex {
@@ -245,11 +408,14 @@ fn port_of_url(url: &str) -> Option<u16> {
     reqwest::Url::parse(url.trim()).ok()?.port()
 }
 
-pub async fn adopt_surviving_instances(app: &AppHandle) {
+pub async fn adopt_surviving_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
+    let Ok(_lifecycle) = lock_lifecycle(&state).await else {
+        return;
+    };
     let data_dir = state.data_dir.clone();
     struct Candidate {
-        id: String,
+        instance: DshInstance,
         profile: String,
         host: String,
         port: u16,
@@ -273,7 +439,7 @@ pub async fn adopt_surviving_instances(app: &AppHandle) {
                     .or_else(|| inst.default_profile.clone())
                     .unwrap_or_else(|| "web".to_string());
                 Some(Candidate {
-                    id: inst.id.clone(),
+                    instance: inst.clone(),
                     profile,
                     host: "127.0.0.1".to_string(),
                     port,
@@ -299,7 +465,16 @@ pub async fn adopt_surviving_instances(app: &AppHandle) {
                 continue;
             }
         }
-        adopt_external_process(app, &state, &c.id, &c.profile, c.port, &c.host, owner.pid).await;
+        let _ = adopt_external_process(
+            app,
+            &state,
+            &c.instance,
+            &c.profile,
+            c.port,
+            &c.host,
+            owner.pid,
+        )
+        .await;
     }
 }
 
@@ -364,7 +539,11 @@ pub(crate) fn recall_profile(data_dir: &std::path::Path, instance_id: &str) -> O
 }
 
 pub(crate) fn manageable_url(entry: &RunningEntry) -> Option<&str> {
-    entry.url.as_deref().filter(|u| u.contains("token="))
+    entry
+        .remote_url
+        .as_deref()
+        .or(entry.url.as_deref())
+        .filter(|url| token_of(url).is_some_and(|token| !token.is_empty()))
 }
 
 const NOT_RUNNING: &str = "实例未在运行或尚未就绪";
@@ -382,8 +561,21 @@ fn urls_in(text: &str) -> Vec<String> {
 async fn find_remote_address(state: &AppState, run: &RemoteRun) -> Option<String> {
     let transport = &*state.host_transport;
     let mut sources: Vec<Vec<String>> = Vec::new();
-    match crate::remote::stdout_tail(transport, &run.host, run.pid, ADDRESS_SEARCH_BYTES).await {
-        Ok(tail) => sources.push(urls_in(&tail.text)),
+    match crate::remote::stdout_tail(
+        transport,
+        &run.host,
+        &run.log_path,
+        run.pid,
+        ADDRESS_SEARCH_BYTES,
+    )
+    .await
+    {
+        Ok(tail) => sources.push(
+            tail.ready_url
+                .into_iter()
+                .chain(urls_in(&tail.text))
+                .collect(),
+        ),
         Err(e) => crate::log_warn!(
             "实例 pid {}（{}）的输出位置读不到：{e}",
             run.pid,
@@ -439,50 +631,52 @@ async fn repair_remote_address(
         run.host.target,
         run.pid
     );
-    let record = RemoteRunRecord {
-        url: Some(remote_url.clone()),
-        token: token_of(&remote_url),
-        profile: profile.to_string(),
-        pid: run.pid,
-        started_at: run.started_at,
-    };
-    if let Err(e) = remember_remote_run(state, instance_id, &record, run).await {
+    if !remote_entry_matches(state, instance_id, run).await {
+        return None;
+    }
+    if let Err(e) =
+        remember_observed_remote_run(state, instance_id, profile, run, Some(&remote_url), run).await
+    {
         crate::log_warn!("实例 {instance_id} 的远端运行记录没写上（{e}）");
     }
     let local_url = local_address_for(state, instance_id, &run.host, &remote_url).await;
-    {
-        let mut running = state.running.lock().await;
-        if let Some(entry) = running.get_mut(instance_id) {
-            if let Some(current) = entry.remote.as_mut() {
-                if current.pid == run.pid {
-                    current.remote_url = Some(remote_url.clone());
-                    entry.url = local_url;
-                }
-            }
-        }
+    let mut running = state.running.lock().await;
+    let entry = running.get_mut(instance_id)?;
+    let current = entry
+        .remote
+        .as_mut()
+        .filter(|current| current.same_process(run))?;
+    if let Some(existing) = current.remote_url.as_ref() {
+        return Some(existing.clone());
     }
+    current.remote_url = Some(remote_url.clone());
+    entry.url = local_url;
     Some(remote_url)
 }
 
-async fn emit_address_found(app: &AppHandle, state: &AppState, instance_id: &str, profile: &str) {
-    let (url, remote_url) = {
-        let running = state.running.lock().await;
-        match running.get(instance_id) {
-            Some(entry) => (
-                entry.url.clone(),
-                entry.remote.as_ref().and_then(|r| r.remote_url.clone()),
-            ),
-            None => (None, None),
-        }
+async fn emit_address_found<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    expected: &RemoteRun,
+) {
+    let running = state.running.lock().await;
+    let Some(entry) = running.get(id) else { return };
+    let Some(run) = entry
+        .remote
+        .as_ref()
+        .filter(|run| run.same_process(expected))
+    else {
+        return;
     };
     emit_status(
         app,
         &InstanceStatus {
-            id: instance_id.to_string(),
+            id: id.to_string(),
             state: InstanceState::Running,
-            url,
-            remote_url,
-            profile: Some(profile.to_string()),
+            url: entry.url.clone(),
+            remote_url: run.remote_url.clone(),
+            profile: Some(entry.profile.clone()),
             exit_code: None,
         },
     );
@@ -507,15 +701,28 @@ pub(crate) async fn reachable_url_for(
     state: &AppState,
     instance_id: &str,
 ) -> Result<String, String> {
-    let (url, remote, profile) = {
+    resolve_running_url(state, instance_id, None).await
+}
+
+async fn resolve_running_url(
+    state: &AppState,
+    instance_id: &str,
+    expected: Option<&Arc<Notify>>,
+) -> Result<String, String> {
+    let run_changed = expected.map_or(NOT_RUNNING, |_| PLUGIN_RUN_CHANGED);
+    let (url, remote, profile, identity) = {
         let entry = state.running.lock().await;
         let Some(entry) = entry.get(instance_id) else {
-            return Err(NOT_RUNNING.to_string());
+            return Err(run_changed.to_string());
         };
+        if expected.is_some_and(|identity| !Arc::ptr_eq(&entry.kill, identity)) {
+            return Err(run_changed.to_string());
+        }
         (
             entry.url.clone(),
             entry.remote.clone(),
             entry.profile.clone(),
+            entry.kill.clone(),
         )
     };
     let Some(run) = remote else {
@@ -527,7 +734,36 @@ pub(crate) async fn reachable_url_for(
             .await
             .ok_or_else(|| ADDRESS_UNKNOWN.to_string())?,
     };
-    crate::tunnel::reachable_url(state, &run.host, &remote_url).await
+    let reachable = crate::tunnel::reachable_url(state, &run.host, &remote_url).await;
+    let mut running = state.running.lock().await;
+    let entry = running.get_mut(instance_id).filter(|entry| {
+        Arc::ptr_eq(&entry.kill, &identity)
+            && entry.remote.as_ref().is_some_and(|current| {
+                current.same_process(&run)
+                    && current.remote_url.as_deref() == Some(remote_url.as_str())
+            })
+    });
+    let Some(entry) = entry else {
+        return Err(run_changed.to_string());
+    };
+    entry.url = reachable.as_ref().ok().cloned();
+    reachable
+}
+
+pub(crate) async fn reachable_url_and_emit<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    instance_id: &str,
+) -> Result<String, String> {
+    let result = reachable_url_for(state, instance_id).await;
+    if let Some(status) = list_statuses(state)
+        .await
+        .into_iter()
+        .find(|status| status.id == instance_id && status.remote_url.is_some())
+    {
+        emit_status(app, &status);
+    }
+    result
 }
 
 const REMOTE_TAIL_WAIT_SECS: u64 = 10;
@@ -539,43 +775,82 @@ fn remote_record_path(data_dir: &Path) -> String {
 }
 
 static REMOTE_RECORD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const REMOTE_RECORD_ATTEMPTS: usize = 4;
+
+type RemoteRecordMap = serde_json::Map<String, serde_json::Value>;
+
+async fn read_remote_record_bytes(
+    state: &AppState,
+    host: &crate::ssh::RemoteHost,
+    path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    crate::remote::read_file_optional(&*state.host_transport, host, path)
+        .await
+        .map_err(|e| format!("读取那台机器上的运行记录失败（{path}）：{e}"))
+}
+
+fn parse_remote_records(bytes: Option<&[u8]>, path: &str) -> Result<RemoteRecordMap, String> {
+    let Some(bytes) = bytes else {
+        return Ok(RemoteRecordMap::new());
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(RemoteRecordMap::new());
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|_| format!("那台机器上的运行记录不是有效的 JSON 对象（{path}）"))
+}
 
 async fn read_remote_records(
     state: &AppState,
     host: &crate::ssh::RemoteHost,
     data_dir: &Path,
-) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+) -> Result<RemoteRecordMap, String> {
     let path = remote_record_path(data_dir);
-    let bytes = crate::remote::read_file_optional(&*state.host_transport, host, &path)
-        .await
-        .map_err(|e| format!("读取那台机器上的运行记录失败（{path}）：{e}"))?;
-    let Some(bytes) = bytes else {
-        return Ok(serde_json::Map::new());
-    };
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    if text.trim().is_empty() {
-        return Ok(serde_json::Map::new());
-    }
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
-        .ok_or_else(|| format!("那台机器上的运行记录不是对象（{path}）"))
+    let bytes = read_remote_record_bytes(state, host, &path).await?;
+    parse_remote_records(bytes.as_deref(), &path)
 }
 
-async fn write_remote_records(
+async fn update_remote_records(
     state: &AppState,
-    host: &crate::ssh::RemoteHost,
-    data_dir: &Path,
-    map: &serde_json::Map<String, serde_json::Value>,
+    run: &RemoteRun,
+    update: impl Fn(&mut RemoteRecordMap) -> bool,
 ) -> Result<(), String> {
-    let path = remote_record_path(data_dir);
-    let raw = serde_json::to_string_pretty(&serde_json::Value::Object(map.clone()))
-        .map_err(|e| format!("序列化运行记录失败：{e}"))?;
-    state
-        .host_transport
-        .write_file(host, &path, raw.into_bytes())
-        .await
-        .map_err(|e| format!("写入那台机器上的运行记录失败（{path}）：{e}"))
+    update_remote_records_if_current(state, run, None, update).await
+}
+
+async fn update_remote_records_if_current(
+    state: &AppState,
+    run: &RemoteRun,
+    current_id: Option<&str>,
+    update: impl Fn(&mut RemoteRecordMap) -> bool,
+) -> Result<(), String> {
+    let _guard = REMOTE_RECORD_LOCK.lock().await;
+    let path = remote_record_path(&run.data_dir);
+    for _ in 0..REMOTE_RECORD_ATTEMPTS {
+        let previous = read_remote_record_bytes(state, &run.host, &path).await?;
+        let mut map = parse_remote_records(previous.as_deref(), &path)?;
+        if let Some(id) = current_id {
+            if !remote_entry_matches(state, id, run).await {
+                return Ok(());
+            }
+        }
+        if !update(&mut map) {
+            return Ok(());
+        }
+        let raw =
+            serde_json::to_vec_pretty(&map).map_err(|e| format!("序列化运行记录失败：{e}"))?;
+        let replaced = state
+            .host_transport
+            .replace_file_if_unchanged(&run.host, &path, previous.as_deref(), raw)
+            .await
+            .map_err(|e| format!("写入那台机器上的运行记录失败（{path}）：{e}"))?;
+        if replaced {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "那台机器上的运行记录持续被其他启动器修改（{path}），请重试"
+    ))
 }
 
 pub(crate) async fn remember_remote_run(
@@ -584,11 +859,90 @@ pub(crate) async fn remember_remote_run(
     record: &RemoteRunRecord,
     run: &RemoteRun,
 ) -> Result<(), String> {
-    let _guard = REMOTE_RECORD_LOCK.lock().await;
-    let mut map = read_remote_records(state, &run.host, &run.data_dir).await?;
     let value = serde_json::to_value(record).map_err(|e| format!("序列化运行记录失败：{e}"))?;
-    map.insert(instance_id.to_string(), value);
-    write_remote_records(state, &run.host, &run.data_dir, &map).await
+    update_remote_records(state, run, |map| {
+        map.insert(instance_id.to_string(), value.clone());
+        true
+    })
+    .await
+}
+
+pub(crate) async fn refresh_remote_run_record(
+    state: &AppState,
+    instance_id: &str,
+    record: &RemoteRunRecord,
+    run: &RemoteRun,
+) -> Result<(), String> {
+    let value = serde_json::to_value(record).map_err(|e| format!("序列化运行记录失败：{e}"))?;
+    update_remote_records(state, run, |map| {
+        let Some(current) = map.get_mut(instance_id) else {
+            return false;
+        };
+        if current["pid"].as_i64() != Some(i64::from(run.pid))
+            || current["started_at"].as_u64() != run.started_at
+        {
+            return false;
+        }
+        *current = value.clone();
+        true
+    })
+    .await
+}
+
+fn remote_record_matches(record: &serde_json::Value, run: &RemoteRun) -> bool {
+    record["pid"].as_i64() == Some(i64::from(run.pid))
+        && record["started_at"].as_u64() == run.started_at
+}
+
+async fn remember_observed_remote_run(
+    state: &AppState,
+    id: &str,
+    profile: &str,
+    run: &RemoteRun,
+    remote_url: Option<&str>,
+    previous: &RemoteRun,
+) -> Result<(), String> {
+    let record = RemoteRunRecord {
+        url: remote_url.map(str::to_string),
+        token: remote_url.and_then(token_of),
+        profile: profile.to_string(),
+        pid: run.pid,
+        started_at: run.started_at,
+    };
+    let value = serde_json::to_value(record).map_err(|e| format!("序列化运行记录失败：{e}"))?;
+    update_remote_records_if_current(state, run, Some(id), |map| {
+        if recorded_remote_owner(map, id, run.pid, run.started_at).is_some()
+            || map
+                .get(id)
+                .is_some_and(|entry| !remote_record_matches(entry, previous))
+        {
+            return false;
+        }
+        map.insert(id.to_string(), value.clone());
+        true
+    })
+    .await
+}
+
+async fn clean_retired_remote_run(state: &AppState, id: &str, run: &RemoteRun) {
+    if let Err(e) = update_remote_records(state, run, |map| {
+        if map
+            .get(id)
+            .is_some_and(|entry| remote_record_matches(entry, run))
+        {
+            map.remove(id);
+            true
+        } else {
+            false
+        }
+    })
+    .await
+    {
+        crate::log_warn!("实例 {id} 的远端运行记录没能清掉：{e}");
+    }
+    if !state.running.lock().await.contains_key(id) {
+        withdraw_forward(state, run).await;
+    }
 }
 
 pub(crate) async fn forget_remote_run(
@@ -596,12 +950,7 @@ pub(crate) async fn forget_remote_run(
     instance_id: &str,
     run: &RemoteRun,
 ) -> Result<(), String> {
-    let _guard = REMOTE_RECORD_LOCK.lock().await;
-    let mut map = read_remote_records(state, &run.host, &run.data_dir).await?;
-    if map.remove(instance_id).is_none() {
-        return Ok(());
-    }
-    write_remote_records(state, &run.host, &run.data_dir, &map).await
+    update_remote_records(state, run, |map| map.remove(instance_id).is_some()).await
 }
 
 fn token_of(url: &str) -> Option<String> {
@@ -641,11 +990,8 @@ fn web_profile_document(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProfileNature {
-    Web,
-    NotWeb,
-    Unmaterialized,
+fn is_web_profile_from_manifest(profile: &str, manifest: Option<&str>) -> bool {
+    manifest.map_or(profile == "web", web_profile_document)
 }
 
 async fn assert_remote_lan_bind_port(
@@ -745,6 +1091,25 @@ pub(crate) struct RemoteStart {
     pub offset: u64,
 }
 
+async fn remote_version_bin(
+    state: &AppState,
+    host: &crate::ssh::RemoteHost,
+    version: &DshVersion,
+) -> Result<(PathBuf, bool), String> {
+    let (checkout, ready) = crate::remote::cli_layout(&*state.host_transport, host, &version.dir)
+        .await
+        .map_err(|e| format!("无法确认那台机器上的 DSH 入口：{e}"))?;
+    let bin = crate::launch::version_bin_for_layout(&version.dir, checkout);
+    if !ready {
+        return Err(format!(
+            "版本 {} 安装不完整（缺少 {}），请重新安装",
+            version.version,
+            bin.display()
+        ));
+    }
+    Ok((bin, checkout))
+}
+
 pub(crate) async fn spawn_remote_instance(
     state: &AppState,
     cfg: &crate::config::Config,
@@ -756,7 +1121,7 @@ pub(crate) async fn spawn_remote_instance(
     let run_host = crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
     let data_dir = host.data_dir(&state.data_dir)?;
 
-    let bin = crate::launch::version_bin(&version.dir);
+    let (bin, checkout) = remote_version_bin(state, &run_host, version).await?;
     let home_path = cfg
         .homes
         .iter()
@@ -765,7 +1130,7 @@ pub(crate) async fn spawn_remote_instance(
     let profile_pkg = home_path
         .as_deref()
         .map(|home| profile_package_json(home, profile));
-    let startup = crate::launch::web_app_startup_script(&version.dir);
+    let startup = crate::launch::web_app_startup_for_layout(&version.dir, checkout);
     let patch = home_path
         .as_deref()
         .and_then(|home| crate::profile::lan_bind_patch_path(home, profile));
@@ -779,7 +1144,7 @@ pub(crate) async fn spawn_remote_instance(
     let workspace_path = profile_dir.as_ref().map(|d| d.join("pnpm-workspace.yaml"));
     let npmrc_path = profile_dir.as_ref().map(|d| d.join(".npmrc"));
 
-    let mut paths: Vec<String> = vec![bin.to_string_lossy().to_string()];
+    let mut paths = Vec::new();
     let optional: [Option<&Path>; 6] = [
         profile_pkg.as_deref(),
         Some(startup.as_path()),
@@ -795,7 +1160,6 @@ pub(crate) async fn spawn_remote_instance(
         .await
         .map_err(|e| format!("无法读取「{}」上的文件：{e}", host.display_name))?
         .into_iter();
-    let bin_bytes = answers.next().flatten();
     let mut next = |asked: bool| -> Option<Vec<u8>> {
         if asked {
             answers.next().flatten()
@@ -804,31 +1168,14 @@ pub(crate) async fn spawn_remote_instance(
         }
     };
 
-    if bin_bytes.as_deref().map(<[u8]>::is_empty).unwrap_or(true) {
-        return Err(format!(
-            "版本 {} 安装不完整（缺少 {}），请重新安装",
-            version.version,
-            bin.display()
-        ));
-    }
-
-    let nature = match (home_path.as_deref(), next(profile_pkg.is_some())) {
-        (Some(_), Some(bytes)) => {
-            if web_profile_document(&String::from_utf8_lossy(&bytes)) {
-                ProfileNature::Web
-            } else {
-                ProfileNature::NotWeb
-            }
-        }
-        (Some(_), None) if profile_pkg.is_some() => ProfileNature::Unmaterialized,
-        _ => {
-            if profile == "web" {
-                ProfileNature::Web
-            } else {
-                ProfileNature::NotWeb
-            }
-        }
-    };
+    let profile_doc = next(profile_pkg.is_some());
+    let is_web = is_web_profile_from_manifest(
+        profile,
+        profile_doc
+            .as_deref()
+            .map(String::from_utf8_lossy)
+            .as_deref(),
+    );
     let startup_doc = next(true);
     let patch_doc = next(patch.is_some());
     let has_profile_dir = profile_dir.is_some();
@@ -836,7 +1183,6 @@ pub(crate) async fn spawn_remote_instance(
     let workspace_doc = next(has_profile_dir);
     let npmrc_doc = next(has_profile_dir);
 
-    let is_web = nature != ProfileNature::NotWeb;
     let web_port = is_web.then(|| inst.port.unwrap_or(0));
 
     if let (true, Some(home)) = (is_web, home_path.as_deref()) {
@@ -872,8 +1218,7 @@ pub(crate) async fn spawn_remote_instance(
             .as_deref()
             .map(|bytes| crate::launch::supports_no_open(&String::from_utf8_lossy(bytes)))
             .unwrap_or(false);
-    let instance_argv =
-        crate::launch::instance_argv(&node, &version.dir, profile, web_port, no_open);
+    let instance_argv = crate::launch::instance_argv(&node, &bin, profile, web_port, no_open);
 
     let mut argv = vec!["/usr/bin/env".to_string()];
     for (key, value) in crate::launch::instance_env_for(cfg, &inst.id, host)? {
@@ -889,7 +1234,12 @@ pub(crate) async fn spawn_remote_instance(
 
     let pid = state
         .host_transport
-        .spawn_detached(&run_host, &argv, &log_path, &path_dirs)
+        .spawn_detached(
+            &run_host,
+            &crate::remote::instance_output_argv(&node, &log_path, argv),
+            &log_path,
+            &path_dirs,
+        )
         .await
         .map_err(|e| format!("在「{}」上启动失败：{e}", host.display_name))?;
     let started_at = crate::remote::process_start_time(&*state.host_transport, &run_host, pid)
@@ -960,24 +1310,14 @@ pub(crate) async fn ensure_remote_web_profile_template(
         return Ok(());
     }
 
-    let bin = crate::launch::version_bin(&version.dir);
-    let ready = crate::remote::file_ready(transport, &run_host, &bin.to_string_lossy())
-        .await
-        .map_err(|e| format!("无法确认那台机器上的 {}：{e}", bin.display()))?;
-    if !ready {
-        return Err(format!(
-            "版本 {} 安装不完整（缺少 {}），请重新安装",
-            version.version,
-            bin.display()
-        ));
-    }
+    let (bin, _) = remote_version_bin(state, &run_host, version).await?;
 
     let node = crate::runtime::node_for_spawn_checked_for(state, Some(&host.id)).await?;
     let mut argv = vec![
         "/usr/bin/env".to_string(),
         format!("DSH_HOME={}", home_path.to_string_lossy()),
     ];
-    argv.extend(crate::launch::template_boot_argv(&node, &version.dir, 0));
+    argv.extend(crate::launch::template_boot_argv(&node, &bin, 0));
 
     let log_path = remote_prime_log_path(&data_dir, home_path);
     let offset = crate::remote::log_size(transport, &run_host, &log_path)
@@ -985,7 +1325,12 @@ pub(crate) async fn ensure_remote_web_profile_template(
         .map_err(|e| format!("无法读取那台机器上的日志（{log_path}）：{e}"))?;
     let pid = state
         .host_transport
-        .spawn_detached(&run_host, &argv, &log_path, &[])
+        .spawn_detached(
+            &run_host,
+            &crate::remote::instance_output_argv(&node, &log_path, argv),
+            &log_path,
+            &[],
+        )
         .await
         .map_err(|e| format!("在「{}」上启动失败：{e}", host.display_name))?;
     let started_at = crate::remote::process_start_time(transport, &run_host, pid)
@@ -1007,8 +1352,8 @@ pub(crate) async fn ensure_remote_web_profile_template(
     let mut tail: Vec<String> = Vec::new();
     let mut ready = false;
     let deadline = std::time::Instant::now() + REMOTE_PRIME_WAIT;
-    loop {
-        let chunk = crate::remote::tail(
+    let followed = loop {
+        let chunk = match crate::remote::tail(
             transport,
             &run.host,
             &log_path,
@@ -1017,7 +1362,10 @@ pub(crate) async fn ensure_remote_web_profile_template(
             REMOTE_TAIL_WAIT_SECS,
         )
         .await
-        .map_err(|e| format!("读取那台机器上的日志失败（{log_path}）：{e}"))?;
+        {
+            Ok(chunk) => chunk,
+            Err(e) => break Err(format!("读取那台机器上的日志失败（{log_path}）：{e}")),
+        };
         offset = chunk.offset;
         pending.push_str(&chunk.text);
         let mut lines = Vec::new();
@@ -1041,12 +1389,20 @@ pub(crate) async fn ensure_remote_web_profile_template(
             tail.push(line);
         }
         if ready || !chunk.alive || std::time::Instant::now() >= deadline {
-            break;
+            break Ok(());
         }
-    }
+    };
 
-    if let Some(said) = prime_stop_failure(host, pid, stop_remote_run(state, &run).await) {
-        return Err(said);
+    let stop_failure = prime_stop_failure(host, pid, stop_remote_run(state, &run).await);
+    if let Err(reason) = followed {
+        let reason = match stop_failure {
+            Some(stop) => format!("{reason}。{stop}"),
+            None => reason,
+        };
+        return Err(crate::applog::redact_urls(&reason).into_owned());
+    }
+    if let Some(said) = stop_failure {
+        return Err(crate::applog::redact_urls(&said).into_owned());
     }
 
     if !ready {
@@ -1128,7 +1484,7 @@ fn prime_log_summary(tail: &[String]) -> String {
     if said.is_empty() {
         "DSH 没有打印出任何输出".to_string()
     } else {
-        said
+        crate::applog::redact_urls(&said).into_owned()
     }
 }
 
@@ -1167,12 +1523,11 @@ pub(crate) struct RemoteLogRead {
 pub(crate) async fn read_remote_log(
     state: &AppState,
     instance_id: &str,
-    profile: &str,
     run: &RemoteRun,
     offset: u64,
     pending: &mut String,
 ) -> Result<RemoteLogRead, String> {
-    let chunk = crate::remote::tail(
+    let chunk = crate::remote::tail_instance(
         &*state.host_transport,
         &run.host,
         &run.log_path,
@@ -1191,25 +1546,12 @@ pub(crate) async fn read_remote_log(
             crate::remote::MAX_LOG_LINE_BYTES
         );
     }
-    let mut url = None;
-    for line in &lines {
-        if url.is_none() {
-            url = url_in(line);
-        }
-    }
-
-    if let Some(found) = url.as_deref() {
-        let record = RemoteRunRecord {
-            url: Some(found.to_string()),
-            token: token_of(found),
-            profile: profile.to_string(),
-            pid: run.pid,
-            started_at: run.started_at,
-        };
-        if let Err(e) = remember_remote_run(state, instance_id, &record, run).await {
-            crate::log_warn!("实例 {instance_id} 的远端运行记录没写上（{e}）");
-        }
-    }
+    let url = chunk.ready_url.or_else(|| {
+        lines
+            .iter()
+            .filter_map(|line| url_in(line))
+            .find(|url| !url.ends_with("[已隐藏]"))
+    });
 
     Ok(RemoteLogRead {
         offset: chunk.offset,
@@ -1218,8 +1560,25 @@ pub(crate) async fn read_remote_log(
     })
 }
 
-async fn start_remote_instance(
-    app: &AppHandle,
+async fn remember_remote_ready(
+    state: &AppState,
+    id: &str,
+    profile: &str,
+    run: &RemoteRun,
+    url: &str,
+) -> Result<(), String> {
+    let record = RemoteRunRecord {
+        url: Some(url.to_string()),
+        token: token_of(url),
+        profile: profile.to_string(),
+        pid: run.pid,
+        started_at: run.started_at,
+    };
+    refresh_remote_run_record(state, id, &record, run).await
+}
+
+async fn start_remote_instance<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
     cfg: &crate::config::Config,
     host: &Host,
@@ -1227,7 +1586,10 @@ async fn start_remote_instance(
     version: &DshVersion,
     profile: &str,
 ) -> Result<(), String> {
-    let start_claim = claim_start(state, &inst.id).await?;
+    let (run_host, data_dir) = remote_parts(host, &state.data_dir)?;
+    if let Some(port) = inst.port {
+        check_fixed_port(state, &inst.id, Some(&run_host.target), port).await?;
+    }
     emit_status(
         app,
         &InstanceStatus {
@@ -1240,6 +1602,44 @@ async fn start_remote_instance(
         },
     );
 
+    let result = start_remote_instance_reserved(
+        app, state, cfg, host, inst, version, profile, run_host, data_dir,
+    )
+    .await;
+    if let Err(error) = &result {
+        let final_state = if state.host_unreachable_reason(&host.id).is_some() {
+            InstanceState::Unreachable
+        } else {
+            InstanceState::Stopped
+        };
+        crate::log_warn!("实例 {} 启动失败：{error}", inst.id);
+        emit_status(
+            app,
+            &InstanceStatus {
+                id: inst.id.clone(),
+                state: final_state,
+                url: None,
+                remote_url: None,
+                profile: Some(profile.to_string()),
+                exit_code: None,
+            },
+        );
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_remote_instance_reserved<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    cfg: &crate::config::Config,
+    host: &Host,
+    inst: &DshInstance,
+    version: &DshVersion,
+    profile: &str,
+    run_host: crate::ssh::RemoteHost,
+    data_dir: PathBuf,
+) -> Result<(), String> {
     match check_remote_instance(state, inst, host).await {
         RemoteVerdict::Running {
             pid,
@@ -1248,23 +1648,26 @@ async fn start_remote_instance(
             profile: running_profile,
         } => {
             state.set_host_status(&host.id, HostStatus::reachable());
-            let run_host =
-                crate::ssh::RemoteHost::of(host, &state.data_dir).map_err(|e| e.message)?;
-            let data_dir = host.data_dir(&state.data_dir)?;
-            adopt_remote_process_with(
+            let adopted = adopt_remote_process(
                 app,
                 state,
-                &inst.id,
+                inst,
                 &running_profile,
                 RemoteRun::of(host, run_host, data_dir, &inst.id, pid, started_at),
                 url,
-                None,
-                true,
             )
             .await;
-            return Ok(());
+            return if adopted {
+                Ok(())
+            } else {
+                Err(format!(
+                    "端口 {} 的 DSH 进程已由另一个实例管理，请修改实例端口",
+                    inst.port.unwrap_or(0)
+                ))
+            };
         }
         RemoteVerdict::Occupied { pid, command } => {
+            state.set_host_status(&host.id, HostStatus::reachable());
             return Err(format!(
                 "端口 {} 在「{}」上已被其他进程占用（pid {}，{}），请先释放该端口或修改实例端口",
                 inst.port.unwrap_or(0),
@@ -1278,8 +1681,13 @@ async fn start_remote_instance(
                 }
             ));
         }
-        RemoteVerdict::Stopped => {}
+        RemoteVerdict::OwnedElsewhere(reason) => {
+            state.set_host_status(&host.id, HostStatus::reachable());
+            return Err(reason);
+        }
+        RemoteVerdict::Stopped => state.set_host_status(&host.id, HostStatus::reachable()),
         RemoteVerdict::Unreachable(reason) => {
+            state.set_host_status(&host.id, HostStatus::unreachable(reason.clone()));
             return Err(format!(
                 "无法确认「{}」上的端口状态，已停止启动：{reason}",
                 host.display_name
@@ -1287,23 +1695,7 @@ async fn start_remote_instance(
         }
     }
 
-    let start = match spawn_remote_instance(state, cfg, host, inst, version, profile).await {
-        Ok(start) => start,
-        Err(e) => {
-            emit_status(
-                app,
-                &InstanceStatus {
-                    id: inst.id.clone(),
-                    state: InstanceState::Stopped,
-                    url: None,
-                    remote_url: None,
-                    profile: Some(profile.to_string()),
-                    exit_code: None,
-                },
-            );
-            return Err(e);
-        }
-    };
+    let start = spawn_remote_instance(state, cfg, host, inst, version, profile).await?;
 
     crate::log_info!(
         "实例 {} 已在「{}」上拉起（pid {}，profile: {profile}）",
@@ -1317,6 +1709,9 @@ async fn start_remote_instance(
         state,
         &inst.id,
         RunningInstance {
+            home_id: inst.home_id.clone(),
+            local_pid: None,
+            fixed_port: inst.port,
             kill: Arc::new(Notify::new()),
             profile: profile.to_string(),
             url: None,
@@ -1331,17 +1726,14 @@ async fn start_remote_instance(
             inst.id,
             host.display_name
         );
-        let _ = stop_remote_run(state, &start.run).await;
         return Err(e);
     }
-    drop(start_claim);
-
     follow_remote_instance(app, &inst.id, profile, start.run, start.offset);
     Ok(())
 }
 
-fn follow_remote_instance(
-    app: &AppHandle,
+fn follow_remote_instance<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     instance_id: &str,
     profile: &str,
     run: RemoteRun,
@@ -1354,26 +1746,34 @@ fn follow_remote_instance(
         let mut offset = offset;
         let mut pending = String::new();
         let mut announced = false;
+        let mut fallback_status = None;
         loop {
             let state = app.state::<AppState>();
-            let still_ours = state
-                .running
-                .lock()
-                .await
-                .get(&id)
-                .and_then(|entry| entry.remote.as_ref())
-                .map(|entry| entry.pid == run.pid)
-                .unwrap_or(false);
-            if !still_ours {
-                return;
-            }
-            if !instance_recorded(&state, &id) {
-                crate::log_warn!("实例 {id} 的记录已不存在，不再跟随它的远端日志");
-                forget_running_entry(&state, &id, run.pid).await;
+            if !remote_entry_matches(&state, &id, &run).await {
                 return;
             }
 
-            let read = read_remote_log(&state, &id, &profile, &run, offset, &mut pending).await;
+            let read = read_remote_log(&state, &id, &run, offset, &mut pending).await;
+            let verify_process = read.is_err()
+                || (fallback_status == Some(InstanceState::Unreachable)
+                    && read
+                        .as_ref()
+                        .is_ok_and(|read| read.alive && read.url.is_none()));
+            if !announced && verify_process {
+                match check_remote_follow_process(&app, &state, &id, &run, &mut fallback_status)
+                    .await
+                {
+                    Some(FollowProcess::Gone) => {
+                        if !reconcile_remote_exit(&app, &state, &id, &run).await {
+                            return;
+                        }
+                        tokio::time::sleep(REMOTE_WATCH_BACKOFF).await;
+                        continue;
+                    }
+                    Some(FollowProcess::Retry) => {}
+                    None => return,
+                }
+            }
             let read = match read {
                 Ok(read) => read,
                 Err(e) => {
@@ -1383,59 +1783,137 @@ fn follow_remote_instance(
                 }
             };
             offset = read.offset;
-
             if let Some(remote_url) = read.url.filter(|_| !announced) {
                 announced = true;
-                crate::log_info!("实例 {id} 已就绪：{remote_url}");
-                let local_url = local_address_for(&state, &id, &run.host, &remote_url).await;
-                {
-                    let mut running = state.running.lock().await;
-                    if let Some(entry) = running.get_mut(&id) {
-                        entry.url = local_url.clone();
-                        if let Some(run) = entry.remote.as_mut() {
-                            run.remote_url = Some(remote_url.clone());
-                        }
-                    }
+                if !publish_remote_ready(&app, &state, &id, &profile, &run, remote_url).await {
+                    return;
                 }
-                emit_status(
-                    &app,
-                    &InstanceStatus {
-                        id: id.clone(),
-                        state: InstanceState::Running,
-                        url: local_url,
-                        remote_url: Some(remote_url),
-                        profile: Some(profile.clone()),
-                        exit_code: None,
-                    },
-                );
             }
 
             if !read.alive {
-                match adopt_remote_successor(&app, &state, &id).await {
-                    RemoteSuccessor::Adopted => return,
-                    RemoteSuccessor::Unknown => {
-                        tokio::time::sleep(REMOTE_WATCH_BACKOFF).await;
-                        continue;
-                    }
-                    RemoteSuccessor::Absent => {}
+                if reconcile_remote_exit(&app, &state, &id, &run).await {
+                    tokio::time::sleep(REMOTE_WATCH_BACKOFF).await;
+                    continue;
                 }
-                if !remote_entry_matches(&state, &id, run.pid).await {
-                    return;
-                }
-                crate::log_info!("实例 {id} 在那台机器上已退出（pid {}）", run.pid);
-                let status = InstanceStatus {
-                    id: id.clone(),
-                    state: InstanceState::Exited,
-                    url: None,
-                    remote_url: None,
-                    profile: Some(profile.clone()),
-                    exit_code: None,
-                };
-                unregister_remote_entry(&app, &state, &id, &[run.pid], status).await;
                 return;
             }
         }
     });
+}
+
+enum FollowProcess {
+    Gone,
+    Retry,
+}
+
+async fn check_remote_follow_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    run: &RemoteRun,
+    last_status: &mut Option<InstanceState>,
+) -> Option<FollowProcess> {
+    let observed =
+        crate::remote::observe_process_start(&*state.host_transport, &run.host, run.pid).await;
+    let _commit = lock_lifecycle(state).await.ok()?;
+    let snapshot = running_snapshot(state, id).await?;
+    let current = snapshot
+        .remote
+        .as_ref()
+        .filter(|current| current.same_process(run))?;
+    let status = match observed {
+        Ok(observed) => {
+            state.set_host_status(&run.host_id, HostStatus::reachable());
+            if observed.gone
+                || matches!(
+                    (run.started_at, observed.started_at),
+                    (Some(expected), Some(actual)) if expected != actual
+                )
+            {
+                return Some(FollowProcess::Gone);
+            }
+            if run.started_at.is_some() && run.started_at == observed.started_at {
+                InstanceState::Running
+            } else {
+                InstanceState::Unreachable
+            }
+        }
+        Err(e) => {
+            if e.kind != crate::ssh::HostErrorKind::RemoteCommand {
+                state.set_host_status(&run.host_id, HostStatus::unreachable(e.to_string()));
+            }
+            InstanceState::Unreachable
+        }
+    };
+    if last_status.as_ref() != Some(&status) {
+        *last_status = Some(status.clone());
+        emit_status(
+            app,
+            &InstanceStatus {
+                id: id.to_string(),
+                state: status,
+                url: snapshot.url,
+                remote_url: current.remote_url.clone(),
+                profile: Some(snapshot.profile),
+                exit_code: None,
+            },
+        );
+    }
+    Some(FollowProcess::Retry)
+}
+
+async fn publish_remote_ready<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    profile: &str,
+    run: &RemoteRun,
+    remote_url: String,
+) -> bool {
+    {
+        let Ok(_commit) = lock_lifecycle(state).await else {
+            return false;
+        };
+        let mut running = state.running.lock().await;
+        let Some(current) = running
+            .get_mut(id)
+            .and_then(|entry| entry.remote.as_mut())
+            .filter(|current| current.same_process(run))
+        else {
+            return false;
+        };
+        current.remote_url = Some(remote_url.clone());
+    }
+    if let Err(e) = remember_remote_ready(state, id, profile, run, &remote_url).await {
+        crate::log_warn!("实例 {id} 的远端运行记录没写上（{e}）");
+    }
+    let local_url = local_address_for(state, id, &run.host, &remote_url).await;
+    let Ok(_commit) = lock_lifecycle(state).await else {
+        return false;
+    };
+    let mut running = state.running.lock().await;
+    let Some(entry) = running.get_mut(id).filter(|entry| {
+        entry.remote.as_ref().is_some_and(|current| {
+            current.same_process(run) && current.remote_url.as_ref() == Some(&remote_url)
+        })
+    }) else {
+        return false;
+    };
+    entry.url = local_url.clone();
+    state.set_host_status(&run.host_id, HostStatus::reachable());
+    crate::log_info!("实例 {id} 已就绪：{remote_url}");
+    emit_status(
+        app,
+        &InstanceStatus {
+            id: id.to_string(),
+            state: InstanceState::Running,
+            url: local_url,
+            remote_url: Some(remote_url),
+            profile: Some(profile.to_string()),
+            exit_code: None,
+        },
+    );
+    true
 }
 
 const REMOTE_STOP_WAIT_SECS: u64 = 20;
@@ -1461,6 +1939,7 @@ pub(crate) enum RemoteVerdict {
         pid: Option<i32>,
         command: String,
     },
+    OwnedElsewhere(String),
     Unreachable(String),
 }
 
@@ -1487,10 +1966,12 @@ pub(crate) async fn stop_remote_run(state: &AppState, run: &RemoteRun) -> Remote
         Ok(outcome) => outcome,
         Err(e) => {
             crate::log_warn!("停止远端实例失败（{target}，pid {}）：{e}", run.pid);
-            return RemoteStop::Unreachable(format!(
-                "在「{target}」上停止 pid {} 失败：{e}",
-                run.pid
-            ));
+            let reason = format!("在「{target}」上停止 pid {} 失败：{e}", run.pid);
+            return if e.kind == crate::ssh::HostErrorKind::RemoteCommand {
+                RemoteStop::NotSignalled(reason)
+            } else {
+                RemoteStop::Unreachable(reason)
+            };
         }
     };
     match outcome {
@@ -1508,7 +1989,7 @@ pub(crate) async fn stop_remote_run(state: &AppState, run: &RemoteRun) -> Remote
             run.pid, run.pid
         )),
         StopOutcome::Unprepared => RemoteStop::NotSignalled(format!(
-            "启动时没能记下 pid {} 的启动时间，现在无法确认它还是那个进程：没有发信号。刷新一次可以重新核对这个 pid；也可以在那台机器上停：ssh {target} 'kill -TERM -- -{}'",
+            "启动时没能记下 pid {} 的启动时间，现在无法确认它还是那个进程：没有发信号。请在那台机器上核对后停止：ssh {target} 'kill -TERM -- -{}'",
             run.pid, run.pid
         )),
         StopOutcome::Refused => RemoteStop::NotSignalled(format!(
@@ -1522,16 +2003,42 @@ pub(crate) async fn stop_remote_run(state: &AppState, run: &RemoteRun) -> Remote
     }
 }
 
-async fn recall_remote_run(
-    state: &AppState,
-    host: &crate::ssh::RemoteHost,
-    data_dir: &Path,
+fn recall_remote_run(
+    records: &RemoteRecordMap,
     instance_id: &str,
 ) -> Result<Option<RemoteRunRecord>, String> {
-    let map = read_remote_records(state, host, data_dir).await?;
-    Ok(map
+    records
         .get(instance_id)
-        .and_then(|value| serde_json::from_value::<RemoteRunRecord>(value.clone()).ok()))
+        .map(|value| {
+            let record: RemoteRunRecord = serde_json::from_value(value.clone())
+                .map_err(|_| format!("实例 {instance_id} 的远端运行记录无法读取"))?;
+            if record.pid <= 0 {
+                return Err(format!(
+                    "实例 {instance_id} 的远端运行记录没有有效的进程编号"
+                ));
+            }
+            Ok(record)
+        })
+        .transpose()
+}
+
+fn recorded_remote_owner(
+    records: &RemoteRecordMap,
+    instance_id: &str,
+    pid: i32,
+    started_at: Option<u64>,
+) -> Option<String> {
+    records.iter().find_map(|(id, record)| {
+        if id == instance_id || record["pid"].as_i64() != Some(i64::from(pid)) {
+            return None;
+        }
+        match (record["started_at"].as_u64(), started_at) {
+            (Some(recorded), Some(current)) if recorded != current => None,
+            _ => Some(format!(
+                "远端进程由另一个实例「{id}」管理，请先核对实例端口"
+            )),
+        }
+    })
 }
 
 fn remote_parts(
@@ -1549,12 +2056,25 @@ pub(crate) async fn check_remote_instance(
     inst: &DshInstance,
     host: &Host,
 ) -> RemoteVerdict {
+    check_remote_instance_for(state, inst, host, false).await
+}
+
+async fn check_remote_instance_for(
+    state: &AppState,
+    inst: &DshInstance,
+    host: &Host,
+    for_stop: bool,
+) -> RemoteVerdict {
     let (run_host, data_dir) = match remote_parts(host, &state.data_dir) {
         Ok(parts) => parts,
         Err(reason) => return RemoteVerdict::Unreachable(reason),
     };
     let transport = &*state.host_transport;
-    let record = match recall_remote_run(state, &run_host, &data_dir, &inst.id).await {
+    let records = match read_remote_records(state, &run_host, &data_dir).await {
+        Ok(records) => records,
+        Err(e) => return RemoteVerdict::Unreachable(e),
+    };
+    let record = match recall_remote_run(&records, &inst.id) {
         Ok(record) => record,
         Err(e) => return RemoteVerdict::Unreachable(e),
     };
@@ -1565,6 +2085,45 @@ pub(crate) async fn check_remote_instance(
         .or_else(|| inst.default_profile.clone())
         .unwrap_or_else(|| "web".to_string());
     let url = record.as_ref().and_then(|r| r.url.clone());
+    if let Some(record) = record.as_ref().filter(|_| for_stop || url.is_none()) {
+        if for_stop {
+            if let Some(reason) =
+                recorded_remote_owner(&records, &inst.id, record.pid, record.started_at)
+            {
+                return RemoteVerdict::OwnedElsewhere(reason);
+            }
+            return RemoteVerdict::Running {
+                pid: record.pid,
+                started_at: record.started_at,
+                url,
+                profile,
+            };
+        }
+        match crate::remote::observe_process_start(transport, &run_host, record.pid).await {
+            Ok(observed) if observed.gone => {}
+            Ok(observed) if record.started_at.is_some() && observed.started_at.is_some() => {
+                if observed.started_at == record.started_at {
+                    if let Some(reason) =
+                        recorded_remote_owner(&records, &inst.id, record.pid, observed.started_at)
+                    {
+                        return RemoteVerdict::OwnedElsewhere(reason);
+                    }
+                    return RemoteVerdict::Running {
+                        pid: record.pid,
+                        started_at: observed.started_at,
+                        url: None,
+                        profile,
+                    };
+                }
+            }
+            _ => {
+                return RemoteVerdict::Unreachable(format!(
+                    "实例 {} 有远端运行记录，但无法核对 pid {} 的身份；请先停止实例",
+                    inst.id, record.pid
+                ))
+            }
+        }
+    }
     let Some(port) = inst.port.or_else(|| url.as_deref().and_then(port_of_url)) else {
         return RemoteVerdict::Stopped;
     };
@@ -1608,8 +2167,10 @@ pub(crate) async fn check_remote_instance(
             Ok(mint) => mint,
             Err(e) => {
                 return RemoteVerdict::Unreachable(format!(
-                    "在「{}」上确认实例 {url} 失败：{e}",
-                    host.display_name
+                    "在「{}」上确认实例 {} 失败（{}）",
+                    host.display_name,
+                    crate::applog::redact_urls(url),
+                    e.label()
                 ))
             }
         };
@@ -1627,107 +2188,108 @@ pub(crate) async fn check_remote_instance(
             return RemoteVerdict::Stopped;
         }
     }
-    let started_at = crate::remote::process_start_time(transport, &run_host, pid)
-        .await
-        .ok()
-        .flatten();
+    let started_at = match crate::remote::process_start_time(transport, &run_host, pid).await {
+        Ok(Some(started_at)) => started_at,
+        _ => {
+            return RemoteVerdict::Unreachable(format!(
+                "在「{}」上无法核对端口 {port} 的进程（pid {pid}）的启动时间",
+                host.display_name
+            ))
+        }
+    };
+    if let Some(reason) = recorded_remote_owner(&records, &inst.id, pid, Some(started_at)) {
+        return RemoteVerdict::OwnedElsewhere(reason);
+    }
     RemoteVerdict::Running {
         pid,
-        started_at,
+        started_at: Some(started_at),
         url,
         profile,
     }
 }
 
-async fn adopt_remote_process(
-    app: &AppHandle,
+async fn adopt_remote_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    inst: &DshInstance,
+    profile: &str,
+    mut run: RemoteRun,
+    remote_url: Option<String>,
+) -> bool {
+    run.remote_url = remote_url;
+    if !register_remote_adoption(state, inst, profile, &run, None).await {
+        return false;
+    }
+    finish_remote_adoption(app, state, &inst.id, profile, run).await;
+    true
+}
+
+async fn register_remote_adoption(
+    state: &AppState,
+    inst: &DshInstance,
+    profile: &str,
+    run: &RemoteRun,
+    replacing: Option<i32>,
+) -> bool {
+    let mut running = state.running.lock().await;
+    let entry = RunningInstance {
+        home_id: inst.home_id.clone(),
+        local_pid: None,
+        fixed_port: inst.port,
+        kill: Arc::new(Notify::new()),
+        profile: profile.to_string(),
+        url: None,
+        adopted: None,
+        remote: Some(run.clone()),
+    };
+    install_remote_entry(&mut running, &inst.id, entry, replacing)
+}
+
+async fn finish_remote_adoption<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     instance_id: &str,
     profile: &str,
     run: RemoteRun,
-    remote_url: Option<String>,
-    replacing: Option<i32>,
-) -> bool {
-    adopt_remote_process_with(
-        app,
-        state,
-        instance_id,
-        profile,
-        run,
-        remote_url,
-        replacing,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn adopt_remote_process_with(
-    app: &AppHandle,
-    state: &AppState,
-    instance_id: &str,
-    profile: &str,
-    mut run: RemoteRun,
-    remote_url: Option<String>,
-    replacing: Option<i32>,
-    by_start: bool,
-) -> bool {
-    if let Some(remote) = remote_url.as_deref() {
-        run.remote_url = Some(remote.to_string());
+) {
+    if !remote_entry_matches(state, instance_id, &run).await {
+        return;
     }
-    {
-        let mut running = state.running.lock().await;
-        let entry = RunningInstance {
-            kill: Arc::new(Notify::new()),
-            profile: profile.to_string(),
-            url: None,
-            adopted: None,
-            remote: Some(run.clone()),
-        };
-        if !install_remote_entry(&mut running, instance_id, entry, replacing, by_start) {
-            return false;
-        }
-    }
-    let local_url = match run.remote_url.clone() {
-        Some(remote) => {
-            let url = local_address_for(state, instance_id, &run.host, &remote).await;
-            let mut running = state.running.lock().await;
-            if let Some(entry) = running.get_mut(instance_id) {
-                if entry.remote.as_ref().map(|run| run.pid) == Some(run.pid) {
-                    entry.url = url.clone();
-                }
-            }
-            url
-        }
+    let local_url = match run.remote_url.as_deref() {
+        Some(url) => local_address_for(state, instance_id, &run.host, url).await,
         None => None,
     };
-    state.set_host_status(&run.host_id, HostStatus::reachable());
-    match remote_url.as_deref() {
-        Some(remote) => crate::log_info!(
-            "实例 {instance_id} 在「{}」上仍在运行（pid {}），已认领，沿用记下的启动 token（{remote}）",
-            run.host.target,
-            run.pid
-        ),
-        None => crate::log_info!(
-            "实例 {instance_id} 在「{}」上仍在运行（pid {}），已认领（没有可用的 token）",
-            run.host.target,
-            run.pid
-        ),
-    }
-    emit_status(
-        app,
-        &InstanceStatus {
-            id: instance_id.to_string(),
-            state: InstanceState::Running,
-            url: local_url,
-            remote_url,
-            profile: Some(profile.to_string()),
-            exit_code: None,
-        },
-    );
+    let current = {
+        let mut running = state.running.lock().await;
+        let Some(entry) = running.get_mut(instance_id) else {
+            return;
+        };
+        let Some(current) = entry
+            .remote
+            .as_ref()
+            .filter(|current| current.same_process(&run))
+        else {
+            return;
+        };
+        if current.remote_url == run.remote_url {
+            entry.url = local_url;
+        }
+        state.set_host_status(&current.host_id, HostStatus::reachable());
+        emit_status(
+            app,
+            &InstanceStatus {
+                id: instance_id.to_string(),
+                state: InstanceState::Running,
+                url: entry.url.clone(),
+                remote_url: current.remote_url.clone(),
+                profile: Some(profile.to_string()),
+                exit_code: None,
+            },
+        );
+        current.clone()
+    };
     crate::tray::rebuild_tray_menu(app).await;
-    watch_remote_process(app, instance_id, profile, run);
-    true
+    watch_remote_process(app, instance_id, profile, current);
 }
 
 fn install_remote_entry(
@@ -1735,17 +2297,36 @@ fn install_remote_entry(
     instance_id: &str,
     entry: RunningInstance,
     replacing: Option<i32>,
-    by_start: bool,
 ) -> bool {
-    if !by_start && start_is_in_flight(instance_id) {
-        return false;
-    }
-    if !can_adopt_remote_entry(running.get(instance_id), replacing) {
+    if !can_adopt_remote_entry(running.get(instance_id), replacing)
+        || entry
+            .remote
+            .as_ref()
+            .is_some_and(|run| remote_owned_elsewhere(running, instance_id, run))
+    {
         return false;
     }
     running.remove(instance_id);
     running.insert(instance_id.to_string(), entry);
     true
+}
+
+fn remote_owned_elsewhere(
+    running: &std::collections::HashMap<String, RunningInstance>,
+    instance_id: &str,
+    run: &RemoteRun,
+) -> bool {
+    running.iter().any(|(id, entry)| {
+        id != instance_id
+            && entry.remote.as_ref().is_some_and(|other| {
+                other.host.target == run.host.target
+                    && other.pid == run.pid
+                    && match (other.started_at, run.started_at) {
+                        (Some(other), Some(mine)) => other == mine,
+                        _ => true,
+                    }
+            })
+    })
 }
 
 fn can_adopt_remote_entry(existing: Option<&RunningInstance>, replacing: Option<i32>) -> bool {
@@ -1758,7 +2339,12 @@ fn can_adopt_remote_entry(existing: Option<&RunningInstance>, replacing: Option<
     }
 }
 
-fn watch_remote_process(app: &AppHandle, instance_id: &str, profile: &str, run: RemoteRun) {
+fn watch_remote_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    instance_id: &str,
+    profile: &str,
+    run: RemoteRun,
+) {
     let app = app.clone();
     let id = instance_id.to_string();
     let profile = profile.to_string();
@@ -1768,75 +2354,39 @@ fn watch_remote_process(app: &AppHandle, instance_id: &str, profile: &str, run: 
         loop {
             tokio::time::sleep(interval).await;
             let state = app.state::<AppState>();
-            let mine = state
-                .running
-                .lock()
-                .await
-                .get(&id)
-                .and_then(|entry| entry.remote.as_ref())
-                .map(|entry| entry.pid == run.pid)
-                .unwrap_or(false);
-            if !mine {
+            if !remote_entry_matches(&state, &id, &run).await {
                 return;
             }
-            if !instance_recorded(&state, &id) {
-                crate::log_warn!("实例 {id} 的记录已不存在，不再观察它的远端进程");
-                forget_running_entry(&state, &id, run.pid).await;
-                return;
+            let alive = crate::remote::alive(&*state.host_transport, &run.host, run.pid).await;
+            if matches!(alive, Ok(false)) {
+                if !reconcile_remote_exit(&app, &state, &id, &run).await {
+                    return;
+                }
+                interval = REMOTE_WATCH_BACKOFF;
+                reported_lost = true;
+                continue;
             }
-            match crate::remote::alive(&*state.host_transport, &run.host, run.pid).await {
-                Ok(true) => {
+            let Ok(_commit) = lock_lifecycle(&state).await else {
+                return;
+            };
+            let Some(snapshot) = running_snapshot(&state, &id).await else {
+                return;
+            };
+            let Some(current) = snapshot
+                .remote
+                .as_ref()
+                .filter(|current| current.same_process(&run))
+            else {
+                return;
+            };
+            match alive {
+                Ok(_) => {
                     if reported_lost {
                         reported_lost = false;
                         state.set_host_status(&run.host_id, HostStatus::reachable());
-                        let url = state
-                            .running
-                            .lock()
-                            .await
-                            .get(&id)
-                            .and_then(|entry| entry.url.clone());
-                        emit_status(
-                            &app,
-                            &InstanceStatus {
-                                id: id.clone(),
-                                state: InstanceState::Running,
-                                url,
-                                remote_url: run.remote_url.clone(),
-                                profile: Some(profile.clone()),
-                                exit_code: None,
-                            },
-                        );
+                        emit_address_found(&app, &state, &id, current).await;
                     }
                     interval = REMOTE_WATCH_INTERVAL;
-                }
-                Ok(false) => {
-                    match adopt_remote_successor(&app, &state, &id).await {
-                        RemoteSuccessor::Adopted => return,
-                        RemoteSuccessor::Unknown => {
-                            interval = REMOTE_WATCH_BACKOFF;
-                            reported_lost = true;
-                            continue;
-                        }
-                        RemoteSuccessor::Absent => {}
-                    }
-                    if !remote_entry_matches(&state, &id, run.pid).await {
-                        return;
-                    }
-                    crate::log_info!(
-                        "实例 {id} 在「{}」上已退出（pid {}）",
-                        run.host.target,
-                        run.pid
-                    );
-                    let status = InstanceStatus {
-                        id: id.clone(),
-                        state: InstanceState::Exited,
-                        url: None,
-                        remote_url: None,
-                        profile: Some(profile.clone()),
-                        exit_code: None,
-                    };
-                    unregister_remote_entry(&app, &state, &id, &[run.pid], status).await;
-                    return;
                 }
                 Err(e) => {
                     crate::log_warn!("实例 {id} 的远端进程暂时问不到（{}）：{e}", run.host.target);
@@ -1851,7 +2401,7 @@ fn watch_remote_process(app: &AppHandle, instance_id: &str, profile: &str, run: 
                             id: id.clone(),
                             state: InstanceState::Unreachable,
                             url: None,
-                            remote_url: run.remote_url.clone(),
+                            remote_url: current.remote_url.clone(),
                             profile: Some(profile.clone()),
                             exit_code: None,
                         },
@@ -1863,19 +2413,13 @@ fn watch_remote_process(app: &AppHandle, instance_id: &str, profile: &str, run: 
     });
 }
 
-enum RemoteSuccessor {
-    Adopted,
-    Absent,
-    Unknown,
-}
-
 async fn await_remote_successor(
     state: &AppState,
     inst: &DshInstance,
     host: &Host,
     run: &RemoteRun,
 ) -> Result<Option<(i32, Option<u64>, Option<String>)>, String> {
-    let (run_host, data_dir) = remote_parts(host, &state.data_dir)?;
+    let run_host = &run.host;
     let Some(port) = inst
         .port
         .or_else(|| run.remote_url.as_deref().and_then(port_of_url))
@@ -1888,7 +2432,7 @@ async fn await_remote_successor(
         if attempt > 0 {
             tokio::time::sleep(REMOTE_SUCCESSOR_INTERVAL).await;
         }
-        let owner = crate::remote::port_owner(transport, &run_host, port)
+        let owner = crate::remote::port_owner(transport, run_host, port)
             .await
             .map_err(|e| {
                 format!(
@@ -1906,21 +2450,32 @@ async fn await_remote_successor(
         if pid == run.pid || !looks_like_dsh(&owner.command, &owner.args) {
             continue;
         }
-        let started_at = crate::remote::process_start_time(transport, &run_host, pid)
+        let started_at = crate::remote::process_start_time(transport, run_host, pid)
             .await
-            .ok()
-            .flatten();
+            .map_err(|e| {
+                format!(
+                    "无法读取「{}」上 pid {pid} 的启动时间：{e}",
+                    run_host.target
+                )
+            })?;
+        let Some(started_at) = started_at else {
+            continue;
+        };
+        let records = read_remote_records(state, run_host, &run.data_dir).await?;
+        if recorded_remote_owner(&records, &inst.id, pid, Some(started_at)).is_some() {
+            return Ok(None);
+        }
         let successor = RemoteRun::of(
             host,
             run_host.clone(),
-            data_dir.clone(),
+            run.data_dir.clone(),
             &inst.id,
             pid,
-            started_at,
+            Some(started_at),
         );
         let found = find_remote_address(state, &successor).await;
         if found.is_some() || inst.port.is_some() {
-            return Ok(Some((pid, started_at, found)));
+            return Ok(Some((pid, Some(started_at), found)));
         }
         saw_dsh_without_address = true;
     }
@@ -1938,245 +2493,283 @@ async fn stop_remote_replacements(
     state: &AppState,
     instance_id: &str,
     run: &RemoteRun,
-) -> Result<Vec<i32>, String> {
-    let (inst, host) = {
-        let cfg = state.config.lock().unwrap();
-        let Some(inst) = cfg
-            .instances
-            .iter()
-            .find(|inst| inst.id == instance_id)
-            .cloned()
-        else {
-            return Ok(Vec::new());
-        };
-        let Ok(host) = crate::config::resolve_host(&cfg, Some(&inst.host_id)).cloned() else {
-            return Ok(Vec::new());
-        };
-        (inst, host)
-    };
-    if host.builtin {
-        return Ok(Vec::new());
-    }
-    let (run_host, _data_dir) = remote_parts(&host, &state.data_dir)?;
-    let Some(port) = inst
-        .port
-        .or_else(|| run.remote_url.as_deref().and_then(port_of_url))
-    else {
+    fixed_port: Option<u16>,
+) -> Result<Vec<i32>, RemoteStopCheckError> {
+    let run_host = &run.host;
+    let Some(port) = fixed_port.or_else(|| run.remote_url.as_deref().and_then(port_of_url)) else {
         return Ok(Vec::new());
     };
     let transport = &*state.host_transport;
     let mut stopped = Vec::new();
     for _ in 0..REMOTE_STOP_REPLACEMENT_ROUNDS {
-        let owner = crate::remote::port_owner(transport, &run_host, port)
+        let owner = crate::remote::port_owner(transport, run_host, port)
             .await
             .map_err(|e| {
-                format!(
-                    "在「{}」上查端口 {port} 的占用者失败：{e}",
-                    host.display_name
-                )
+                let reason = format!("在「{}」上查端口 {port} 的占用者失败：{e}", run_host.target);
+                remote_stop_check_error(e, reason)
             })?;
         let Some(owner) = owner else { break };
-        let Some(pid) = owner.pid else { break };
+        let Some(pid) = owner.pid else {
+            return Err(RemoteStopCheckError::Unconfirmed(format!(
+                "「{}」上端口 {port} 有监听进程，无法核对它的身份",
+                run_host.target
+            )));
+        };
         if pid == run.pid || stopped.contains(&pid) || !looks_like_dsh(&owner.command, &owner.args)
         {
             break;
         }
-        let started_at = crate::remote::process_start_time(transport, &run_host, pid)
+        let started_at = crate::remote::process_start_time(transport, run_host, pid)
             .await
-            .ok()
-            .flatten();
+            .map_err(|e| {
+                let reason = format!(
+                    "在「{}」上无法读取 pid {pid} 的启动时间：{e}",
+                    run_host.target
+                );
+                remote_stop_check_error(e, reason)
+            })?;
         let Some(started_at) = started_at else {
-            return Err(format!(
-                "实例在停止过程中被 DSH 重启了（「{}」上端口 {port} 现在是 pid {pid}），但读不到这个进程的启动时间，没有发信号。请在那台机器上核对后自行停止：ssh {} 'kill -TERM -- -{pid}'",
-                host.display_name, run.host.target
-            ));
+            return Err(RemoteStopCheckError::Unconfirmed(format!(
+                "「{}」上端口 {port} 现在是 pid {pid}，但读不到进程启动时间。请在那台机器上核对后自行停止：ssh {} 'kill -TERM -- -{pid}'",
+                run_host.target, run.host.target
+            )));
         };
-        match stop_remote_run(
-            state,
-            &RemoteRun::of(
-                &host,
-                run_host.clone(),
-                run.data_dir.clone(),
-                instance_id,
-                pid,
-                Some(started_at),
-            ),
-        )
-        .await
+        let replacement = RemoteRun {
+            pid,
+            started_at: Some(started_at),
+            ..run.clone()
+        };
         {
+            let running = state.running.lock().await;
+            if remote_owned_elsewhere(&running, instance_id, &replacement) {
+                break;
+            }
+        }
+        let records = read_remote_records(state, run_host, &run.data_dir)
+            .await
+            .map_err(RemoteStopCheckError::Unreachable)?;
+        if recorded_remote_owner(&records, instance_id, pid, Some(started_at)).is_some() {
+            break;
+        }
+        match stop_remote_run(state, &replacement).await {
             RemoteStop::Stopped => {
                 crate::log_info!(
                     "实例 {instance_id} 停止期间 DSH 重启出的进程（pid {pid}）也停掉了"
                 );
                 stopped.push(pid);
             }
-            RemoteStop::Unreachable(reason) => return Err(reason),
+            RemoteStop::Unreachable(reason) => {
+                return Err(RemoteStopCheckError::Unreachable(reason))
+            }
             RemoteStop::NotSignalled(reason)
             | RemoteStop::StillRunning(reason)
-            | RemoteStop::Reused(reason) => return Err(reason),
+            | RemoteStop::Reused(reason) => return Err(RemoteStopCheckError::Unconfirmed(reason)),
         }
     }
     Ok(stopped)
 }
 
-async fn adopt_remote_successor(
-    app: &AppHandle,
+async fn reconcile_remote_exit<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
-    instance_id: &str,
-) -> RemoteSuccessor {
-    let (inst, host) = {
-        let cfg = state.config.lock().unwrap();
-        let Some(inst) = cfg
-            .instances
-            .iter()
-            .find(|inst| inst.id == instance_id)
-            .cloned()
-        else {
-            return RemoteSuccessor::Absent;
-        };
-        let Ok(host) = crate::config::resolve_host(&cfg, Some(&inst.host_id)).cloned() else {
-            return RemoteSuccessor::Absent;
-        };
-        (inst, host)
+    id: &str,
+    expected: &RemoteRun,
+) -> bool {
+    let Ok(Some((inst, host))) = current_instance(state, id) else {
+        return false;
     };
-    if host.builtin {
-        return RemoteSuccessor::Absent;
+    let Some(snapshot) = running_snapshot(state, id).await else {
+        return false;
+    };
+    let Some(gone) = snapshot
+        .remote
+        .as_ref()
+        .filter(|run| run.same_process(expected))
+    else {
+        return false;
+    };
+    let mut launch_binding = inst.clone();
+    launch_binding.port = snapshot.fixed_port;
+    let probe = await_remote_successor(state, &launch_binding, &host, gone).await;
+
+    let Ok(commit) = lock_lifecycle(state).await else {
+        return false;
+    };
+    let Some(current) = running_snapshot(state, id).await else {
+        return false;
+    };
+    if !Arc::ptr_eq(&current.kill, &snapshot.kill) {
+        return false;
     }
-    let (gone, profile) = {
-        let running = state.running.lock().await;
-        match running.get(instance_id) {
-            Some(entry) => match entry.remote.clone() {
-                Some(run) => (run, entry.profile.clone()),
-                None => return RemoteSuccessor::Absent,
-            },
-            None => return RemoteSuccessor::Absent,
-        }
-    };
-    let (pid, started_at, remote_url) =
-        match await_remote_successor(state, &inst, &host, &gone).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return RemoteSuccessor::Absent,
-            Err(reason) => {
-                state.set_host_status(&host.id, HostStatus::unreachable(reason.clone()));
-                emit_status(
-                    app,
-                    &InstanceStatus {
-                        id: instance_id.to_string(),
-                        state: InstanceState::Unreachable,
-                        url: None,
-                        remote_url: gone.remote_url.clone(),
-                        profile: Some(profile),
-                        exit_code: None,
-                    },
-                );
-                return RemoteSuccessor::Unknown;
+    if !same_remote_binding(state, &inst, &host)
+        || current
+            .remote
+            .as_ref()
+            .and_then(|run| run.remote_url.as_deref())
+            != gone.remote_url.as_deref()
+    {
+        return true;
+    }
+    let profile = &snapshot.profile;
+    match probe {
+        Ok(Some((pid, started_at, remote_url))) => {
+            let run = RemoteRun {
+                pid,
+                started_at,
+                remote_url,
+                ..gone.clone()
+            };
+            if register_remote_adoption(state, &launch_binding, profile, &run, Some(gone.pid)).await
+            {
+                drop(commit);
+                if let Err(e) = remember_observed_remote_run(
+                    state,
+                    id,
+                    profile,
+                    &run,
+                    run.remote_url.as_deref(),
+                    gone,
+                )
+                .await
+                {
+                    crate::log_warn!("实例 {id} 的远端运行记录没写上（{e}）");
+                }
+                let discover_address = run.remote_url.is_none();
+                finish_remote_adoption(app, state, id, profile, run.clone()).await;
+                if discover_address
+                    && repair_remote_address(state, id, profile, &run)
+                        .await
+                        .is_some()
+                {
+                    emit_address_found(app, state, id, &run).await;
+                }
+                return false;
             }
-        };
-    let (run_host, data_dir) = match remote_parts(&host, &state.data_dir) {
-        Ok(parts) => parts,
+        }
+        Ok(None) => {}
         Err(reason) => {
             state.set_host_status(&host.id, HostStatus::unreachable(reason));
-            return RemoteSuccessor::Unknown;
+            emit_status(
+                app,
+                &InstanceStatus {
+                    id: id.to_string(),
+                    state: InstanceState::Unreachable,
+                    url: None,
+                    remote_url: gone.remote_url.clone(),
+                    profile: Some(profile.clone()),
+                    exit_code: None,
+                },
+            );
+            return true;
         }
     };
-    let run = RemoteRun::of(&host, run_host, data_dir, instance_id, pid, started_at);
-    let adopted = adopt_remote_process(
-        app,
-        state,
-        instance_id,
-        &profile,
-        run.clone(),
-        remote_url.clone(),
-        Some(gone.pid),
-    )
-    .await;
-    if !adopted {
-        return RemoteSuccessor::Absent;
-    }
-    let record = RemoteRunRecord {
-        url: remote_url.clone(),
-        token: remote_url.as_deref().and_then(token_of),
-        profile: profile.clone(),
-        pid,
-        started_at,
-    };
-    if let Err(e) = remember_remote_run(state, instance_id, &record, &run).await {
-        crate::log_warn!("实例 {instance_id} 的远端运行记录没写上（{e}）");
-    }
+
+    let removed = state
+        .running
+        .lock()
+        .await
+        .remove(id)
+        .and_then(|entry| entry.remote);
+    forget_url(&state.data_dir, id);
     crate::log_info!(
-        "实例 {instance_id} 在「{}」上换了新进程（pid {pid}），已自动认领",
-        host.display_name
+        "实例 {id} 在「{}」上已退出（pid {}）",
+        gone.host.target,
+        gone.pid
     );
-    if remote_url.is_none()
-        && repair_remote_address(state, instance_id, &profile, &run)
-            .await
-            .is_some()
-    {
-        emit_address_found(app, state, instance_id, &profile).await;
+    emit_status(
+        app,
+        &InstanceStatus {
+            id: id.to_string(),
+            state: InstanceState::Exited,
+            url: None,
+            remote_url: None,
+            profile: Some(profile.clone()),
+            exit_code: None,
+        },
+    );
+    drop(commit);
+    crate::tray::rebuild_tray_menu(app).await;
+    if let Some(run) = removed {
+        clean_retired_remote_run(state, id, &run).await;
     }
-    RemoteSuccessor::Adopted
+    false
 }
 
-async fn remote_entry_matches(state: &AppState, instance_id: &str, pid: i32) -> bool {
+fn same_remote_binding(state: &AppState, before: &DshInstance, host: &Host) -> bool {
+    current_instance(state, &before.id)
+        .ok()
+        .flatten()
+        .is_some_and(|(inst, current_host)| {
+            inst.host_id == before.host_id
+                && inst.home_id == before.home_id
+                && inst.version_id == before.version_id
+                && inst.port == before.port
+                && inst.last_profile == before.last_profile
+                && inst.default_profile == before.default_profile
+                && remote_parts(host, &state.data_dir).ok()
+                    == remote_parts(&current_host, &state.data_dir).ok()
+        })
+}
+
+async fn remote_entry_matches(state: &AppState, instance_id: &str, expected: &RemoteRun) -> bool {
     state
         .running
         .lock()
         .await
         .get(instance_id)
         .and_then(|entry| entry.remote.as_ref())
-        .map(|run| run.pid == pid)
+        .map(|run| run.same_process(expected))
         .unwrap_or(false)
 }
 
-pub(crate) async fn settle_remote_instance(
-    app: &AppHandle,
+pub(crate) async fn settle_remote_instance<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
     inst: &DshInstance,
     host: &Host,
 ) -> InstanceState {
-    if start_is_in_flight(&inst.id) {
-        finish_remote_scan(state, &host.id);
+    let Ok(observe) = lock_lifecycle(state).await else {
         return InstanceState::Starting;
-    }
-    let existing = {
-        let running = state.running.lock().await;
-        running
-            .get(&inst.id)
-            .map(|entry| (entry.remote.clone(), entry.profile.clone()))
     };
-    if let Some((existing_run, profile)) = existing {
-        if let Some(run) = existing_run {
-            if run.started_at.is_none() {
-                if let Ok(Some(at)) =
-                    crate::remote::process_start_time(&*state.host_transport, &run.host, run.pid)
-                        .await
-                {
-                    let mut running = state.running.lock().await;
-                    if let Some(entry) = running.get_mut(&inst.id) {
-                        if let Some(remote) = entry.remote.as_mut() {
-                            remote.started_at = Some(at);
-                        }
-                    }
-                }
-            }
+    let Some((inst, host)) = current_instance(state, &inst.id)
+        .ok()
+        .flatten()
+        .filter(|(_, current_host)| !current_host.builtin && current_host.id == host.id)
+    else {
+        return InstanceState::Stopped;
+    };
+    if let Some(existing) = running_snapshot(state, &inst.id).await {
+        drop(observe);
+        if let Some(run) = existing.remote {
             if run.remote_url.is_none()
-                && repair_remote_address(state, &inst.id, &profile, &run)
+                && repair_remote_address(state, &inst.id, &existing.profile, &run)
                     .await
                     .is_some()
             {
-                emit_address_found(app, state, &inst.id, &profile).await;
+                emit_address_found(app, state, &inst.id, &run).await;
             }
-            state.set_host_status(&host.id, HostStatus::reachable());
         }
-        finish_remote_scan(state, &host.id);
         return InstanceState::Running;
     }
 
-    let verdict = check_remote_instance(state, inst, host).await;
+    let observation = state.lifecycle.observe(&inst.id);
+    drop(observe);
+    let verdict = check_remote_instance(state, &inst, &host).await;
+    let Ok(commit) = lock_lifecycle(state).await else {
+        return InstanceState::Starting;
+    };
+    if state.running.lock().await.contains_key(&inst.id) {
+        return InstanceState::Running;
+    }
+    if !state.lifecycle.still_observing(&inst.id, &observation)
+        || !same_remote_binding(state, &inst, &host)
+    {
+        return InstanceState::Starting;
+    }
     finish_remote_scan(state, &host.id);
-    let (run_host, data_dir) = match remote_parts(host, &state.data_dir) {
+    let (run_host, data_dir) = match remote_parts(&host, &state.data_dir) {
         Ok(parts) => parts,
-        Err(reason) => return report_unreachable(app, state, inst, host, reason),
+        Err(reason) => return report_unreachable(app, state, &inst, &host, reason),
     };
     match verdict {
         RemoteVerdict::Running {
@@ -2185,41 +2778,37 @@ pub(crate) async fn settle_remote_instance(
             url,
             profile,
         } => {
-            if start_is_in_flight(&inst.id) {
-                return InstanceState::Starting;
-            }
             state.set_host_status(&host.id, HostStatus::reachable());
-            let run = RemoteRun::of(host, run_host, data_dir, &inst.id, pid, started_at);
-            let adopted = adopt_remote_process(
-                app,
-                state,
-                &inst.id,
-                &profile,
-                run.clone(),
-                url.clone(),
-                None,
-            )
-            .await;
+            let mut run = RemoteRun::of(&host, run_host, data_dir, &inst.id, pid, started_at);
+            run.remote_url = url.clone();
+            let adopted = register_remote_adoption(state, &inst, &profile, &run, None).await;
             if !adopted {
-                return InstanceState::Running;
+                let status = InstanceStatus {
+                    id: inst.id.clone(),
+                    state: InstanceState::Stopped,
+                    url: None,
+                    remote_url: None,
+                    profile: profile_hint(&inst),
+                    exit_code: None,
+                };
+                emit_status(app, &status);
+                return status.state;
             }
+            drop(commit);
+            finish_remote_adoption(app, state, &inst.id, &profile, run.clone()).await;
             if url.is_none()
                 && repair_remote_address(state, &inst.id, &profile, &run)
                     .await
                     .is_some()
             {
-                emit_address_found(app, state, &inst.id, &profile).await;
+                emit_address_found(app, state, &inst.id, &run).await;
             }
             InstanceState::Running
         }
-        RemoteVerdict::Stopped | RemoteVerdict::Occupied { .. } => {
+        RemoteVerdict::Stopped
+        | RemoteVerdict::Occupied { .. }
+        | RemoteVerdict::OwnedElsewhere(_) => {
             state.set_host_status(&host.id, HostStatus::reachable());
-            if state.running.lock().await.contains_key(&inst.id) {
-                return InstanceState::Running;
-            }
-            if start_is_in_flight(&inst.id) {
-                return InstanceState::Starting;
-            }
             emit_status(
                 app,
                 &InstanceStatus {
@@ -2236,12 +2825,12 @@ pub(crate) async fn settle_remote_instance(
             );
             InstanceState::Stopped
         }
-        RemoteVerdict::Unreachable(reason) => report_unreachable(app, state, inst, host, reason),
+        RemoteVerdict::Unreachable(reason) => report_unreachable(app, state, &inst, &host, reason),
     }
 }
 
-fn report_unreachable(
-    app: &AppHandle,
+fn report_unreachable<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     inst: &DshInstance,
     host: &Host,
@@ -2284,18 +2873,18 @@ const REMOTE_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from
 
 static REMOTE_SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub async fn adopt_surviving_remote_instances(app: &AppHandle) {
+pub async fn adopt_surviving_remote_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
     scan_remote_instances(app).await;
 }
 
-pub async fn watch_remote_instances(app: &AppHandle) {
+pub async fn watch_remote_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
     loop {
         tokio::time::sleep(REMOTE_RECONCILE_INTERVAL).await;
         scan_remote_instances(app).await;
     }
 }
 
-async fn scan_remote_instances(app: &AppHandle) {
+async fn scan_remote_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
     let _scan = REMOTE_SCAN_LOCK.lock().await;
     let state = app.state::<AppState>();
     let (hosts, instances) = {
@@ -2313,8 +2902,7 @@ async fn scan_remote_instances(app: &AppHandle) {
         tasks.push(tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
             for inst in &mine {
-                if state.running.lock().await.contains_key(&inst.id) || start_is_in_flight(&inst.id)
-                {
+                if state.running.lock().await.contains_key(&inst.id) {
                     continue;
                 }
                 settle_remote_instance(&app, &state, inst, &host).await;
@@ -2343,78 +2931,49 @@ pub use crate::launch::instance_env as build_env;
 use crate::launch::{version_bin, version_bin_ready};
 use crate::remote::StopOutcome;
 
-fn is_web_profile(home_path: &std::path::Path, profile: &str) -> bool {
-    let pkg = crate::profile::profile_dir(home_path, profile)
-        .ok()
-        .map(|d| d.join("package.json"))
-        .unwrap_or_else(|| {
-            home_path
-                .join("profiles")
-                .join(profile)
-                .join("package.json")
-        });
-    let Ok(raw) = std::fs::read_to_string(&pkg) else {
-        return false;
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    doc.pointer("/dsh/profile/bundles")
-        .and_then(|b| b.as_array())
-        .map(|arr| {
-            arr.iter()
-                .any(|b| b.as_str() == Some("@deepseek-ai/dsh-web-app"))
-        })
-        .unwrap_or(false)
-}
-
-fn starting_claims() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static STARTING: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        OnceLock::new();
-    STARTING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-struct StartClaim {
-    id: String,
-}
-
-impl Drop for StartClaim {
-    fn drop(&mut self) {
-        if let Ok(mut starting) = starting_claims().lock() {
-            starting.remove(&self.id);
+fn is_web_profile(home_path: &Path, profile: &str) -> Result<bool, String> {
+    let pkg = crate::profile::profile_dir(home_path, profile)?.join("package.json");
+    match std::fs::read_to_string(pkg) {
+        Ok(raw) => Ok(is_web_profile_from_manifest(profile, Some(&raw))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(is_web_profile_from_manifest(profile, None))
         }
+        Err(e) => Err(format!("无法读取 Profile {profile} 的清单：{e}")),
     }
 }
 
-fn start_is_in_flight(id: &str) -> bool {
-    starting_claims()
-        .lock()
-        .map(|starting| starting.contains(id))
-        .unwrap_or(false)
+fn local_web_port(
+    home_path: Option<&Path>,
+    profile: &str,
+    fixed_port: Option<u16>,
+) -> Result<Option<u16>, String> {
+    let is_web = match home_path {
+        Some(path) => is_web_profile(path, profile)?,
+        None => is_web_profile_from_manifest(profile, None),
+    };
+    Ok(is_web.then(|| fixed_port.unwrap_or(0)))
 }
 
-async fn claim_start(state: &State<'_, AppState>, id: &str) -> Result<StartClaim, String> {
-    {
-        let mut starting = starting_claims()
-            .lock()
-            .map_err(|_| "启动占位已损坏".to_string())?;
-        if !starting.insert(id.to_string()) {
-            return Err("实例正在启动".to_string());
-        }
-    }
-    let claim = StartClaim { id: id.to_string() };
-    if state.running.lock().await.contains_key(id) {
-        return Err("实例已在运行".to_string());
-    }
-    Ok(claim)
-}
-
-pub async fn start_instance_process(
-    app: &AppHandle,
+pub async fn start_instance_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
     instance_id: &str,
     profile: &str,
 ) -> Result<(), String> {
+    let _lifecycle = lock_lifecycle(state).await?;
+    start_instance_locked(app, state, instance_id, profile).await
+}
+
+async fn start_instance_locked<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    instance_id: &str,
+    profile: &str,
+) -> Result<(), String> {
+    state.lifecycle.invalidate_observation(instance_id);
+    if state.running.lock().await.contains_key(instance_id) {
+        return Err("实例已在运行".to_string());
+    }
     let cfg = state.config.lock().unwrap().clone();
     let inst = cfg
         .instances
@@ -2429,10 +2988,39 @@ pub async fn start_instance_process(
         .ok_or_else(|| "实例引用的 DSH 版本未安装".to_string())?;
 
     let host = crate::config::resolve_host(&cfg, Some(&inst.host_id))?.clone();
-    if !host.builtin {
-        return start_remote_instance(app, state, &cfg, &host, &inst, version, profile).await;
+    if host.builtin {
+        start_local_instance(app, state, &cfg, &inst, version, profile).await?;
+    } else {
+        start_remote_instance(app, state, &cfg, &host, &inst, version, profile).await?;
     }
+    let actual_profile = state
+        .running
+        .lock()
+        .await
+        .get(instance_id)
+        .map(|entry| entry.profile.clone())
+        .unwrap_or_else(|| profile.to_string());
+    crate::commands::commit_config(state, |cfg| {
+        if let Some(instance) = cfg
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == instance_id)
+        {
+            instance.last_profile = Some(actual_profile);
+        }
+        Ok(())
+    })
+}
 
+async fn start_local_instance<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    cfg: &crate::config::Config,
+    inst: &DshInstance,
+    version: &DshVersion,
+    profile: &str,
+) -> Result<(), String> {
+    let instance_id = &inst.id;
     let bin = version_bin(&version.dir);
     if !version_bin_ready(&version.dir) {
         return Err(format!(
@@ -2442,30 +3030,22 @@ pub async fn start_instance_process(
         ));
     }
 
-    let start_claim = claim_start(state, instance_id).await?;
-
     let home_path = cfg
         .homes
         .iter()
         .find(|h| h.id == inst.home_id)
         .map(|h| h.path.clone());
-    let is_web = home_path
-        .as_deref()
-        .map(|hp| is_web_profile(hp, profile))
-        .unwrap_or(profile == "web");
-
-    let mut pinned_port: Option<(String, u16)> = None;
-    if is_web {
-        if let Some(port) = inst.port {
-            pinned_port = Some(("127.0.0.1".to_string(), port));
-        }
-    }
+    let web_port = local_web_port(home_path.as_deref(), profile, inst.port)?;
+    let pinned_port = inst
+        .port
+        .filter(|_| web_port.is_some())
+        .map(|port| ("127.0.0.1".to_string(), port));
     if let Some((host, port)) = pinned_port.clone() {
+        check_fixed_port(state, instance_id, None, port).await?;
         if let Some(owner) = probe_port_owner(port).await {
             if looks_like_dsh(&owner.command, &owner.args) {
-                adopt_external_process(app, state, instance_id, profile, port, &host, owner.pid)
+                return adopt_external_process(app, state, inst, profile, port, &host, owner.pid)
                     .await;
-                return Ok(());
             }
             return Err(format!(
                 "端口 {port} 已被其他进程占用（pid {}，{}），请先释放该端口或修改实例端口",
@@ -2479,10 +3059,8 @@ pub async fn start_instance_process(
         }
     }
 
-    if is_web {
-        if let Some(hp) = home_path.as_deref() {
-            crate::profile::assert_profile_lan_bind_port(hp, profile, inst.port.unwrap_or(0));
-        }
+    if let (Some(path), Some(port)) = (home_path.as_deref(), web_port) {
+        crate::profile::assert_profile_lan_bind_port(path, profile, port);
     }
 
     if let Some(hp) = home_path.as_deref() {
@@ -2503,14 +3081,9 @@ pub async fn start_instance_process(
 
     let node = crate::runtime::node_for_spawn_checked(state).await?;
 
-    let mut cmd = crate::launch::instance_command(
-        &node,
-        &version.dir,
-        profile,
-        is_web.then(|| inst.port.unwrap_or(0)),
-    )?;
+    let mut cmd = crate::launch::instance_command(&node, &version.dir, profile, web_port)?;
 
-    let env = build_env(&cfg, instance_id)?;
+    let env = build_env(cfg, instance_id)?;
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -2529,7 +3102,9 @@ pub async fn start_instance_process(
             .map_err(|e| format!("创建实例日志失败: {e}"))?,
     ));
 
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败: {e}"))?;
+    let local_pid = child.id().map(|pid| pid as i32);
     crate::log_info!("实例 {instance_id} 进程已拉起（profile: {profile}）");
 
     let stdout = child.stdout.take();
@@ -2554,6 +3129,9 @@ pub async fn start_instance_process(
         state,
         instance_id,
         RunningInstance {
+            home_id: inst.home_id.clone(),
+            local_pid,
+            fixed_port: pinned_port.as_ref().map(|(_, port)| *port),
             kill: kill_switch.clone(),
             profile: profile.to_string(),
             url: None,
@@ -2578,7 +3156,6 @@ pub async fn start_instance_process(
         );
         return Err(e);
     }
-    drop(start_claim);
 
     {
         let waiter_app = app.clone();
@@ -2586,51 +3163,19 @@ pub async fn start_instance_process(
         let waiter_profile = profile.to_string();
         let waiter_kill = kill_switch.clone();
         let waiter_port = pinned_port;
-        let mut child = child;
+        let waiter_instance = inst.clone();
         tauri::async_runtime::spawn(async move {
             let state = waiter_app.state::<AppState>();
             let (code, stopped) = tokio::select! {
-                status = child.wait() => (status.ok().and_then(|s| s.code()), false),
+                biased;
                 _ = waiter_kill.notified() => {
                     let _ = child.kill().await;
                     let code = child.wait().await.ok().and_then(|s| s.code());
                     (code, true)
-                }
+                },
+                status = child.wait() => (status.ok().and_then(|s| s.code()), false),
             };
-            remove_entry_quiet(&state, &waiter_id, &waiter_kill).await;
-            if stopped {
-                crate::log_info!("实例 {waiter_id} 已停止（exit code: {code:?}）");
-            } else {
-                crate::log_warn!("实例 {waiter_id} 意外退出（exit code: {code:?}）");
-            }
-            if !stopped {
-                if let Some((host, port)) = waiter_port {
-                    for attempt in 0..10 {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        if let Some(owner) = probe_port_owner(port).await {
-                            if looks_like_dsh(&owner.command, &owner.args) {
-                                adopt_external_process(
-                                    &waiter_app,
-                                    &state,
-                                    &waiter_id,
-                                    &waiter_profile,
-                                    port,
-                                    &host,
-                                    owner.pid,
-                                )
-                                .await;
-                                return;
-                            }
-                        }
-                        if attempt == 9 {
-                            crate::log_info!(
-                                "实例 {waiter_id} 退出后端口 {host}:{port} 未见 DSH 进程，按普通退出处理"
-                            );
-                        }
-                    }
-                }
-            }
-            unregister_waiter_entry(
+            unregister_local_entry(
                 &waiter_app,
                 &state,
                 &waiter_id,
@@ -2644,11 +3189,27 @@ pub async fn start_instance_process(
                     },
                     url: None,
                     remote_url: None,
-                    profile: Some(waiter_profile),
+                    profile: Some(waiter_profile.clone()),
                     exit_code: code,
                 },
             )
             .await;
+            if stopped {
+                crate::log_info!("实例 {waiter_id} 已停止（exit code: {code:?}）");
+            } else {
+                crate::log_warn!("实例 {waiter_id} 意外退出（exit code: {code:?}）");
+                if let Some((host, port)) = waiter_port {
+                    recover_local_successor(
+                        &waiter_app,
+                        &state,
+                        &waiter_instance,
+                        &waiter_profile,
+                        &host,
+                        port,
+                    )
+                    .await;
+                }
+            }
         });
     }
 
@@ -2657,6 +3218,7 @@ pub async fn start_instance_process(
         let reader_id = instance_id.to_string();
         let reader_profile = profile.to_string();
         let reader_log = log_file.clone();
+        let reader_kill = kill_switch;
         tauri::async_runtime::spawn(async move {
             let state = reader_app.state::<AppState>();
             let mut lines = BufReader::new(out).lines();
@@ -2664,25 +3226,18 @@ pub async fn start_instance_process(
                 log_line(&reader_log, &line).await;
                 if let Some(cap) = url_re().captures(&line) {
                     let url = cap[1].to_string();
-                    crate::log_info!("实例 {reader_id} 已就绪：{url}");
-                    remember_url(&state.data_dir, &reader_id, &url, &reader_profile);
-                    {
-                        let mut running = state.running.lock().await;
-                        if let Some(entry) = running.get_mut(&reader_id) {
-                            entry.url = Some(url.clone());
-                        }
-                    }
-                    emit_status(
+                    if !publish_local_ready(
                         &reader_app,
-                        &InstanceStatus {
-                            id: reader_id.clone(),
-                            state: InstanceState::Running,
-                            url: Some(url),
-                            remote_url: None,
-                            profile: Some(reader_profile.clone()),
-                            exit_code: None,
-                        },
-                    );
+                        &state,
+                        &reader_id,
+                        &reader_kill,
+                        &reader_profile,
+                        url,
+                    )
+                    .await
+                    {
+                        break;
+                    }
                 }
             }
         });
@@ -2701,50 +3256,202 @@ pub async fn start_instance_process(
     Ok(())
 }
 
-async fn running_snapshot(
-    state: &State<'_, AppState>,
-    instance_id: &str,
-) -> Option<(Arc<Notify>, Option<Adopted>, Option<RemoteRun>, String)> {
-    state.running.lock().await.get(instance_id).map(|r| {
-        (
-            r.kill.clone(),
-            r.adopted.clone(),
-            r.remote.clone(),
-            r.profile.clone(),
-        )
-    })
+struct RunningSnapshot {
+    kill: Arc<Notify>,
+    adopted: Option<Adopted>,
+    remote: Option<RemoteRun>,
+    profile: String,
+    fixed_port: Option<u16>,
+    url: Option<String>,
 }
 
-pub async fn stop_instance_process(
-    app: &AppHandle,
+async fn running_snapshot(state: &AppState, id: &str) -> Option<RunningSnapshot> {
+    state
+        .running
+        .lock()
+        .await
+        .get(id)
+        .map(|entry| RunningSnapshot {
+            kill: entry.kill.clone(),
+            adopted: entry.adopted.clone(),
+            remote: entry.remote.clone(),
+            profile: entry.profile.clone(),
+            fixed_port: entry.fixed_port,
+            url: entry.url.clone(),
+        })
+}
+
+fn current_instance(state: &AppState, id: &str) -> Result<Option<(DshInstance, Host)>, String> {
+    let cfg = state.config.lock().unwrap();
+    let Some(inst) = cfg.instances.iter().find(|inst| inst.id == id) else {
+        return Ok(None);
+    };
+    let host = crate::config::resolve_host(&cfg, Some(&inst.host_id))?;
+    Ok(Some((inst.clone(), host.clone())))
+}
+
+pub async fn stop_instance_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
     instance_id: &str,
 ) -> Result<(), String> {
-    let remote_owner = {
-        let cfg = state.config.lock().unwrap();
-        cfg.instances
-            .iter()
-            .find(|inst| inst.id == instance_id)
-            .cloned()
-            .and_then(|inst| {
-                crate::config::resolve_host(&cfg, Some(&inst.host_id))
-                    .ok()
-                    .filter(|host| !host.builtin)
-                    .map(|host| (inst, host.clone()))
+    let _lifecycle = lock_lifecycle(state).await?;
+    stop_instance_locked(app, state, instance_id).await
+}
+
+pub(crate) async fn stop_instance_for_removal<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    host_id: &str,
+    instance_id: &str,
+) -> Result<(), String> {
+    let (inst, host) = current_instance(state, instance_id)?.ok_or("实例不存在")?;
+    if host.id != host_id {
+        return Err("实例不属于该主机".to_string());
+    }
+    let local_port = if host.builtin {
+        running_snapshot(state, instance_id)
+            .await
+            .and_then(|entry| {
+                entry
+                    .fixed_port
+                    .or_else(|| entry.url.as_deref().and_then(port_of_url))
+                    .or_else(|| local_stop_port(state, &inst))
             })
+    } else {
+        None
     };
-    let mut entry = running_snapshot(state, instance_id).await;
-    if entry.is_none() {
-        if let Some((inst, host)) = remote_owner {
-            settle_remote_instance(app, state, &inst, &host).await;
-            entry = running_snapshot(state, instance_id).await;
-            if entry.is_none() {
-                return Ok(());
+    stop_instance_locked(app, state, instance_id).await?;
+    if let Some(port) = local_port {
+        confirm_local_port_stopped(port).await?;
+    }
+    Ok(())
+}
+
+fn local_stop_port(state: &AppState, inst: &DshInstance) -> Option<u16> {
+    inst.port.or_else(|| {
+        recall_url(&state.data_dir, &inst.id)
+            .as_deref()
+            .and_then(port_of_url)
+    })
+}
+
+async fn confirm_local_port_stopped(port: u16) -> Result<(), String> {
+    let reason = || format!("无法确认本机端口 {port} 上的实例已停止，请先核对端口占用");
+    if let Some(owner) = probe_port_owner(port).await {
+        if looks_like_dsh(&owner.command, &owner.args)
+            || (owner.command.is_empty() && owner.args.is_empty())
+        {
+            return Err(reason());
+        }
+    } else if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return Err(reason());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum RemoteStopCheckError {
+    Unreachable(String),
+    Unconfirmed(String),
+}
+
+fn remote_stop_check_error(error: crate::ssh::HostError, reason: String) -> RemoteStopCheckError {
+    if error.kind == crate::ssh::HostErrorKind::RemoteCommand {
+        RemoteStopCheckError::Unconfirmed(reason)
+    } else {
+        RemoteStopCheckError::Unreachable(reason)
+    }
+}
+
+async fn remote_stop_candidate(
+    state: &AppState,
+    inst: &DshInstance,
+    host: &Host,
+) -> Result<Option<(RemoteRun, String)>, RemoteStopCheckError> {
+    match check_remote_instance_for(state, inst, host, true).await {
+        RemoteVerdict::Running {
+            pid,
+            started_at,
+            url,
+            profile,
+        } => {
+            let (run_host, data_dir) =
+                remote_parts(host, &state.data_dir).map_err(RemoteStopCheckError::Unreachable)?;
+            let mut run = RemoteRun::of(host, run_host, data_dir, &inst.id, pid, started_at);
+            run.remote_url = url;
+            let running = state.running.lock().await;
+            if remote_owned_elsewhere(&running, &inst.id, &run) {
+                return Err(RemoteStopCheckError::Unconfirmed(format!(
+                    "「{}」上的进程由另一个实例管理，请先核对实例端口",
+                    host.display_name
+                )));
+            }
+            Ok(Some((run, profile)))
+        }
+        RemoteVerdict::Occupied { pid: None, .. } => {
+            Err(RemoteStopCheckError::Unconfirmed(format!(
+                "「{}」上的端口 {} 被占用，无法确认所属实例",
+                host.display_name,
+                inst.port.unwrap_or(0)
+            )))
+        }
+        RemoteVerdict::Stopped | RemoteVerdict::Occupied { .. } => Ok(None),
+        RemoteVerdict::OwnedElsewhere(reason) => Err(RemoteStopCheckError::Unconfirmed(reason)),
+        RemoteVerdict::Unreachable(reason) => Err(RemoteStopCheckError::Unreachable(reason)),
+    }
+}
+
+async fn stop_instance_locked<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    instance_id: &str,
+) -> Result<(), String> {
+    state.lifecycle.invalidate_observation(instance_id);
+    let entry = running_snapshot(state, instance_id).await;
+    let Some(RunningSnapshot {
+        kill,
+        adopted,
+        remote,
+        profile,
+        fixed_port,
+        ..
+    }) = entry
+    else {
+        if let Some((inst, host)) = current_instance(state, instance_id)? {
+            if host.builtin {
+                if let Some(port) = local_stop_port(state, &inst) {
+                    confirm_local_port_stopped(port).await?;
+                }
+            } else {
+                let candidate = match remote_stop_candidate(state, &inst, &host).await {
+                    Ok(candidate) => candidate,
+                    Err(RemoteStopCheckError::Unreachable(reason)) => {
+                        finish_remote_scan(state, &host.id);
+                        report_unreachable(app, state, &inst, &host, reason.clone());
+                        return Err(reason);
+                    }
+                    Err(RemoteStopCheckError::Unconfirmed(reason)) => {
+                        state.set_host_status(&host.id, HostStatus::reachable());
+                        return Err(reason);
+                    }
+                };
+                if let Some((run, profile)) = candidate {
+                    return stop_remote_instance_locked(
+                        app,
+                        state,
+                        instance_id,
+                        &run,
+                        profile,
+                        inst.port,
+                        false,
+                    )
+                    .await;
+                }
+                state.set_host_status(&host.id, HostStatus::reachable());
+                finish_remote_scan(state, &host.id);
             }
         }
-    }
-    let Some((kill, adopted, remote, profile)) = entry else {
-        crate::log_debug!("停止实例 {instance_id}：注册表无记录，补发 stopped 状态");
         emit_status(
             app,
             &InstanceStatus {
@@ -2759,137 +3466,209 @@ pub async fn stop_instance_process(
         return Ok(());
     };
     if let Some(run) = remote {
-        crate::log_info!(
-            "收到停止实例 {instance_id} 的请求：在那台机器上结束 pid {}（{}）",
-            run.pid,
-            run.host.target
-        );
-        return match stop_remote_run(state, &run).await {
-            RemoteStop::Stopped => {
-                let mut pids = vec![run.pid];
-                match stop_remote_replacements(state, instance_id, &run).await {
-                    Ok(replacements) => pids.extend(replacements),
-                    Err(reason) => {
-                        state
-                            .set_host_status(&run.host_id, HostStatus::unreachable(reason.clone()));
-                        return Err(reason);
-                    }
-                }
-                let status = InstanceStatus {
-                    id: instance_id.to_string(),
-                    state: InstanceState::Stopped,
-                    url: None,
-                    remote_url: None,
-                    profile: Some(profile),
-                    exit_code: None,
-                };
-                if unregister_remote_entry(app, state, instance_id, &pids, status).await
-                    || !state.running.lock().await.contains_key(instance_id)
-                {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "实例「{instance_id}」在停止过程中被 DSH 重启了，新的进程仍在运行；请再点一次「停止」"
-                    ))
-                }
-            }
-            RemoteStop::Unreachable(reason) => {
-                state.set_host_status(&run.host_id, HostStatus::unreachable(reason.clone()));
-                emit_status(
-                    app,
-                    &InstanceStatus {
-                        id: instance_id.to_string(),
-                        state: InstanceState::Unreachable,
-                        url: None,
-                        remote_url: run.remote_url.clone(),
-                        profile: Some(profile),
-                        exit_code: None,
-                    },
-                );
-                Err(reason)
-            }
-            RemoteStop::NotSignalled(reason) | RemoteStop::StillRunning(reason) => Err(reason),
-            RemoteStop::Reused(reason) => {
-                crate::log_warn!("实例 {instance_id} 的 pid 已被系统复用，按已退出处理：{reason}");
-                let mut pids = vec![run.pid];
-                match stop_remote_replacements(state, instance_id, &run).await {
-                    Ok(replacements) => pids.extend(replacements),
-                    Err(reason) => {
-                        state
-                            .set_host_status(&run.host_id, HostStatus::unreachable(reason.clone()));
-                        return Err(reason);
-                    }
-                }
-                let status = InstanceStatus {
-                    id: instance_id.to_string(),
-                    state: InstanceState::Stopped,
-                    url: None,
-                    remote_url: None,
-                    profile: Some(profile),
-                    exit_code: None,
-                };
-                if unregister_remote_entry(app, state, instance_id, &pids, status).await
-                    || !state.running.lock().await.contains_key(instance_id)
-                {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "实例「{instance_id}」在停止过程中被 DSH 重启了，新的进程仍在运行；请再点一次「停止」"
-                    ))
-                }
-            }
-        };
+        return stop_remote_instance_locked(
+            app,
+            state,
+            instance_id,
+            &run,
+            profile,
+            fixed_port,
+            true,
+        )
+        .await;
     }
-    if let Some(a) = adopted {
-        crate::log_info!(
-            "停止实例 {instance_id}：结束收养的外部进程（pid {}）",
-            a.pid
-        );
-        let kill_result = unsafe { libc::kill(a.pid, libc::SIGTERM) };
-        if kill_result != 0 && !pid_alive(a.pid) {
+    let status = InstanceStatus {
+        id: instance_id.to_string(),
+        state: InstanceState::Stopped,
+        url: None,
+        remote_url: None,
+        profile: Some(profile),
+        exit_code: None,
+    };
+    if let Some(adopted) = adopted {
+        let Some(started_at) = signal_local_adoption(state, instance_id, adopted.pid)? else {
+            unregister_local_entry(app, state, instance_id, &kill, status).await;
             return Ok(());
-        }
+        };
         for _ in 0..100 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if !state.running.lock().await.contains_key(instance_id) {
+            if local_process_gone(adopted.pid, started_at) {
+                unregister_local_entry(app, state, instance_id, &kill, status).await;
                 return Ok(());
             }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         return Err("停止实例超时（外部进程未响应终止信号）".to_string());
     }
-    crate::log_info!("收到停止实例 {instance_id} 的请求");
     kill.notify_one();
     for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         if !state.running.lock().await.contains_key(instance_id) {
             return Ok(());
         }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    crate::log_error!("停止实例 {instance_id} 超时：进程未响应终止信号");
     Err("停止实例超时（进程未响应终止信号）".to_string())
 }
 
-pub fn kill_all(state: &AppState) {
-    let running = state.running.blocking_lock();
-    for entry in running.values() {
-        if entry.remote.is_some() {
-            continue;
-        }
-        if let Some(a) = &entry.adopted {
-            unsafe {
-                libc::kill(a.pid, libc::SIGTERM);
+async fn stop_remote_instance_locked<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    instance_id: &str,
+    run: &RemoteRun,
+    profile: String,
+    fixed_port: Option<u16>,
+    tracked: bool,
+) -> Result<(), String> {
+    if tracked {
+        let records = match read_remote_records(state, &run.host, &run.data_dir).await {
+            Ok(records) => records,
+            Err(reason) => {
+                return report_remote_stop_unreachable(
+                    app,
+                    state,
+                    instance_id,
+                    run,
+                    profile,
+                    reason,
+                );
             }
-            continue;
+        };
+        if let Some(reason) = recorded_remote_owner(&records, instance_id, run.pid, run.started_at)
+        {
+            state.set_host_status(&run.host_id, HostStatus::reachable());
+            return Err(reason);
         }
-        entry.kill.notify_one();
     }
+    match stop_remote_run(state, run).await {
+        RemoteStop::Stopped => {}
+        RemoteStop::Reused(reason) => {
+            crate::log_warn!("实例 {instance_id} 原进程已退出：{reason}");
+        }
+        RemoteStop::Unreachable(reason) => {
+            return report_remote_stop_unreachable(app, state, instance_id, run, profile, reason);
+        }
+        RemoteStop::NotSignalled(reason) | RemoteStop::StillRunning(reason) => {
+            state.set_host_status(&run.host_id, HostStatus::reachable());
+            return Err(reason);
+        }
+    }
+    let mut pids = vec![run.pid];
+    match stop_remote_replacements(state, instance_id, run, fixed_port).await {
+        Ok(replacements) => pids.extend(replacements),
+        Err(RemoteStopCheckError::Unreachable(reason)) => {
+            return report_remote_stop_unreachable(app, state, instance_id, run, profile, reason);
+        }
+        Err(RemoteStopCheckError::Unconfirmed(reason)) => {
+            state.set_host_status(&run.host_id, HostStatus::reachable());
+            return Err(reason);
+        }
+    }
+    let status = InstanceStatus {
+        id: instance_id.to_string(),
+        state: InstanceState::Stopped,
+        url: None,
+        remote_url: None,
+        profile: Some(profile),
+        exit_code: None,
+    };
+    if tracked {
+        if !unregister_remote_entry(app, state, instance_id, &pids, status).await
+            && state.running.lock().await.contains_key(instance_id)
+        {
+            return Err(format!(
+                "实例「{instance_id}」在停止过程中被 DSH 重启了，新的进程仍在运行；请再点一次「停止」"
+            ));
+        }
+    } else {
+        forget_remote_run(state, instance_id, run).await?;
+        emit_status(app, &status);
+    }
+    state.set_host_status(&run.host_id, HostStatus::reachable());
+    finish_remote_scan(state, &run.host_id);
+    Ok(())
 }
 
-pub async fn restart_instance_process(
-    app: &AppHandle,
+fn report_remote_stop_unreachable<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    instance_id: &str,
+    run: &RemoteRun,
+    profile: String,
+    reason: String,
+) -> Result<(), String> {
+    state.set_host_status(&run.host_id, HostStatus::unreachable(reason.clone()));
+    emit_status(
+        app,
+        &InstanceStatus {
+            id: instance_id.to_string(),
+            state: InstanceState::Unreachable,
+            url: None,
+            remote_url: run.remote_url.clone(),
+            profile: Some(profile),
+            exit_code: None,
+        },
+    );
+    Err(reason)
+}
+
+pub(crate) async fn kill_all(state: &AppState) {
+    let _lifecycle = state.lifecycle.gate.lock().await;
+    let adopted: Vec<(i32, u64)> = {
+        let running = state.running.lock().await;
+        running
+            .iter()
+            .filter(|(_, entry)| entry.remote.is_none())
+            .filter_map(|(id, entry)| {
+                if let Some(adopted) = &entry.adopted {
+                    match signal_local_adoption(state, id, adopted.pid) {
+                        Ok(started_at) => started_at.map(|started_at| (adopted.pid, started_at)),
+                        Err(reason) => {
+                            crate::log_warn!("退出时无法停止实例 {id}：{reason}");
+                            None
+                        }
+                    }
+                } else {
+                    entry.kill.notify_one();
+                    None
+                }
+            })
+            .collect()
+    };
+    if !wait_for_local_shutdown(state, &adopted).await {
+        crate::log_warn!("退出前等待本机实例停止超时");
+    }
+    state
+        .lifecycle
+        .shutdown_finished
+        .store(true, Ordering::Release);
+}
+
+async fn wait_for_local_shutdown(state: &AppState, adopted: &[(i32, u64)]) -> bool {
+    let interval = std::time::Duration::from_millis(100);
+    for _ in 0..100 {
+        let has_children = state
+            .running
+            .lock()
+            .await
+            .values()
+            .any(|entry| entry.remote.is_none() && entry.adopted.is_none());
+        if !has_children
+            && adopted
+                .iter()
+                .all(|&(pid, started_at)| local_process_gone(pid, started_at))
+        {
+            return true;
+        }
+        tokio::time::sleep(interval).await;
+    }
+    false
+}
+
+pub async fn restart_instance_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
     instance_id: &str,
 ) -> Result<(), String> {
+    let _lifecycle = lock_lifecycle(state).await?;
     let profile = state
         .running
         .lock()
@@ -2899,8 +3678,8 @@ pub async fn restart_instance_process(
     let Some(profile) = profile else {
         return Err("实例未在运行".to_string());
     };
-    stop_instance_process(app, state, instance_id).await?;
-    start_instance_process(app, state, instance_id, &profile).await
+    stop_instance_locked(app, state, instance_id).await?;
+    start_instance_locked(app, state, instance_id, &profile).await
 }
 
 fn profile_hint(inst: &DshInstance) -> Option<String> {
@@ -2977,7 +3756,186 @@ pub async fn list_statuses(state: &AppState) -> Vec<InstanceStatus> {
 pub struct RunningEntry {
     pub id: String,
     pub url: Option<String>,
+    pub remote_url: Option<String>,
     pub adopted: bool,
+    identity: Arc<Notify>,
+}
+
+const PLUGIN_RUN_CHANGED: &str = "处理插件请求的实例已更换或地址已更新，请刷新插件页后重试。";
+
+impl RunningEntry {
+    pub(crate) async fn reachable_url(&self, state: &AppState) -> Result<String, String> {
+        resolve_running_url(state, &self.id, Some(&self.identity)).await
+    }
+
+    pub(crate) async fn check_url(&self, state: &AppState, url: &str) -> Result<(), String> {
+        let running = state.running.lock().await;
+        if running.get(&self.id).is_some_and(|entry| {
+            Arc::ptr_eq(&entry.kill, &self.identity) && entry.url.as_deref() == Some(url)
+        }) {
+            Ok(())
+        } else {
+            Err(PLUGIN_RUN_CHANGED.to_string())
+        }
+    }
+}
+
+pub(crate) async fn ensure_instance_rebindable(state: &AppState, id: &str) -> Result<(), String> {
+    let Some((instance, host)) = current_instance(state, id)? else {
+        return Err("实例不存在".into());
+    };
+    let must_stop = || Err("请先停止实例，再更改 DSH_HOME。".to_string());
+    if state.running.lock().await.contains_key(id) {
+        return must_stop();
+    }
+    if !host.builtin {
+        return match remote_stop_candidate(state, &instance, &host).await {
+            Ok(Some(_)) => must_stop(),
+            Ok(None) => Ok(()),
+            Err(
+                RemoteStopCheckError::Unreachable(reason)
+                | RemoteStopCheckError::Unconfirmed(reason),
+            ) => Err(reason),
+        };
+    }
+    let remembered = recall_url(&state.data_dir, id);
+    let port = instance
+        .port
+        .or_else(|| remembered.as_deref().and_then(port_of_url));
+    if let Some(port) = port {
+        if let Some(owner) = probe_port_owner(port).await {
+            if looks_like_dsh(&owner.command, &owner.args) {
+                return must_stop();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn ensure_profile_not_running(
+    state: &AppState,
+    home_id: &str,
+    profile: &str,
+) -> Result<(), String> {
+    let (host, local_home, candidates) = {
+        let cfg = state.config.lock().unwrap();
+        let home = cfg
+            .homes
+            .iter()
+            .find(|home| home.id == home_id)
+            .ok_or("DSH_HOME 不存在")?;
+        let host = crate::config::resolve_host(&cfg, Some(&home.host_id))?;
+        let candidates = cfg
+            .instances
+            .iter()
+            .filter(|instance| instance.home_id == home.id && instance.host_id == host.id)
+            .cloned()
+            .collect::<Vec<_>>();
+        (
+            host.clone(),
+            host.builtin.then(|| home.path.clone()),
+            candidates,
+        )
+    };
+    let local_profile = local_home
+        .as_deref()
+        .map(|home| crate::profile::profile_dir(home, profile))
+        .transpose()?;
+    let running = state.running.lock().await;
+    let in_use = || format!("Profile「{profile}」正在使用，请先停止实例");
+    if running
+        .values()
+        .filter(|entry| entry.home_id == home_id)
+        .any(|entry| {
+            entry.profile == profile
+                || local_home
+                    .as_deref()
+                    .zip(local_profile.as_deref())
+                    .is_some_and(|(home, selected)| {
+                        crate::profile::profile_dir(home, &entry.profile)
+                            .is_ok_and(|active| crate::config::paths_equal(selected, &active))
+                    })
+        })
+    {
+        return Err(in_use());
+    }
+    let unconfirmed: Vec<_> = candidates
+        .into_iter()
+        .filter(|instance| {
+            !running.get(&instance.id).is_some_and(|entry| {
+                entry.home_id == home_id && entry.remote.is_some() && !entry.profile.is_empty()
+            })
+        })
+        .collect();
+    drop(running);
+    if host.builtin || unconfirmed.is_empty() {
+        return Ok(());
+    }
+    let (target, data_dir) = remote_parts(&host, &state.data_dir)?;
+    for instance in unconfirmed {
+        let active_profile = untracked_remote_profile(state, &target, &data_dir, &instance)
+            .await
+            .map_err(|reason| {
+                format!(
+                    "无法确认「{}」上实例「{}」使用的 Profile，请稍后重试：{reason}",
+                    host.display_name, instance.name
+                )
+            })?;
+        if active_profile.as_deref() == Some(profile) {
+            return Err(in_use());
+        }
+    }
+    Ok(())
+}
+
+async fn untracked_remote_profile(
+    state: &AppState,
+    target: &crate::ssh::RemoteHost,
+    data_dir: &Path,
+    instance: &DshInstance,
+) -> Result<Option<String>, String> {
+    let transport = &*state.host_transport;
+    let records = read_remote_records(state, target, data_dir).await?;
+    let record = recall_remote_run(&records, &instance.id)?;
+    let port = if let Some(record) = record {
+        let current = crate::remote::observe_process_start(transport, target, record.pid)
+            .await
+            .map_err(|e| e.to_string())?;
+        match (record.started_at, current.started_at) {
+            (Some(expected), Some(actual)) if expected == actual && !record.profile.is_empty() => {
+                return Ok(Some(record.profile));
+            }
+            (Some(expected), Some(actual)) if expected != actual => (),
+            (_, None) if current.gone => (),
+            _ => {
+                return Err(format!(
+                    "无法核对远端进程（pid {}）或它的 Profile",
+                    record.pid
+                ))
+            }
+        }
+        instance
+            .port
+            .or_else(|| record.url.as_deref().and_then(port_of_url))
+    } else {
+        instance.port
+    };
+    if let Some(port) = port {
+        if let Some(owner) = crate::remote::port_owner(transport, target, port)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if owner.pid.is_none()
+                || (owner.command.is_empty() && owner.args.is_empty())
+                || looks_like_dsh(&owner.command, &owner.args)
+            {
+                return Err(format!(
+                    "端口 {port} 有进程占用，无法确认它使用的 DSH_HOME 和 Profile"
+                ));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub async fn running_for_profile(
@@ -3013,11 +3971,13 @@ pub async fn running_for_profile(
     };
     for id in order {
         if let Some(entry) = running.get(&id) {
-            if entry.profile == profile {
+            if entry.home_id == home_id && entry.profile == profile {
                 return Ok(Some(RunningEntry {
                     id,
                     url: entry.url.clone(),
+                    remote_url: entry.remote.as_ref().and_then(|run| run.remote_url.clone()),
                     adopted: entry.adopted.is_some(),
+                    identity: entry.kill.clone(),
                 }));
             }
         }
@@ -3027,16 +3987,16 @@ pub async fn running_for_profile(
 
 async fn log_line(log: &Arc<Mutex<std::fs::File>>, line: &str) {
     let mut f = log.lock().await;
-    let _ = writeln!(f, "{line}");
+    let _ = writeln!(f, "{}", crate::applog::redact_urls(line));
     let _ = f.flush();
 }
 
-fn emit_status(app: &AppHandle, status: &InstanceStatus) {
+fn emit_status<R: tauri::Runtime>(app: &AppHandle<R>, status: &InstanceStatus) {
     let _ = app.emit(STATUS_EVENT, status);
 }
 
-async fn register_running(
-    app: &AppHandle,
+async fn register_running<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &State<'_, AppState>,
     id: &str,
     entry: RunningInstance,
@@ -3046,28 +4006,17 @@ async fn register_running(
         if running.contains_key(id) {
             return Err("实例已在运行".to_string());
         }
+        if entry
+            .remote
+            .as_ref()
+            .is_some_and(|run| remote_owned_elsewhere(&running, id, run))
+        {
+            return Err("该远端进程已由另一个实例管理".to_string());
+        }
         running.insert(id.to_string(), entry);
     }
     crate::tray::rebuild_tray_menu(app).await;
     Ok(())
-}
-
-async fn unregister_running(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    id: &str,
-    status: InstanceStatus,
-) {
-    let remote = state.running.lock().await.remove(id).and_then(|r| r.remote);
-    forget_url(&state.data_dir, id);
-    if let Some(run) = remote {
-        withdraw_forward(state, &run).await;
-        if let Err(e) = forget_remote_run(state, id, &run).await {
-            crate::log_warn!("实例 {id} 的远端运行记录没能清掉：{e}");
-        }
-    }
-    emit_status(app, &status);
-    crate::tray::rebuild_tray_menu(app).await;
 }
 
 async fn withdraw_forward(state: &AppState, run: &RemoteRun) {
@@ -3076,8 +4025,8 @@ async fn withdraw_forward(state: &AppState, run: &RemoteRun) {
     }
 }
 
-async fn unregister_remote_entry(
-    app: &AppHandle,
+async fn unregister_remote_entry<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     id: &str,
     pids: &[i32],
@@ -3105,16 +4054,6 @@ async fn unregister_remote_entry(
     emit_status(app, &status);
     crate::tray::rebuild_tray_menu(app).await;
     true
-}
-
-fn instance_recorded(state: &AppState, instance_id: &str) -> bool {
-    state
-        .config
-        .lock()
-        .unwrap()
-        .instances
-        .iter()
-        .any(|inst| inst.id == instance_id)
 }
 
 async fn forget_running_entry(state: &AppState, instance_id: &str, pid: i32) {
@@ -3159,45 +4098,127 @@ pub(crate) async fn release_host_runs(state: &AppState, host_id: &str) -> Vec<St
     entries.into_iter().map(|(id, _)| id).collect()
 }
 
-async fn remove_entry_quiet(state: &State<'_, AppState>, id: &str, kill: &Arc<Notify>) {
+async fn publish_local_ready<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    identity: &Arc<Notify>,
+    profile: &str,
+    url: String,
+) -> bool {
     let mut running = state.running.lock().await;
-    let ours = running
-        .get(id)
-        .map(|entry| Arc::ptr_eq(&entry.kill, kill))
-        .unwrap_or(false);
-    if ours {
+    let Some(entry) = local_entry_mut(&mut running, id, identity) else {
+        return false;
+    };
+    entry.url = Some(url.clone());
+    remember_url(&state.data_dir, id, &url, profile);
+    crate::log_info!("实例 {id} 已就绪");
+    emit_status(
+        app,
+        &InstanceStatus {
+            id: id.to_string(),
+            state: InstanceState::Running,
+            url: Some(url),
+            remote_url: None,
+            profile: Some(profile.to_string()),
+            exit_code: None,
+        },
+    );
+    true
+}
+
+fn local_entry_mut<'a>(
+    running: &'a mut std::collections::HashMap<String, RunningInstance>,
+    id: &str,
+    identity: &Arc<Notify>,
+) -> Option<&'a mut RunningInstance> {
+    running
+        .get_mut(id)
+        .filter(|entry| entry.remote.is_none() && Arc::ptr_eq(&entry.kill, identity))
+}
+
+async fn unregister_local_entry<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    identity: &Arc<Notify>,
+    status: InstanceStatus,
+) {
+    {
+        let mut running = state.running.lock().await;
+        let Some(entry) = local_entry_mut(&mut running, id, identity) else {
+            return;
+        };
+        let forget = entry.adopted.is_some() || status.state == InstanceState::Stopped;
         running.remove(id);
+        state.lifecycle.local_adoptions.lock().unwrap().remove(id);
+        if forget {
+            forget_url(&state.data_dir, id);
+        }
+        emit_status(app, &status);
+    }
+    crate::tray::rebuild_tray_menu(app).await;
+}
+
+async fn recover_local_successor<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, AppState>,
+    previous: &DshInstance,
+    profile: &str,
+    host: &str,
+    port: u16,
+) {
+    for attempt in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let Ok(_lifecycle) = lock_lifecycle(state).await else {
+            return;
+        };
+        let same_binding = state
+            .config
+            .lock()
+            .unwrap()
+            .instances
+            .iter()
+            .any(|instance| {
+                instance.id == previous.id
+                    && instance.home_id == previous.home_id
+                    && instance.version_id == previous.version_id
+                    && instance.port == previous.port
+            });
+        if !same_binding || state.running.lock().await.contains_key(&previous.id) {
+            return;
+        }
+        if let Some(owner) = probe_port_owner(port).await {
+            if looks_like_dsh(&owner.command, &owner.args) {
+                let _ =
+                    adopt_external_process(app, state, previous, profile, port, host, owner.pid)
+                        .await;
+                return;
+            }
+        }
+        if attempt == 9 {
+            forget_url(&state.data_dir, &previous.id);
+        }
     }
 }
 
-async fn unregister_waiter_entry(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+async fn check_fixed_port(
+    state: &AppState,
     id: &str,
-    kill: &Arc<Notify>,
-    status: InstanceStatus,
-) {
-    let (owned, remote) = {
-        let mut running = state.running.lock().await;
-        match running.get(id) {
-            Some(entry) if Arc::ptr_eq(&entry.kill, kill) => {
-                (true, running.remove(id).and_then(|r| r.remote))
-            }
-            None => (true, None),
-            Some(_) => (false, None),
-        }
-    };
-    if !owned {
-        return;
+    remote_target: Option<&str>,
+    port: u16,
+) -> Result<(), String> {
+    let running = state.running.lock().await;
+    if let Some((other, _)) = running.iter().find(|(other, entry)| {
+        other.as_str() != id
+            && entry.fixed_port == Some(port)
+            && entry.remote.as_ref().map(|run| run.host.target.as_str()) == remote_target
+    }) {
+        return Err(format!(
+            "端口 {port} 已由实例「{other}」使用，请修改实例端口"
+        ));
     }
-    forget_url(&state.data_dir, id);
-    if let Some(run) = remote {
-        if let Err(e) = forget_remote_run(state, id, &run).await {
-            crate::log_warn!("实例 {id} 的远端运行记录没能清掉：{e}");
-        }
-    }
-    emit_status(app, &status);
-    crate::tray::rebuild_tray_menu(app).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3249,13 +4270,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dsh-proc-test-{}", uuid::Uuid::new_v4()));
         let profile_dir = dir.join("profiles").join("test");
         std::fs::create_dir_all(&profile_dir).unwrap();
-        assert!(!is_web_profile(&dir, "test"));
+        assert!(!is_web_profile(&dir, "test").unwrap());
+        assert!(!is_web_profile(&dir, "headless").unwrap());
+        assert!(is_web_profile(&dir, "web").unwrap());
         std::fs::write(
             profile_dir.join("package.json"),
             r#"{"name":"dsh-profile-test","private":true,"dependencies":{},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-web-app"]}}}"#,
         )
         .unwrap();
-        assert!(is_web_profile(&dir, "test"));
+        assert!(is_web_profile(&dir, "test").unwrap());
         let other = dir.join("profiles").join("bot");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(
@@ -3263,7 +4286,7 @@ mod tests {
             r#"{"name":"dsh-profile-bot","private":true,"dependencies":{},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base"]}}}"#,
         )
         .unwrap();
-        assert!(!is_web_profile(&dir, "bot"));
+        assert!(!is_web_profile(&dir, "bot").unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3282,6 +4305,7 @@ mod tests {
                 hosts: vec![crate::config::Host::local()],
             }),
             running: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: crate::remote::testing::idle(),
             host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3380,6 +4404,7 @@ mod tests {
                 hosts: vec![crate::config::Host::local(), host],
             }),
             running: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: fake,
             host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3397,11 +4422,10 @@ mod tests {
         pnpm: Option<&str>,
         profile_doc: Option<&[u8]>,
     ) -> Vec<FakeAnswer> {
-        const BIN: &[u8] = b"#!/usr/bin/env node\n";
         const STARTUP: &[u8] = b"const p = new Command().option('--no-open', 'x')";
         vec![
+            FakeAnswer::stdout(marked(r#"{"checkout":false,"ready":true}"#)),
             FakeAnswer::stdout(crate::remote::testing::files_stdout(&[
-                Some(BIN),
                 profile_doc,
                 Some(STARTUP),
                 None,
@@ -3495,6 +4519,7 @@ mod tests {
             "那次启动也要脱离会话：{spawn}"
         );
         assert!(spawn.contains("'--profile' 'web'"), "{spawn}");
+        assert!(spawn.contains("/apps/cli/lib/bin.js'"), "{spawn}");
         assert!(
             spawn.contains(&format!("'DSH_HOME={REMOTE_HOME}'")),
             "跑在那个 HOME 上才有模板：{spawn}"
@@ -3552,11 +4577,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_remote_prime_still_stops_its_process_when_following_the_log_fails() {
+        let host_id = "host-prime-read-failed";
+        let fake = FakeTransport::new();
+        for answer in remote_prime_answers().into_iter().take(6) {
+            fake.answering(answer);
+        }
+        fake.answering(FakeAnswer::failed(
+            3,
+            "synthetic log read error for http://127.0.0.1:3080/?token=fixture-error-secret",
+        ))
+        .answering(FakeAnswer::fail(
+            crate::ssh::HostErrorKind::Unreachable,
+            "synthetic stop error",
+        ));
+        let state = remote_app_state(
+            fake.clone(),
+            remote_host(host_id),
+            remote_instance(host_id, None),
+        );
+        let cfg = state.config.lock().unwrap().clone();
+        let error = ensure_remote_web_profile_template(
+            &state,
+            &cfg.hosts[1],
+            &cfg.versions[0],
+            Path::new(REMOTE_HOME),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("synthetic log read error"), "{error}");
+        assert!(error.contains("synthetic stop error"), "{error}");
+        assert!(!error.contains("fixture-error-secret"), "{error}");
+        assert!(fake
+            .last_script()
+            .contains(&format!("dsh_pid={}", crate::remote::testing::PRIME_PID)));
+        assert_eq!(fake.calls().len(), 8);
+    }
+
+    #[tokio::test]
     async fn a_start_on_a_profile_that_is_not_materialized_yet_still_carries_the_port() {
         let host_id = format!("host-{}", uuid::Uuid::new_v4());
         let node = "/usr/bin/node";
         let fake = FakeTransport::new();
-        let answers = remote_start_answers(node, None, None);
+        let mut answers = remote_start_answers(node, None, None);
+        answers[0] = FakeAnswer::stdout(marked(r#"{"checkout":true,"ready":true}"#));
         for answer in answers {
             fake.answering(answer);
         }
@@ -3586,6 +4650,51 @@ mod tests {
             script.contains("'--port' '0'"),
             "不能让它落到 DSH 自己的 3080 上：{script}"
         );
+        assert!(script.contains("/apps/cli/lib/bin.js'"), "{script}");
+        assert!(script.contains("'--no-open'"), "{script}");
+        assert!(matches!(&fake.calls()[1], FakeCall::Run(script)
+            if script.contains("/packages/bundle/web-app/lib/startup.js")));
+    }
+
+    #[tokio::test]
+    async fn remote_boot_passes_a_port_only_for_a_web_template_or_manifest() {
+        let manifest = web_profile_document_fixture();
+        for (profile, document, uses_port) in [
+            ("web", None, true),
+            ("headless", None, false),
+            ("sdk", None, false),
+            ("sdk-minimal", None, false),
+            ("acp", None, false),
+            ("custom", None, false),
+            ("custom", Some(manifest.as_slice()), true),
+            (
+                "web",
+                Some(
+                    br#"{"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-headless"]}}}"#.as_slice(),
+                ),
+                false,
+            ),
+        ] {
+            let fake = FakeTransport::new();
+            for answer in remote_start_answers("/usr/bin/node", None, document) {
+                fake.answering(answer);
+            }
+            let host_id = format!("host-{}", uuid::Uuid::new_v4());
+            let (state, instance, host) = remote_case(&fake, &host_id, Some(3080));
+            let cfg = state.config.lock().unwrap().clone();
+            spawn_remote_instance(&state, &cfg, &host, &instance, &cfg.versions[0], profile)
+                .await
+                .unwrap();
+            let command = fake
+                .calls()
+                .into_iter()
+                .find_map(|call| match call {
+                    FakeCall::Spawn(command) => Some(command),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(command.contains("'--port' '3080'"), uses_port, "{profile}");
+        }
     }
 
     #[tokio::test]
@@ -3626,7 +4735,8 @@ mod tests {
         assert!(script.contains("< /dev/null"), "{script}");
         assert!(
             script.contains(&format!("dsh_log='{REMOTE_DATA}/logs/i-remote.log'"))
-                && script.contains("2>&1 < /dev/null"),
+                && script.contains("9>> \"$dsh_log\"")
+                && script.contains("2>&1 9>&- < /dev/null"),
             "输出追加到那台机器上的日志：{script}"
         );
         assert!(script.contains(&format!("'{node}'")), "{script}");
@@ -3711,13 +4821,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_url_and_token_come_out_of_that_machines_log_into_its_record() {
+    async fn the_remote_readiness_token_reaches_the_record_with_a_redacted_log() {
         let fake = FakeTransport::new()
-            .answering(FakeAnswer::stdout(crate::remote::testing::tail_stdout(
-                &format!("dsh web: {READY_URL}\n"),
-                999,
-            )))
-            .answering(FakeAnswer::failed(2, "远端没有这个文件：running.json"))
+            .answering(FakeAnswer::stdout(marked(&format!(
+                r#"{{"offset":999,"data":"{}","alive":true,"ready":"{}"}}"#,
+                base64_of("dsh web: http://127.0.0.1:3080/[已隐藏]\n"),
+                base64_of(READY_URL),
+            ))))
+            .answering(record_answer(None))
             .answering(FakeAnswer::Done);
         let state = AppState {
             host_transport: fake.clone(),
@@ -3726,7 +4837,7 @@ mod tests {
         let run = remote_run();
         let mut pending = String::new();
 
-        let read = read_remote_log(&state, "i-remote", "web", &run, 0, &mut pending)
+        let read = read_remote_log(&state, "i-remote", &run, 0, &mut pending)
             .await
             .unwrap();
 
@@ -3734,6 +4845,15 @@ mod tests {
         assert_eq!(read.offset, 999);
         assert!(read.alive);
 
+        remember_remote_ready(
+            &state,
+            "i-remote",
+            "web",
+            &run,
+            read.url.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
         let written = last_write_of(&fake, &format!("{REMOTE_DATA}/running.json"));
         let entry = &serde_json::from_slice::<serde_json::Value>(&written).unwrap()["i-remote"];
         assert_eq!(entry["url"], READY_URL, "{entry}");
@@ -3753,9 +4873,7 @@ mod tests {
             .answering(FakeAnswer::stdout(crate::remote::testing::tail_stdout(
                 "80/?token=abc123\n",
                 60,
-            )))
-            .answering(FakeAnswer::failed(2, "远端没有这个文件：running.json"))
-            .answering(FakeAnswer::Done);
+            )));
         let state = AppState {
             host_transport: fake.clone(),
             ..app_state(Vec::new(), Vec::new())
@@ -3763,12 +4881,12 @@ mod tests {
         let run = remote_run();
         let mut pending = String::new();
 
-        let first = read_remote_log(&state, "i-remote", "web", &run, 0, &mut pending)
+        let first = read_remote_log(&state, "i-remote", &run, 0, &mut pending)
             .await
             .unwrap();
         assert_eq!(first.url, None, "半行 URL 不算数");
 
-        let second = read_remote_log(&state, "i-remote", "web", &run, first.offset, &mut pending)
+        let second = read_remote_log(&state, "i-remote", &run, first.offset, &mut pending)
             .await
             .unwrap();
         assert_eq!(
@@ -3789,7 +4907,7 @@ mod tests {
         let run = remote_run();
         let mut pending = String::new();
 
-        let read = read_remote_log(&state, "i-remote", "web", &run, 0, &mut pending)
+        let read = read_remote_log(&state, "i-remote", &run, 0, &mut pending)
             .await
             .unwrap();
 
@@ -3827,6 +4945,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_conflicting_remote_record_write_reloads_and_keeps_the_other_launchers_entry() {
+        let fresh = br#"{"other":{"pid":7,"from":"another launcher"}}"#;
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::failed(2, "no record yet"))
+            .answering(FakeAnswer::stdout(marked(r#"{"replaced":false}"#)))
+            .answering(FakeAnswer::stdout(crate::remote::testing::file_stdout(
+                fresh,
+            )))
+            .answering(FakeAnswer::Done);
+        let state = AppState {
+            host_transport: fake.clone(),
+            ..app_state(Vec::new(), Vec::new())
+        };
+        let run = remote_run();
+        let record = RemoteRunRecord {
+            url: None,
+            token: None,
+            profile: "web".into(),
+            pid: run.pid,
+            started_at: run.started_at,
+        };
+        remember_remote_run(&state, "i-remote", &record, &run)
+            .await
+            .unwrap();
+        let written = last_write_of(&fake, &remote_record_path(&run.data_dir));
+        let doc: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(doc["other"]["from"], "another launcher");
+        assert_eq!(doc["i-remote"]["pid"], run.pid);
+    }
+
+    #[tokio::test]
+    async fn a_remote_record_read_failure_does_not_attempt_to_replace_it() {
+        let fake =
+            FakeTransport::new().answering(FakeAnswer::failed(3, "synthetic permission denied"));
+        let state = AppState {
+            host_transport: fake.clone(),
+            ..app_state(Vec::new(), Vec::new())
+        };
+        let error = forget_remote_run(&state, "i-remote", &remote_run())
+            .await
+            .unwrap_err();
+        assert!(error.contains("synthetic permission denied"), "{error}");
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_remote_record_refresh_cannot_overwrite_a_replacement_seen_during_cas() {
+        let run = remote_run();
+        let fresh = serde_json::json!({"i-remote": {"pid": run.pid, "started_at": 1}});
+        let prior = serde_json::json!({"i-remote": {"pid": run.pid, "started_at": run.started_at}});
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::stdout(crate::remote::testing::file_stdout(
+                prior.to_string().as_bytes(),
+            )))
+            .answering(FakeAnswer::stdout(marked(r#"{"replaced":false}"#)))
+            .answering(FakeAnswer::stdout(crate::remote::testing::file_stdout(
+                fresh.to_string().as_bytes(),
+            )));
+        let state = AppState {
+            host_transport: fake.clone(),
+            ..app_state(Vec::new(), Vec::new())
+        };
+        let record = RemoteRunRecord {
+            url: Some(READY_URL.into()),
+            token: Some(READY_TOKEN.into()),
+            profile: "web".into(),
+            pid: run.pid,
+            started_at: run.started_at,
+        };
+        refresh_remote_run_record(&state, "i-remote", &record, &run)
+            .await
+            .unwrap();
+        assert_eq!(fake.calls().len(), 3, "{:?}", fake.calls());
+    }
+
     fn free_port() -> u16 {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.local_addr().unwrap().port()
@@ -3846,29 +5040,53 @@ mod tests {
 
     #[tokio::test]
     async fn a_remote_instances_open_hands_over_the_address_on_this_mac() {
+        use tauri::Listener;
+
         let fake = FakeTransport::new().answering(FakeAnswer::Done);
         let port = free_port();
         let remote_url = format!("http://127.0.0.1:{port}/?token={READY_TOKEN}");
         let state = AppState {
             host_transport: fake.clone(),
-            ..app_state(Vec::new(), Vec::new())
+            ..app_state(
+                vec![remote_home("host-server")],
+                vec![remote_instance("host-server", None)],
+            )
         };
         let mut run = remote_run();
         run.remote_url = Some(remote_url.clone());
         state.running.lock().await.insert(
             "i-remote".into(),
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: "web".into(),
-                url: None,
+                url: Some("http://127.0.0.1:1/?token=old".into()),
                 adopted: None,
                 remote: Some(run),
             },
         );
 
-        let opened = reachable_url_for(&state, "i-remote").await.unwrap();
+        let app = tauri::test::mock_app();
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        app.listen(STATUS_EVENT, move |event| {
+            let status: InstanceStatus = serde_json::from_str(event.payload()).unwrap();
+            send.send(status).unwrap();
+        });
+        let opened = reachable_url_and_emit(app.handle(), &state, "i-remote")
+            .await
+            .unwrap();
 
         assert_eq!(opened, remote_url, "换掉的是本机地址，token 与路径原样");
+        assert_eq!(
+            state.running.lock().await["i-remote"].url.as_deref(),
+            Some(opened.as_str())
+        );
+        assert_eq!(
+            events.try_recv().unwrap().url.as_deref(),
+            Some(opened.as_str())
+        );
         assert_eq!(
             forwarded(&fake),
             vec![("127.0.0.1".to_string(), port)],
@@ -3896,6 +5114,22 @@ mod tests {
             vec![("127.0.0.1".to_string(), port)],
             "转发目标就是运行记录里的地址"
         );
+    }
+
+    #[tokio::test]
+    async fn local_instance_log_redacts_a_ready_url_while_readiness_keeps_the_token() {
+        let dir = std::env::temp_dir().join(format!("dsh-ready-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.log");
+        let file = Arc::new(Mutex::new(std::fs::File::create(&path).unwrap()));
+        let line = format!("dsh web: {READY_URL}");
+        log_line(&file, &line).await;
+        assert_eq!(url_in(&line).as_deref(), Some(READY_URL));
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("dsh web: http://127.0.0.1:3080/"));
+        assert!(!stored.contains(READY_TOKEN));
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3928,6 +5162,9 @@ mod tests {
         state.running.lock().await.insert(
             "i-local".into(),
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: "web".into(),
                 url: Some(url.clone()),
@@ -3957,6 +5194,9 @@ mod tests {
         state.running.lock().await.insert(
             "i-remote".into(),
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: "web".into(),
                 url: Some(local_url.clone()),
@@ -3998,6 +5238,9 @@ mod tests {
         state.running.lock().await.insert(
             "i-remote".into(),
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: "web".into(),
                 url: None,
@@ -4043,16 +5286,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_instance_without_an_address_is_repaired_in_place() {
-        let printed = format!("dsh web: {READY_URL}\n");
+    async fn a_surviving_instance_recovers_its_private_readiness_address() {
         let fake = FakeTransport::new()
             .answering(FakeAnswer::stdout(marked(&format!(
-                r#"{{"path":"/tmp/dsh-market-restart.out.log","data":"{}"}}"#,
-                base64_of(&printed)
+                r#"{{"path":null,"data":"","ready":"{}"}}"#,
+                base64_of(READY_URL)
             ))))
             .answering(FakeAnswer::stdout(marked(&format!(
-                r#"{{"exists":false,"data":"{}"}}"#,
-                base64_of("")
+                r#"{{"exists":true,"data":"{}"}}"#,
+                base64_of("dsh web: http://127.0.0.1:3080/[已隐藏]\n")
             ))))
             .answering(FakeAnswer::stdout(marked(&format!(
                 r#"{{"status":303,"cookie":"{REMOTE_COOKIE}"}}"#
@@ -4068,6 +5310,9 @@ mod tests {
         state.running.lock().await.insert(
             "i-remote".into(),
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: "web".into(),
                 url: None,
@@ -4079,6 +5324,10 @@ mod tests {
         let found = repair_remote_address(&state, "i-remote", "web", &run).await;
 
         assert_eq!(found.as_deref(), Some(READY_URL), "地址补回来了");
+        let written = last_write_of(&fake, &format!("{REMOTE_DATA}/running.json"));
+        let records: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(records["i-remote"]["pid"], run.pid);
+        assert_eq!(records["i-remote"]["token"], READY_TOKEN);
         let entry = state.running.lock().await;
         let entry = entry.get("i-remote").unwrap();
         assert_eq!(
@@ -4109,6 +5358,9 @@ mod tests {
         state.running.lock().await.insert(
             "i-remote".into(),
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: "web".into(),
                 url: None,
@@ -4134,6 +5386,9 @@ mod tests {
             let mut run = remote_run();
             run.pid = pid;
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: profile.to_string(),
                 url: None,
@@ -4144,33 +5399,15 @@ mod tests {
 
         let mut running = std::collections::HashMap::new();
         assert!(
-            install_remote_entry(
-                &mut running,
-                "i-remote",
-                entry_for(4343, "web"),
-                None,
-                false
-            ),
+            install_remote_entry(&mut running, "i-remote", entry_for(4343, "web"), None),
             "空槽位上的认领要装进去"
         );
         assert!(
-            !install_remote_entry(
-                &mut running,
-                "i-remote",
-                entry_for(4444, "bot"),
-                None,
-                false
-            ),
+            !install_remote_entry(&mut running, "i-remote", entry_for(4444, "bot"), None),
             "已经有条目时不能再装一条"
         );
         assert!(
-            install_remote_entry(
-                &mut running,
-                "i-remote",
-                entry_for(4444, "web"),
-                Some(4343),
-                false
-            ),
+            install_remote_entry(&mut running, "i-remote", entry_for(4444, "web"), Some(4343)),
             "后继进程替换的是那个已经消失的 pid"
         );
         assert_eq!(
@@ -4178,33 +5415,9 @@ mod tests {
             Some(4444)
         );
         assert!(
-            !install_remote_entry(
-                &mut running,
-                "i-remote",
-                entry_for(5555, "web"),
-                Some(4343),
-                false
-            ),
+            !install_remote_entry(&mut running, "i-remote", entry_for(5555, "web"), Some(4343)),
             "pid 对不上说明这条已经被别人接管，不能再改"
         );
-
-        let claim = StartClaim {
-            id: "i-claim".to_string(),
-        };
-        starting_claims()
-            .lock()
-            .unwrap()
-            .insert("i-claim".to_string());
-        let mut empty = std::collections::HashMap::new();
-        assert!(
-            !install_remote_entry(&mut empty, "i-claim", entry_for(6666, "web"), None, false),
-            "启动占位在，别的认领要让路"
-        );
-        assert!(
-            install_remote_entry(&mut empty, "i-claim", entry_for(6666, "web"), None, true),
-            "启动自己的预检认领要装进去，否则「启动」会把已经在跑的实例丢在启动中"
-        );
-        drop(claim);
     }
 
     #[test]
@@ -4212,6 +5425,9 @@ mod tests {
         let mut run = remote_run();
         run.pid = 4242;
         let entry = RunningInstance {
+            home_id: "h1".into(),
+            local_pid: None,
+            fixed_port: None,
             kill: Arc::new(Notify::new()),
             profile: "web".into(),
             url: None,
@@ -4228,52 +5444,291 @@ mod tests {
         );
     }
 
-    #[test]
-    fn launcher_exit_does_not_signal_remote_instances() {
+    #[tokio::test]
+    async fn launcher_exit_waits_for_local_cleanup_and_leaves_remote_running() {
         let state = app_state(Vec::new(), Vec::new());
         let local_kill = Arc::new(Notify::new());
         let remote_kill = Arc::new(Notify::new());
-        state.running.blocking_lock().insert(
-            "i-local".into(),
-            RunningInstance {
-                kill: local_kill.clone(),
-                profile: "web".into(),
-                url: None,
-                adopted: None,
-                remote: None,
-            },
-        );
-        state.running.blocking_lock().insert(
-            "i-remote".into(),
-            RunningInstance {
-                kill: remote_kill.clone(),
-                profile: "web".into(),
-                url: None,
-                adopted: None,
-                remote: Some(remote_run()),
-            },
-        );
+        let mut local = running_entry("h1", "web", None);
+        local.kill = local_kill.clone();
+        let mut remote = running_entry("h2", "web", None);
+        remote.kill = remote_kill.clone();
+        remote.remote = Some(remote_run());
+        {
+            let mut running = state.running.lock().await;
+            running.insert("i-local".into(), local);
+            running.insert("i-remote".into(), remote);
+        }
 
-        kill_all(&state);
+        assert!(state.lifecycle.begin_shutdown());
+        let shutdown = kill_all(&state);
+        tokio::pin!(shutdown);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut shutdown)
+                .await
+                .is_err()
+        );
+        assert!(!state.lifecycle.shutdown_finished());
+        tokio::time::timeout(std::time::Duration::from_millis(300), local_kill.notified())
+            .await
+            .expect("本机进程应收到停止通知");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), remote_kill.notified())
+                .await
+                .is_err()
+        );
+        state.running.lock().await.remove("i-local");
+        tokio::time::timeout(std::time::Duration::from_secs(1), shutdown)
+            .await
+            .expect("本机进程确认消失后可以退出");
+        assert!(state.lifecycle.shutdown_finished());
+        assert!(state.running.lock().await.contains_key("i-remote"));
+        assert!(lock_lifecycle(&state).await.is_err());
+    }
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+    #[tokio::test]
+    async fn a_start_waiting_for_deletion_reads_the_committed_config() {
+        let app = tauri::test::mock_app();
+        app.manage(app_state(vec![home("h1")], vec![instance("i1", "h1")]));
+        let state = app.state::<AppState>();
+        let guard = lock_lifecycle(&state).await.unwrap();
+        let start = start_instance_process(app.handle(), &state, "i1", "web");
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut start)
+                .await
+                .is_err()
+        );
+        stop_instance_for_removal(app.handle(), &state, crate::config::LOCAL_HOST_ID, "i1")
+            .await
             .unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_millis(300), local_kill.notified())
+        state.config.lock().unwrap().instances.clear();
+        drop(guard);
+        assert_eq!(start.await.unwrap_err(), "实例不存在");
+        assert!(state.running.lock().await.is_empty());
+    }
+
+    #[test]
+    fn local_launch_passes_the_pinned_port_before_profile_materialization() {
+        let dir = LifecycleFixture::new();
+        let home_path = dir.0.join("home");
+        std::fs::create_dir(&home_path).unwrap();
+        let version = dir.local_version();
+        let node = dir.0.join("node");
+        let port = local_web_port(Some(&home_path), "web", Some(3080)).unwrap();
+        let command = crate::launch::instance_command(&node, &version.dir, "web", port).unwrap();
+        let command = command.as_std();
+        let bin = version_bin(&version.dir);
+        assert_eq!(command.get_program(), node.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                bin.as_os_str(),
+                "--profile".as_ref(),
+                "web".as_ref(),
+                "--port".as_ref(),
+                "3080".as_ref()
+            ]
+        );
+        assert!(!home_path.join("profiles/web/package.json").exists());
+    }
+
+    #[tokio::test]
+    async fn local_start_rejects_a_fixed_port_reserved_by_another_running_instance() {
+        let dir = LifecycleFixture::new();
+        let mut owner = instance("i-local-owner", "h1");
+        owner.port = Some(free_port());
+        let second = DshInstance {
+            id: "i-local-second".into(),
+            ..owner.clone()
+        };
+        let home = crate::config::DshHome {
+            path: dir.0.join("home"),
+            ..home("h1")
+        };
+        let mut state = app_state(vec![home], vec![owner.clone(), second.clone()]);
+        state.data_dir = dir.0.clone();
+        state.config_path = dir.0.join("config.json");
+        state
+            .config
+            .lock()
+            .unwrap()
+            .versions
+            .push(dir.local_version());
+        let mut running_owner = running_entry("h1", "web", None);
+        running_owner.fixed_port = owner.port;
+        state
+            .running
+            .lock()
+            .await
+            .insert(owner.id.clone(), running_owner);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let conflict = start_instance_process(app.handle(), &state, &second.id, "web")
+            .await
+            .unwrap_err();
+        assert!(conflict.contains(&owner.id), "{conflict}");
+        assert_eq!(state.running.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn launcher_exit_reaps_the_child_from_its_explicit_node_binding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = LifecycleFixture::new();
+        let node = dir.0.join("node");
+        std::fs::write(&node, "#!/bin/sh\nexec /bin/sleep 20\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = crate::config::DshHome {
+            path: dir.0.join("home"),
+            ..home("h1")
+        };
+        std::fs::create_dir(&home.path).unwrap();
+        let inst = instance("i-local-shutdown", "h1");
+        let mut state = app_state(vec![home], vec![inst.clone()]);
+        state.data_dir = dir.0.clone();
+        state.config_path = dir.0.join("config.json");
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.versions.push(dir.local_version());
+            let host = &mut cfg.hosts[0];
+            host.toolchain_overrides.node = Some(node.clone());
+            host.toolchain.node = Some(crate::config::BoundTool {
+                path: node.clone(),
+                version: "22.0.0".into(),
+            });
+        }
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        assert_eq!(
+            crate::runtime::node_for_spawn_checked(&state)
                 .await
-                .expect("本机的实例退出启动器时要停掉");
-            assert!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(300),
-                    remote_kill.notified()
-                )
+                .unwrap(),
+            node
+        );
+        start_instance_process(app.handle(), &state, &inst.id, "web")
+            .await
+            .unwrap();
+
+        let pid = state.running.lock().await[&inst.id].local_pid.unwrap();
+        assert!(state.lifecycle.begin_shutdown());
+        kill_all(&state).await;
+        assert!(!pid_alive(pid), "退出前应确认测试子进程已收回");
+    }
+
+    #[tokio::test]
+    async fn local_adoption_cannot_share_a_pid_even_on_another_port() {
+        let first = instance("owner", "h1");
+        let second = instance("candidate", "h1");
+        let state = app_state(vec![home("h1")], vec![first.clone(), second.clone()]);
+        let pid = 4242;
+        let mut existing = running_entry(&first.home_id, "web", None);
+        existing.local_pid = Some(pid);
+        existing.fixed_port = Some(3080);
+        state
+            .running
+            .lock()
+            .await
+            .insert(first.id.clone(), existing);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_lifecycle(&state).await.unwrap();
+        let error =
+            adopt_external_process(app.handle(), &state, &second, "web", 3081, "127.0.0.1", pid)
                 .await
-                .is_err(),
-                "远端实例不该在退出启动器时收到信号"
-            );
+                .unwrap_err();
+        assert!(error.contains(&first.id), "{error}");
+        let running = state.running.lock().await;
+        assert_eq!(running.len(), 1);
+        assert!(running.contains_key(&first.id));
+    }
+
+    #[tokio::test]
+    async fn late_stdout_cannot_overwrite_the_new_run_or_publish_running() {
+        use tauri::Listener;
+
+        let dir = LifecycleFixture::new();
+        let mut state = app_state(Vec::new(), Vec::new());
+        state.data_dir = dir.0.clone();
+        let new_entry = running_entry("h1", "web", None);
+        let new_identity = new_entry.kill.clone();
+        let stale_identity = Arc::new(Notify::new());
+        state
+            .running
+            .lock()
+            .await
+            .insert("fixture".into(), new_entry);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = events.clone();
+        app.listen(STATUS_EVENT, move |event| {
+            let status: InstanceStatus = serde_json::from_str(event.payload()).unwrap();
+            captured.lock().unwrap().push(status.url);
         });
+        let state = app.state::<AppState>();
+        let url = "http://127.0.0.1:10001/?token=new";
+        assert!(
+            publish_local_ready(
+                app.handle(),
+                &state,
+                "fixture",
+                &new_identity,
+                "web",
+                url.into()
+            )
+            .await
+        );
+        assert!(
+            !publish_local_ready(
+                app.handle(),
+                &state,
+                "fixture",
+                &stale_identity,
+                "web",
+                "http://127.0.0.1:10002/?token=old".into()
+            )
+            .await
+        );
+        assert_eq!(
+            state.running.lock().await["fixture"].url.as_deref(),
+            Some(url)
+        );
+        assert_eq!(recall_url(&dir.0, "fixture").as_deref(), Some(url));
+        assert_eq!(*events.lock().unwrap(), [Some(url.into())]);
+    }
+
+    struct LifecycleFixture(PathBuf);
+
+    impl LifecycleFixture {
+        fn new() -> Self {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tmp")
+                .join(format!("lifecycle-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn local_version(&self) -> DshVersion {
+            let dir = self.0.join("version");
+            let bin = version_bin(&dir);
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(bin, "// fixture\n").unwrap();
+            DshVersion {
+                id: "v1".into(),
+                version: "1.0.0".into(),
+                dir,
+                host_id: crate::config::LOCAL_HOST_ID.into(),
+            }
+        }
+    }
+
+    impl Drop for LifecycleFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     const REMOTE_COOKIE: &str =
@@ -4335,6 +5790,646 @@ mod tests {
         let inst = cfg.instances[0].clone();
         let host = cfg.hosts.iter().find(|h| h.id == host_id).unwrap().clone();
         (state, inst, host)
+    }
+
+    #[tokio::test]
+    async fn a_blocked_remote_successor_probe_leaves_local_stop_available() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::stdout(
+                crate::remote::testing::tail_stdout_after_exit("", 0),
+            ))
+            .answering(FakeAnswer::Paused {
+                entered: entered.clone(),
+                release: release.clone(),
+                answer: Box::new(FakeAnswer::fail(
+                    crate::ssh::HostErrorKind::Unreachable,
+                    "fixture offline",
+                )),
+            });
+        let (state, remote, host) = remote_case(&fake, "host-blocked-successor", Some(3080));
+        state
+            .config
+            .lock()
+            .unwrap()
+            .instances
+            .push(instance("local", "local-home"));
+        let (target, data_dir) = remote_parts(&host, &state.data_dir).unwrap();
+        let run = RemoteRun::of(&host, target, data_dir, &remote.id, 4242, Some(117384720));
+        let mut entry = running_entry(&remote.home_id, "web", None);
+        entry.fixed_port = remote.port;
+        entry.remote = Some(run.clone());
+        state.running.lock().await.insert(remote.id.clone(), entry);
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let unreachable = Arc::new(Notify::new());
+        let signal = unreachable.clone();
+        app.listen(STATUS_EVENT, move |event| {
+            let status: InstanceStatus = serde_json::from_str(event.payload()).unwrap();
+            if status.state == InstanceState::Unreachable {
+                signal.notify_one();
+            }
+        });
+        app.manage(state);
+        let state = app.state::<AppState>();
+        follow_remote_instance(app.handle(), &remote.id, "web", run, 0);
+        let timeout = std::time::Duration::from_secs(1);
+        tokio::time::timeout(timeout, entered.notified())
+            .await
+            .unwrap();
+        let local_stop = tokio::time::timeout(
+            timeout,
+            stop_instance_process(app.handle(), &state, "local"),
+        )
+        .await;
+        release.notify_one();
+        local_stop.expect("本机停止不应等待远端探测返回").unwrap();
+        tokio::time::timeout(timeout, unreachable.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            timeout,
+            stop_instance_process(app.handle(), &state, "local"),
+        )
+        .await
+        .expect("远端重试等待也不应阻塞本机")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_initial_scan_drops_its_result_when_the_binding_changes() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::Paused {
+                entered: entered.clone(),
+                release: release.clone(),
+                answer: Box::new(FakeAnswer::failed(2, "没有夹具运行记录")),
+            })
+            .answering(occupied_answer_with_args(4242, "node", npm_dsh_args()))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)));
+        let (state, remote, host) = remote_case(&fake, "host-blocked-scan", Some(3080));
+        state
+            .config
+            .lock()
+            .unwrap()
+            .instances
+            .push(instance("local", "local-home"));
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let mutate = async {
+            let timeout = std::time::Duration::from_secs(1);
+            tokio::time::timeout(timeout, entered.notified())
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                timeout,
+                stop_instance_process(app.handle(), &state, "local"),
+            )
+            .await
+            .expect("远端初扫不应阻塞本机")
+            .unwrap();
+            let _lifecycle = lock_lifecycle(&state).await.unwrap();
+            state.config.lock().unwrap().instances[0].port = Some(3081);
+            release.notify_one();
+        };
+        tokio::join!(
+            settle_remote_instance(app.handle(), &state, &remote, &host),
+            mutate
+        );
+        assert!(state.running.lock().await.is_empty());
+        assert_eq!(fake.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_late_successor_probe_cannot_report_on_a_replacement_run() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fake = FakeTransport::new().answering(FakeAnswer::Paused {
+            entered: entered.clone(),
+            release: release.clone(),
+            answer: Box::new(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "fixture offline",
+            )),
+        });
+        let (state, remote, host) = remote_case(&fake, "host-replaced-during-probe", Some(3080));
+        let (target, data_dir) = remote_parts(&host, &state.data_dir).unwrap();
+        let run = RemoteRun::of(&host, target, data_dir, &remote.id, 4242, Some(117384720));
+        let mut old = running_entry(&remote.home_id, "web", None);
+        old.fixed_port = remote.port;
+        old.remote = Some(run.clone());
+        state.running.lock().await.insert(remote.id.clone(), old);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let replace = async {
+            tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+                .await
+                .unwrap();
+            let _lifecycle = lock_lifecycle(&state).await.unwrap();
+            let mut new = running_entry(&remote.home_id, "web", None);
+            new.remote = Some(RemoteRun {
+                pid: 4343,
+                started_at: Some(117384721),
+                ..run.clone()
+            });
+            state.running.lock().await.insert(remote.id.clone(), new);
+            release.notify_one();
+        };
+        let (retry, _) = tokio::join!(
+            reconcile_remote_exit(app.handle(), &state, &remote.id, &run),
+            replace
+        );
+        assert!(!retry);
+        assert!(state.host_unreachable_reason(&host.id).is_none());
+        assert_eq!(
+            state.running.lock().await[&remote.id]
+                .remote
+                .as_ref()
+                .unwrap()
+                .pid,
+            4343
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_and_removal_propagate_an_unreachable_initial_scan() {
+        let fake = FakeTransport::new();
+        for _ in 0..2 {
+            fake.answering(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "模拟连接失败",
+            ));
+        }
+        let (state, inst, host) = remote_case(&fake, "host-stop-unreachable", None);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        begin_remote_scan(&state);
+        let reason = stop_instance_process(app.handle(), &state, &inst.id)
+            .await
+            .unwrap_err();
+        assert!(reason.contains("模拟连接失败"), "{reason}");
+        let _lifecycle = lock_lifecycle(&state).await.unwrap();
+        let reason = stop_instance_for_removal(app.handle(), &state, &host.id, &inst.id)
+            .await
+            .unwrap_err();
+        assert!(reason.contains("模拟连接失败"), "{reason}");
+        assert!(current_instance(&state, &inst.id).unwrap().is_some());
+        assert_eq!(
+            list_statuses(&state).await[0].state,
+            InstanceState::Unreachable
+        );
+        assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_random_port_process_before_readiness_is_checked_by_its_recorded_start_time() {
+        let fake = FakeTransport::new()
+            .answering(record_answer(None))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)))
+            .answering(record_answer(None))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":null}"#)));
+        let (state, inst, host) = remote_case(&fake, "host-pending-ready", None);
+        assert!(matches!(
+            check_remote_instance(&state, &inst, &host).await,
+            RemoteVerdict::Running {
+                pid: 4242,
+                started_at: Some(117384720),
+                url: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            check_remote_instance(&state, &inst, &host).await,
+            RemoteVerdict::Unreachable(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_gone_remote_process_without_a_url_is_stopped() {
+        let fake = FakeTransport::new()
+            .answering(record_answer(None))
+            .answering(FakeAnswer::stdout(marked(
+                r#"{"started_at":null,"gone":true}"#,
+            )));
+        let (state, inst, host) = remote_case(&fake, "host-gone-before-ready", None);
+
+        assert_eq!(
+            check_remote_instance(&state, &inst, &host).await,
+            RemoteVerdict::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remote_log_failure_before_readiness_reports_the_verified_exit() {
+        use tauri::Listener;
+
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::RemoteCommand,
+                "fixture log unreadable",
+            ))
+            .answering(FakeAnswer::stdout(marked(
+                r#"{"started_at":null,"gone":true}"#,
+            )))
+            .answering(record_answer(None))
+            .answering(FakeAnswer::Done);
+        let (state, inst, host) = remote_case(&fake, "host-log-gone", None);
+        let run = RemoteRun::of(
+            &host,
+            crate::ssh::RemoteHost::of(&host, &state.data_dir).unwrap(),
+            PathBuf::from(REMOTE_DATA),
+            &inst.id,
+            4242,
+            Some(117384720),
+        );
+        let mut entry = running_entry(&inst.home_id, "web", None);
+        entry.remote = Some(run.clone());
+        state.running.lock().await.insert(inst.id.clone(), entry);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let exited = Arc::new(Notify::new());
+        let received = exited.clone();
+        app.listen(STATUS_EVENT, move |event| {
+            let status: InstanceStatus = serde_json::from_str(event.payload()).unwrap();
+            if status.state == InstanceState::Exited {
+                received.notify_one();
+            }
+        });
+
+        follow_remote_instance(app.handle(), &inst.id, "web", run, 0);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), exited.notified())
+            .await
+            .expect("an unreadable log must not conceal a verified exit");
+        let state = app.state::<AppState>();
+        assert!(!state.running.lock().await.contains_key(&inst.id));
+        assert!(state.host_unreachable_reason(&host.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_remote_auth_probe_error_hides_credentials_from_both_urls() {
+        let url = "http://fixture-user:fixture-password@127.0.0.1:3080/?token=fixture-token";
+        let fake = FakeTransport::new()
+            .answering(record_answer(Some(url)))
+            .answering(occupied_answer(4242, "dsh"))
+            .answering(FakeAnswer::fail(crate::ssh::HostErrorKind::Timeout, url));
+        let (state, inst, host) = remote_case(&fake, "host-auth-redaction", None);
+
+        let RemoteVerdict::Unreachable(reason) = check_remote_instance(&state, &inst, &host).await
+        else {
+            panic!("the auth probe should fail");
+        };
+        assert!(reason.contains("127.0.0.1:3080"));
+        for secret in [
+            "fixture-user",
+            "fixture-password",
+            "fixture-token",
+            "?token=",
+        ] {
+            assert!(!reason.contains(secret));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_alias_cannot_adopt_or_stop_a_process_claimed_on_disk() {
+        let fake = FakeTransport::new();
+        for _ in 0..3 {
+            fake.answering(record_answer(None))
+                .answering(occupied_answer(4242, "dsh"))
+                .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)));
+        }
+        let (state, mut inst, host) = remote_case(&fake, "host-persisted-owner", Some(3080));
+        inst.id = "alias".into();
+        state.config.lock().unwrap().instances.push(inst.clone());
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+
+        assert_eq!(
+            settle_remote_instance(app.handle(), &state, &inst, &host).await,
+            InstanceState::Stopped
+        );
+        assert!(state.running.lock().await.is_empty());
+        assert!(stop_instance_process(app.handle(), &state, &inst.id)
+            .await
+            .is_err());
+        let _lifecycle = lock_lifecycle(&state).await.unwrap();
+        assert!(
+            stop_instance_for_removal(app.handle(), &state, &host.id, &inst.id)
+                .await
+                .is_err()
+        );
+        assert_eq!(fake.calls().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn removal_refuses_an_unclaimed_local_dsh_listener() {
+        let dir = LifecycleFixture::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut inst = instance("unclaimed", "h1");
+        inst.port = Some(listener.local_addr().unwrap().port());
+        let state = AppState {
+            data_dir: dir.0.clone(),
+            ..app_state(vec![home("h1")], vec![inst.clone()])
+        };
+        assert!(looks_like_dsh(
+            &process_field(std::process::id() as i32, "comm")
+                .await
+                .unwrap(),
+            &process_field(std::process::id() as i32, "args")
+                .await
+                .unwrap(),
+        ));
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_lifecycle(&state).await.unwrap();
+
+        let error = stop_instance_for_removal(app.handle(), &state, &inst.host_id, &inst.id)
+            .await
+            .unwrap_err();
+        assert!(error.contains("无法确认"), "{error}");
+        assert!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_confirms_a_recorded_process_even_before_it_prints_a_random_port() {
+        let fake = FakeTransport::new()
+            .answering(record_answer(None))
+            .answering(FakeAnswer::stdout(marked(
+                r#"{"outcome":"stopped","started_at":117384720}"#,
+            )))
+            .answering(record_answer(None))
+            .answering(FakeAnswer::Done);
+        let (state, inst, host) = remote_case(&fake, "host-stop-before-ready", None);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_lifecycle(&state).await.unwrap();
+        stop_instance_for_removal(app.handle(), &state, &host.id, &inst.id)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&fake.calls()[1], FakeCall::Run(script) if script.contains("dsh_started=117384720"))
+        );
+        assert!(list_statuses(&state).await.is_empty());
+        assert_eq!(
+            state.host_status(&host.id).unwrap().state,
+            crate::config::HostState::Reachable
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remote_start_finishes_its_starting_status_after_preflight_errors() {
+        use tauri::Listener;
+
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::failed(2, "无运行记录"))
+            .answering(occupied_answer(731, "fixture"))
+            .answering(FakeAnswer::fail(
+                crate::ssh::HostErrorKind::Unreachable,
+                "模拟连接失败",
+            ));
+        let (mut state, _, _) = remote_case(&fake, "host-start-fail", Some(3080));
+        state.config.get_mut().unwrap().instances[0].id = format!("test-{}", uuid::Uuid::new_v4());
+        let id = state.config.get_mut().unwrap().instances[0].id.clone();
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = events.clone();
+        app.listen(STATUS_EVENT, move |event| {
+            let status: InstanceStatus = serde_json::from_str(event.payload()).unwrap();
+            captured.lock().unwrap().push(status.state);
+        });
+        assert!(start_instance_process(app.handle(), &state, &id, "web")
+            .await
+            .is_err());
+        assert!(start_instance_process(app.handle(), &state, &id, "web")
+            .await
+            .is_err());
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                InstanceState::Starting,
+                InstanceState::Stopped,
+                InstanceState::Starting,
+                InstanceState::Unreachable,
+            ]
+        );
+        assert!(state.running.lock().await.is_empty());
+        assert!(state.lifecycle.gate.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn remote_stop_checks_the_original_target_for_replacements() {
+        let stop = || FakeAnswer::stdout(marked(r#"{"outcome":"stopped","started_at":117384720}"#));
+        let no_record = || FakeAnswer::failed(2, "无运行记录");
+        let fake = FakeTransport::new()
+            .answering(no_record())
+            .answering(stop())
+            .answering(occupied_answer_with_args(4343, "node", npm_dsh_args()))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384721}"#)))
+            .answering(no_record())
+            .answering(stop())
+            .answering(FakeAnswer::stdout(marked(
+                r#"{"occupied":false,"pid":null,"command":"","args":""}"#,
+            )))
+            .answering(no_record());
+        let (state, inst, host) = remote_case(&fake, "host-stop-target", Some(3080));
+        let mut entry = running_entry(&inst.home_id, "web", None);
+        entry.fixed_port = Some(3080);
+        let original = crate::ssh::RemoteHost {
+            id: host.id.clone(),
+            target: "fixture-original".into(),
+            socket: PathBuf::from("/fixture/original"),
+        };
+        entry.remote = Some(RemoteRun::of(
+            &host,
+            original.clone(),
+            PathBuf::from(REMOTE_DATA),
+            &inst.id,
+            4242,
+            Some(117384720),
+        ));
+        state.running.lock().await.insert(inst.id.clone(), entry);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        stop_instance_process(app.handle(), &state, &inst.id)
+            .await
+            .unwrap();
+        assert_ne!(host.ssh_target, original.target);
+        assert_eq!(fake.run_targets(), vec![original.target; 8]);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_listener_with_no_pid_does_not_mark_the_host_unreachable() {
+        let fake = FakeTransport::new()
+            .answering(record_answer(None))
+            .answering(FakeAnswer::stdout(marked(r#"{"outcome":"stopped"}"#)))
+            .answering(FakeAnswer::stdout(marked(
+                r#"{"occupied":true,"pid":null,"command":"","args":""}"#,
+            )));
+        let (state, inst, host) = remote_case(&fake, "host-stop-hidden-pid", Some(3080));
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_lifecycle(&state).await.unwrap();
+
+        let error = stop_instance_for_removal(app.handle(), &state, &host.id, &inst.id)
+            .await
+            .unwrap_err();
+        assert!(error.contains("有监听进程，无法核对"), "{error}");
+        assert_eq!(fake.calls().len(), 3);
+        assert_eq!(
+            state.host_status(&host.id).unwrap().state,
+            crate::config::HostState::Reachable
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_an_unclaimed_alias_never_signals_the_instances_current_owner() {
+        let fake = FakeTransport::new()
+            .answering(FakeAnswer::failed(2, "无运行记录"))
+            .answering(occupied_answer_with_args(4242, "node", npm_dsh_args()))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)));
+        let (state, inst, host) = remote_case(&fake, "host-stop-owner", Some(3080));
+        let mut owner = running_entry(&inst.home_id, "web", None);
+        owner.remote = Some(RemoteRun::of(
+            &host,
+            crate::ssh::RemoteHost::of(&host, &state.data_dir).unwrap(),
+            PathBuf::from(REMOTE_DATA),
+            "owner",
+            4242,
+            Some(117384720),
+        ));
+        state.running.lock().await.insert("owner".into(), owner);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let error = stop_instance_process(app.handle(), &state, &inst.id)
+            .await
+            .unwrap_err();
+        assert!(error.contains("另一个实例"), "{error}");
+        assert_eq!(fake.calls().len(), 3);
+        assert!(state.running.lock().await.contains_key("owner"));
+        assert!(state.host_unreachable_reason(&host.id).is_none());
+    }
+
+    #[test]
+    fn remote_process_ownership_is_unique_for_the_same_target_and_start_time() {
+        let mut running = std::collections::HashMap::new();
+        let entry_for = |run| {
+            let mut entry = running_entry("h1", "web", None);
+            entry.remote = Some(run);
+            entry
+        };
+        let run = remote_run();
+        assert!(install_remote_entry(
+            &mut running,
+            "first",
+            entry_for(run.clone()),
+            None
+        ));
+        let mut alias = run.clone();
+        alias.host_id = "alias".into();
+        alias.host.id = "alias".into();
+        assert!(!install_remote_entry(
+            &mut running,
+            "second",
+            entry_for(alias),
+            None
+        ));
+
+        let mut reused = run.clone();
+        reused.started_at = Some(run.started_at.unwrap() + 1);
+        assert!(install_remote_entry(
+            &mut running,
+            "reused-pid",
+            entry_for(reused),
+            None
+        ));
+        let mut other = run;
+        other.host.target = "fixture-other".into();
+        assert!(install_remote_entry(
+            &mut running,
+            "other-machine",
+            entry_for(other),
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_restart_cannot_stop_a_replacement_owned_by_another_instance() {
+        let fake = FakeTransport::new()
+            .answering(occupied_answer_with_args(4343, "node", npm_dsh_args()))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384721}"#)));
+        let state = transport_state(&fake);
+        let run = remote_run();
+        let mut entry = running_entry("h1", "web", None);
+        entry.remote = Some(RemoteRun {
+            pid: 4343,
+            started_at: Some(117384721),
+            ..run.clone()
+        });
+        state.running.lock().await.insert("other".into(), entry);
+
+        assert!(stop_remote_replacements(&state, "first", &run, Some(3080))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_remote_replacement_claimed_only_on_disk_is_never_signalled() {
+        let fake = FakeTransport::new()
+            .answering(occupied_answer_with_args(4242, "node", npm_dsh_args()))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)))
+            .answering(record_answer(None));
+        let state = transport_state(&fake);
+        let run = RemoteRun {
+            pid: 4100,
+            ..remote_run()
+        };
+
+        assert!(stop_remote_replacements(&state, "first", &run, Some(3080))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(fake.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_local_adoption_with_a_reused_pid_never_signals_the_new_process() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let actual = local_start_time(pid).unwrap();
+        let state = app_state(Vec::new(), Vec::new());
+        state
+            .lifecycle
+            .local_adoptions
+            .lock()
+            .unwrap()
+            .insert("old".into(), actual - 1);
+
+        assert_eq!(signal_local_adoption(&state, "old", pid).unwrap(), None);
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
     }
 
     #[tokio::test]
@@ -4458,6 +6553,7 @@ mod tests {
             )))
             .answering(occupied_answer_with_args(4343, "node", npm_dsh_args()))
             .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384999}"#)))
+            .answering(FakeAnswer::failed(2, "无运行记录"))
             .answering(FakeAnswer::stdout(marked(&format!(
                 r#"{{"path":"/tmp/dsh-market-restart.out.log","data":"{}"}}"#,
                 base64_of(&printed)
@@ -4662,6 +6758,9 @@ mod tests {
         state.running.lock().await.insert(
             "i-remote".to_string(),
             RunningInstance {
+                home_id: "h1".into(),
+                local_pid: None,
+                fixed_port: None,
                 kill: Arc::new(Notify::new()),
                 profile: "web".into(),
                 url: Some(READY_URL.into()),
@@ -4694,7 +6793,7 @@ mod tests {
         let state = app_state(vec![home("h1")], vec![instance("i1", "h1")]);
         state.running.lock().await.insert(
             "i1".to_string(),
-            running_entry("web", Some("http://127.0.0.1:3088/?token=abc")),
+            running_entry("h1", "web", Some("http://127.0.0.1:3088/?token=abc")),
         );
         let statuses = list_statuses(&state).await;
         assert_eq!(statuses.len(), 1);
@@ -4725,8 +6824,11 @@ mod tests {
         }
     }
 
-    fn running_entry(profile: &str, url: Option<&str>) -> RunningInstance {
+    fn running_entry(home_id: &str, profile: &str, url: Option<&str>) -> RunningInstance {
         RunningInstance {
+            home_id: home_id.into(),
+            local_pid: None,
+            fixed_port: None,
             kill: Arc::new(Notify::new()),
             profile: profile.to_string(),
             url: url.map(str::to_string),
@@ -4767,28 +6869,36 @@ mod tests {
         let spawned = RunningEntry {
             id: "i1".to_string(),
             url: Some("http://127.0.0.1:1/?token=a".to_string()),
+            remote_url: None,
             adopted: false,
+            identity: Arc::default(),
         };
         assert!(manageable_url(&spawned).is_some());
 
         let adopted_with_token = RunningEntry {
             id: "i1".to_string(),
             url: Some("http://127.0.0.1:1/?token=a".to_string()),
+            remote_url: None,
             adopted: true,
+            identity: Arc::default(),
         };
         assert!(manageable_url(&adopted_with_token).is_some());
 
         let adopted_bare = RunningEntry {
             id: "i1".to_string(),
             url: Some("http://127.0.0.1:1".to_string()),
+            remote_url: None,
             adopted: true,
+            identity: Arc::default(),
         };
         assert!(manageable_url(&adopted_bare).is_none());
 
         let unknown = RunningEntry {
             id: "i2".to_string(),
             url: None,
+            remote_url: None,
             adopted: false,
+            identity: Arc::default(),
         };
         assert!(manageable_url(&unknown).is_none());
     }
@@ -4807,15 +6917,15 @@ mod tests {
             let mut running = state.running.lock().await;
             running.insert(
                 "i1".to_string(),
-                running_entry("bot", Some("http://127.0.0.1:1/?token=a")),
+                running_entry("h1", "bot", Some("http://127.0.0.1:1/?token=a")),
             );
             running.insert(
                 "i2".to_string(),
-                running_entry("web", Some("http://127.0.0.1:2/?token=b")),
+                running_entry("h1", "web", Some("http://127.0.0.1:2/?token=b")),
             );
             running.insert(
                 "i3".to_string(),
-                running_entry("web", Some("http://127.0.0.1:3/?token=c")),
+                running_entry("h2", "web", Some("http://127.0.0.1:3/?token=c")),
             );
         }
 
@@ -4842,6 +6952,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_lookup_refuses_a_running_profile_from_the_previous_home() {
+        let state = app_state(vec![home("h1"), home("h2")], vec![instance("i1", "h2")]);
+        let entry = running_entry("h1", "web", Some("http://127.0.0.1:1/?token=fixture"));
+        state.running.lock().await.insert("i1".into(), entry);
+        assert!(running_for_profile(&state, "h2", "web", Some("i1"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ensure_profile_not_running(&state, "h1", "web")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_running_profile_guard_checks_local_directory_spelling() {
+        let dir = LifecycleFixture::new();
+        let registered = crate::config::DshHome {
+            path: dir.0.clone(),
+            ..home("h1")
+        };
+        let active = dir.0.join("profiles").join("Web");
+        std::fs::create_dir_all(&active).unwrap();
+        let state = app_state(vec![registered], vec![instance("i1", "h1")]);
+        state
+            .running
+            .lock()
+            .await
+            .insert("i1".into(), running_entry("h1", "Web", None));
+        assert!(ensure_profile_not_running(&state, "h1", "Web")
+            .await
+            .is_err());
+        let variant = dir.0.join("profiles").join("WEB");
+        assert_eq!(
+            ensure_profile_not_running(&state, "h1", "WEB")
+                .await
+                .is_err(),
+            cfg!(target_os = "macos") && variant.is_dir()
+        );
+    }
+
+    #[tokio::test]
     async fn running_for_profile_prefers_the_instance_the_user_came_from() {
         let state = app_state(
             vec![home("h1"), home("h2")],
@@ -4855,15 +7006,15 @@ mod tests {
             let mut running = state.running.lock().await;
             running.insert(
                 "i1".to_string(),
-                running_entry("web", Some("http://127.0.0.1:1/?token=a")),
+                running_entry("h1", "web", Some("http://127.0.0.1:1/?token=a")),
             );
             running.insert(
                 "i2".to_string(),
-                running_entry("web", Some("http://127.0.0.1:2/?token=b")),
+                running_entry("h1", "web", Some("http://127.0.0.1:2/?token=b")),
             );
             running.insert(
                 "i9".to_string(),
-                running_entry("web", Some("http://127.0.0.1:3/?token=c")),
+                running_entry("h2", "web", Some("http://127.0.0.1:3/?token=c")),
             );
         }
 
@@ -4899,7 +7050,7 @@ mod tests {
             let mut running = state.running.lock().await;
             running.insert(
                 "i1".to_string(),
-                running_entry("web", Some("http://127.0.0.1:3089")),
+                running_entry("h1", "web", Some("http://127.0.0.1:3089")),
             );
             if let Some(entry) = running.get_mut("i1") {
                 entry.adopted = Some(Adopted {

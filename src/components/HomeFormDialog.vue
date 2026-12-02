@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
 import { useAction } from '@/composables/useAction'
@@ -19,6 +19,7 @@ const emit = defineEmits<{
 
 const store = useLauncherStore()
 
+const fieldId = useId()
 const name = ref('')
 const path = ref('')
 
@@ -80,8 +81,9 @@ function close() {
     @update:visible="(v) => emit('update:visible', v)"
   >
     <div class="field">
-      <label class="field-label">名称</label>
+      <label :for="fieldId + '-name'" class="field-label">名称</label>
       <input
+        :id="fieldId + '-name'"
         v-model="name"
         class="input"
         placeholder="例如：默认数据目录"
@@ -90,9 +92,10 @@ function close() {
     </div>
 
     <div class="field">
-      <label class="field-label">目录路径</label>
+      <label :for="fieldId + '-path'" class="field-label">目录路径</label>
       <div class="path-row">
         <input
+          :id="fieldId + '-path'"
           v-model="path"
           class="input input--mono"
           :placeholder="
