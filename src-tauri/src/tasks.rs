@@ -1579,22 +1579,28 @@ async fn follow_remote_log<R: tauri::Runtime>(
     what: &str,
 ) -> Result<(RemoteCommandOutcome, Vec<String>), RemoteStepFailure> {
     let mut offset = 0u64;
-    let mut pending = String::new();
-    let mut status = None;
+    let mut pending = Vec::new();
+    let mut discarding = false;
     let mut output: Vec<String> = Vec::new();
     let mut timeouts: u32 = 0;
+    let mut draining_after_exit = false;
     loop {
-        let chunk = match crate::remote::tail(
+        let wait_secs = if draining_after_exit {
+            0
+        } else {
+            REMOTE_TAIL_WAIT_SECS
+        };
+        let page = match crate::remote::read_install_log_page(
             &**transport,
             &run.host,
             log_path,
             offset,
             run.pid,
-            REMOTE_TAIL_WAIT_SECS,
+            wait_secs,
         )
         .await
         {
-            Ok(chunk) => chunk,
+            Ok(page) => page,
             Err(e) => {
                 if e.kind == crate::ssh::HostErrorKind::Timeout && timeouts < MAX_FOLLOW_TIMEOUTS {
                     timeouts += 1;
@@ -1613,36 +1619,35 @@ async fn follow_remote_log<R: tauri::Runtime>(
                 )));
             }
         };
-        offset = chunk.offset;
-        pending.push_str(&chunk.text);
-        status = status.or(drain_log_lines(app, state, task_id, &mut pending, &mut output).await);
+        offset = page.offset;
+        let last_page = draining_after_exit && page.bytes.len() < crate::remote::MAX_TAIL_BYTES;
+        pending.extend_from_slice(&page.bytes);
+        if last_page && !pending.ends_with(b"\n") {
+            pending.push(b'\n');
+        }
 
-        if let Some(code) = status {
+        if let Some(code) = drain_log_lines(
+            app,
+            state,
+            task_id,
+            &mut pending,
+            &mut discarding,
+            &mut output,
+        )
+        .await
+        {
             return Ok((RemoteCommandOutcome::Exited(code), output));
         }
-        if !chunk.alive {
-            let last = crate::remote::tail(&**transport, &run.host, log_path, offset, run.pid, 0)
-                .await
-                .map_err(|e| {
-                    RemoteStepFailure::unconfirmed(format!(
-                        "{what} 读取远端日志失败：{e}。读不到日志不等于命令失败：那台机器上它可能还在跑。"
-                    ))
-                })?;
-            pending.push_str(&last.text);
-            let status =
-                status.or(drain_log_lines(app, state, task_id, &mut pending, &mut output).await);
-            return Ok((
-                match status {
-                    Some(code) => RemoteCommandOutcome::Exited(code),
-                    None => RemoteCommandOutcome::Killed,
-                },
-                output,
-            ));
+        if last_page {
+            return Ok((RemoteCommandOutcome::Killed, output));
         }
+        draining_after_exit |= !page.alive;
         if !task_is_running(state, task_id).await {
-            stop_run_on_cancel(state, task_id, run)
-                .await
-                .map_err(RemoteStepFailure::unconfirmed)?;
+            if !draining_after_exit {
+                stop_run_on_cancel(state, task_id, run)
+                    .await
+                    .map_err(RemoteStepFailure::unconfirmed)?;
+            }
             return Ok((RemoteCommandOutcome::Cancelled, output));
         }
     }
@@ -1659,34 +1664,68 @@ async fn drain_log_lines<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &State<'_, AppState>,
     task_id: &str,
-    pending: &mut String,
+    pending: &mut Vec<u8>,
+    discarding: &mut bool,
     output: &mut Vec<String>,
 ) -> Option<i32> {
     let mut status = None;
-    let mut lines = Vec::new();
-    let cut = crate::remote::take_log_lines(pending, &mut lines);
-    for line in lines {
-        if let Some(code) = crate::remote::exit_status_of(&line) {
+    let mut consumed = 0;
+    for span in pending.split_inclusive(|byte| *byte == b'\n') {
+        let whole = span.strip_suffix(b"\n");
+        if *discarding {
+            *discarding = whole.is_none();
+            consumed += span.len();
+            continue;
+        }
+
+        let bytes = whole.unwrap_or(span);
+        let cut = bytes.len() > crate::remote::MAX_LOG_LINE_BYTES;
+        if whole.is_none() && !cut {
+            break;
+        }
+        consumed += span.len();
+
+        let line = if cut {
+            cut_line_prefix(bytes)
+        } else {
+            String::from_utf8_lossy(bytes)
+                .trim_end_matches('\r')
+                .to_string()
+        };
+        let marker = if cut {
+            None
+        } else {
+            crate::remote::exit_status_of(&line)
+        };
+        if let Some(code) = marker {
             status = Some(code);
         } else if !line.trim().is_empty() {
             push_task_log(app, state, task_id, &line).await;
-            push_capped(output, line);
+            collect_command_line(output, line);
+        }
+        if cut {
+            *discarding = whole.is_none();
+            let note = format!(
+                "输出有一行超过 {} 字节，已截断",
+                crate::remote::MAX_LOG_LINE_BYTES
+            );
+            push_task_log(app, state, task_id, &note).await;
+            collect_command_line(output, note);
         }
     }
-    if cut {
-        let note = format!(
-            "输出有一行超过 {} 字节，已截断",
-            crate::remote::MAX_LOG_LINE_BYTES
-        );
-        push_task_log(app, state, task_id, &note).await;
-        push_capped(output, note);
-    }
+    pending.drain(..consumed);
     status
 }
 
-fn push_capped(lines: &mut Vec<String>, line: String) {
+fn collect_command_line(lines: &mut Vec<String>, line: String) {
     if lines.len() >= MAX_LOG_LINES {
-        lines.remove(0);
+        let first = exit_evidence(&lines[0]);
+        let discard = if first > ExitEvidence::None && first > exit_evidence(&lines[1]) {
+            1
+        } else {
+            0
+        };
+        lines.remove(discard);
     }
     lines.push(line);
 }
@@ -1831,22 +1870,41 @@ pub(crate) fn inside(root: &Path, path: &Path) -> bool {
     !root.is_empty() && path.starts_with(&format!("{root}/"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RemoteInstallFailure {
+static MEMORY_ERROR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)^(?:(?:Error:\s+)?(?:(?:ERR_PNPM_ENOMEM|\[ERR_PNPM_ENOMEM\])(?:\s|$)|ENOMEM(?::\s|$)|",
+        r"spawn\s+.+\s+ENOMEM(?::\s|$)|",
+        r"(?:out of memory|cannot allocate memory|memory allocation(?: of [0-9]+ bytes)? failed)[.!]?$)|",
+        r#"(?:code[:=]|npm (?:ERR!|error) code)\s+['\"]?ENOMEM(?:['\"]?[\s,}]|$)|"#,
+        r"FATAL ERROR:\s+(?:(?:Reached heap limit|Ineffective mark-compacts near heap limit) )?",
+        r"(?:Allocation failed - )?(?:JavaScript heap|process) out of memory\b|",
+        r"(?:kernel:\s+|\[[0-9. ]+\]\s+)?(?:oom-kill:constraint=|(?:Memory cgroup )?Out of memory: Killed process [0-9]+|",
+        r"[A-Za-z0-9_./-]+ invoked oom-killer:)|",
+        r"(?:[^:]+: )?(?:fork: |virtual memory exhausted: )?Cannot allocate memory$|",
+        r"what\(\):\s+std::bad_alloc\b)",
+    ))
+        .expect("valid memory error pattern")
+});
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ExitEvidence {
+    None,
+    Killed,
     OutOfMemory,
-    Network,
-    BuildScript,
-    Other,
 }
 
-const OUT_OF_MEMORY_WORDS: [&str; 6] = [
-    "out of memory",
-    "cannot allocate memory",
-    "enomem",
-    "oom-kill",
-    "allocation failed",
-    "killed",
-];
+fn exit_evidence(line: &str) -> ExitEvidence {
+    let line = line.trim();
+    if line.eq_ignore_ascii_case("killed") {
+        ExitEvidence::Killed
+    } else if MEMORY_ERROR.is_match(line)
+        && MEMORY_ERROR.is_match(&crate::applog::redact_urls(line))
+    {
+        ExitEvidence::OutOfMemory
+    } else {
+        ExitEvidence::None
+    }
+}
 
 const NETWORK_WORDS: [&str; 12] = [
     "enotfound",
@@ -1863,89 +1921,88 @@ const NETWORK_WORDS: [&str; 12] = [
     "socket hang up",
 ];
 
-const BUILD_SCRIPT_WORDS: [&str; 3] = ["postinstall", "preinstall", "exited with exit status"];
+fn registry_error(line: &str) -> bool {
+    NETWORK_WORDS.iter().any(|word| line.contains(word))
+}
 
-pub(crate) fn classify_remote_install_failure(
-    log: &str,
-    exit_code: Option<i32>,
-) -> RemoteInstallFailure {
-    let said = log.to_lowercase();
-    if OUT_OF_MEMORY_WORDS.iter().any(|word| said.contains(word)) {
-        return RemoteInstallFailure::OutOfMemory;
+fn build_script_error(line: &str) -> bool {
+    line.contains("exited with exit status")
+        || ((line.contains("postinstall") || line.contains("preinstall"))
+            && (line.contains("failed") || line.contains("error")))
+}
+
+fn out_of_memory_reason(lines: &[String]) -> Option<String> {
+    let line = lines
+        .iter()
+        .rev()
+        .find(|line| exit_evidence(line) == ExitEvidence::OutOfMemory)?;
+    let line = crate::applog::redact_urls(line.trim());
+    let found = MEMORY_ERROR.find(&line)?;
+    let evidence = if line[..found.end()].chars().count() <= 160 {
+        shorten_line(&line)
+    } else {
+        let matched = &line[..found.end()];
+        let start = matched
+            .char_indices()
+            .rev()
+            .nth(159)
+            .map_or(0, |(index, _)| index);
+        format!("…{}", shorten_line(&line[start..]))
+    };
+    Some(format!("内存不够（{evidence}）"))
+}
+
+fn unexplained_exit(lines: &[String], exit_code: Option<i32>) -> Option<String> {
+    if let Some(line) = lines
+        .iter()
+        .rev()
+        .find(|s| s.trim().eq_ignore_ascii_case("killed"))
+    {
+        return Some(format!("进程已退出，原因待确认（{}）", line.trim()));
     }
-    if NETWORK_WORDS.iter().any(|word| said.contains(word)) {
-        return RemoteInstallFailure::Network;
-    }
-    if BUILD_SCRIPT_WORDS.iter().any(|word| said.contains(word)) {
-        return RemoteInstallFailure::BuildScript;
-    }
-    match exit_code {
-        Some(137) | Some(134) | Some(139) => RemoteInstallFailure::OutOfMemory,
-        _ => RemoteInstallFailure::Other,
-    }
+    matches!(exit_code, None | Some(134 | 137 | 139)).then(|| "进程已退出，原因待确认".to_string())
 }
 
 fn remote_install_failure(logs: &[String], exit_code: Option<i32>, log_path: &str) -> String {
-    let log = logs.join("\n");
-    let class = classify_remote_install_failure(&log, exit_code);
-    let cited = match class {
-        RemoteInstallFailure::OutOfMemory => failure_evidence(&log, &OUT_OF_MEMORY_WORDS),
-        RemoteInstallFailure::Network => failure_evidence(&log, &NETWORK_WORDS),
-        RemoteInstallFailure::BuildScript => failure_evidence(&log, &BUILD_SCRIPT_WORDS),
-        RemoteInstallFailure::Other => None,
-    };
-    let where_to_look = format!("完整日志在那台机器的 {log_path}");
-    match class {
-        RemoteInstallFailure::OutOfMemory => format!(
-            "pnpm install 失败：那台机器的内存不够（{}）。给它加一块 swap、关掉别的吃内存的进程，\
-             或换一台内存更大的机器；{where_to_look}",
-            cited.unwrap_or_else(|| "安装进程被系统杀掉了".to_string())
-        ),
-        RemoteInstallFailure::Network => format!(
-            "pnpm install 失败：那台机器连不上 registry（{}）。确认它能访问 npm：在那台机器上跑一次 \
-             npm ping，或者在主机记录里填一个它连得上的 registry；{where_to_look}",
-            cited.unwrap_or_else(|| "网络请求失败".to_string())
-        ),
-        RemoteInstallFailure::BuildScript => format!(
-            concat!(
-                "pnpm install 失败：依赖的构建脚本执行失败（{}）。这通常是那台机器上找不到 node，",
-                "或缺少编译工具链；{}"
-            ),
-            cited.unwrap_or_else(|| "构建脚本退出码非零".to_string()),
-            where_to_look
-        ),
-        RemoteInstallFailure::Other => {
-            let tail = last_meaningful_lines(&log, 3);
-            if tail.is_empty() {
-                format!("pnpm install 退出码 {}，那台机器没有输出任何日志；{where_to_look}", exit_code.unwrap_or(-1))
-            } else {
-                format!("pnpm install 失败：{tail}｜{where_to_look}")
-            }
-        }
+    let where_to_look = format!("远程主机日志：{log_path}");
+    let status = exit_code.map_or_else(
+        || "未收到退出码".to_string(),
+        |code| format!("退出码 {code}"),
+    );
+    if let Some(reason) = out_of_memory_reason(logs) {
+        return format!(
+            "安装失败：{reason}，{status}。请检查远程主机的可用内存和 swap。{where_to_look}"
+        );
     }
+    if let Some(cited) = failure_evidence(logs, registry_error) {
+        return format!("pnpm install 失败：远程主机连不上 registry（{cited}），{status}。请在远程主机上运行 npm ping，或在主机记录里填写可访问的 registry。{where_to_look}");
+    }
+    if let Some(cited) = failure_evidence(logs, build_script_error) {
+        return format!("pnpm install 失败：依赖的构建脚本执行失败（{cited}），{status}。请检查远程主机的 node 和编译工具链。{where_to_look}");
+    }
+    if let Some(reason) = unexplained_exit(logs, exit_code) {
+        return format!("安装失败：{reason}，{status}。{where_to_look}");
+    }
+    let tail = last_meaningful_lines(logs, 3);
+    format!("pnpm install 失败（{status}）{tail}。{where_to_look}")
 }
 
-fn failure_evidence(log: &str, words: &[&str]) -> Option<String> {
-    log.lines()
+fn failure_evidence(lines: &[String], matches: impl Fn(&str) -> bool) -> Option<String> {
+    lines
+        .iter()
         .rev()
-        .map(str::trim)
-        .find(|line| {
-            !line.is_empty() && {
-                let said = line.to_lowercase();
-                words.iter().any(|word| said.contains(word))
-            }
-        })
-        .map(shorten_line)
+        .find(|line| matches(&line.to_ascii_lowercase()))
+        .map(|line| shorten_line(&crate::applog::redact_urls(line.trim())))
 }
 
-fn last_meaningful_lines(log: &str, count: usize) -> String {
+fn last_meaningful_lines(log: &[String], count: usize) -> String {
     let mut lines: Vec<String> = log
-        .lines()
-        .map(str::trim)
+        .iter()
+        .map(|line| line.trim())
         .filter(|line| !line.is_empty())
         .rev()
         .take(count)
-        .map(shorten_line)
+        .map(|line| shorten_line(&crate::applog::redact_urls(line)))
         .collect();
     lines.reverse();
     lines.join(" | ")
@@ -2379,7 +2436,7 @@ async fn stream_pipe<R: tauri::Runtime, P: tokio::io::AsyncRead + Unpin>(
             let cut = cut_line_prefix(&pending);
             pending.clear();
             if let Some(line) = record_stream_line(&app, &state, &task_id, cut).await {
-                push_capped(&mut *collected.lock().await, line);
+                collect_command_line(&mut *collected.lock().await, line);
             }
             if let Some(line) = record_stream_line(
                 &app,
@@ -2392,7 +2449,7 @@ async fn stream_pipe<R: tauri::Runtime, P: tokio::io::AsyncRead + Unpin>(
             )
             .await
             {
-                push_capped(&mut *collected.lock().await, line);
+                collect_command_line(&mut *collected.lock().await, line);
             }
             discarding = !whole_line;
             continue;
@@ -2401,7 +2458,7 @@ async fn stream_pipe<R: tauri::Runtime, P: tokio::io::AsyncRead + Unpin>(
             if !discarding {
                 let line = String::from_utf8_lossy(&pending).to_string();
                 if let Some(line) = record_stream_line(&app, &state, &task_id, line).await {
-                    push_capped(&mut *collected.lock().await, line);
+                    collect_command_line(&mut *collected.lock().await, line);
                 }
             }
             pending.clear();
@@ -2411,12 +2468,15 @@ async fn stream_pipe<R: tauri::Runtime, P: tokio::io::AsyncRead + Unpin>(
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending).to_string();
         if let Some(line) = record_stream_line(&app, &state, &task_id, line).await {
-            push_capped(&mut *collected.lock().await, line);
+            collect_command_line(&mut *collected.lock().await, line);
         }
     }
 }
 
 fn cut_line_prefix(pending: &[u8]) -> String {
+    if pending.windows(3).any(|part| part == b"://") {
+        return "[含 URL 的超长行已省略]".to_string();
+    }
     let mut end = crate::remote::CUT_LINE_PREFIX_BYTES.min(pending.len());
     while end > 0 && std::str::from_utf8(&pending[..end]).is_err() {
         end -= 1;
@@ -2491,6 +2551,78 @@ fn emit_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, id: &str, line: &str) 
     );
 }
 
+async fn local_install_failure(
+    data_dir: &Path,
+    task_id: &str,
+    what: &str,
+    status: std::process::ExitStatus,
+    output: &[String],
+) -> Option<String> {
+    let exit_code = status.code();
+    #[cfg(unix)]
+    let exit_code = {
+        use std::os::unix::process::ExitStatusExt;
+        exit_code.or_else(|| status.signal().map(|signal| 128 + signal))
+    };
+    let reason = if let Some(oom) = out_of_memory_reason(output) {
+        oom
+    } else {
+        let unknown = unexplained_exit(output, exit_code)?;
+        if let Some(detail) = failure_evidence(output, |line| {
+            registry_error(line) || build_script_error(line)
+        }) {
+            detail
+        } else if let Some(detail) = failure_evidence(output, |line| {
+            line.contains("error") || line.contains("failed")
+        }) {
+            format!("{unknown}。{detail}")
+        } else {
+            unknown
+        }
+    };
+    let failure = format!("{what} 失败（{status}）：{reason}");
+    Some(save_install_diagnostic(data_dir, task_id, &failure, output).await)
+}
+
+async fn save_install_diagnostic(
+    data_dir: &Path,
+    task_id: &str,
+    failure: &str,
+    output: &[String],
+) -> String {
+    use tokio::io::AsyncWriteExt;
+
+    crate::log_warn!("安装任务 {task_id}：{failure}");
+
+    let log_dir = data_dir.join("logs");
+    let path = log_dir.join(format!("install-{task_id}.log"));
+    let saved = async {
+        tokio::fs::create_dir_all(&log_dir).await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = tokio::io::BufWriter::new(options.open(&path).await?);
+        file.write_all(failure.as_bytes()).await?;
+        for line in output {
+            file.write_all(b"\n").await?;
+            file.write_all(crate::applog::redact_urls(line).as_bytes())
+                .await?;
+        }
+        file.write_all(b"\n\n").await?;
+        file.flush().await
+    }
+    .await;
+
+    match saved {
+        Ok(()) => format!("{failure}。本机日志：{}", path.display()),
+        Err(error) => format!(
+            "{failure}。无法写入本机安装日志（{}）：{error}。请查看任务日志。",
+            path.display()
+        ),
+    }
+}
+
 pub(crate) async fn run_streamed_command<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &State<'_, AppState>,
@@ -2529,21 +2661,32 @@ async fn run_streamed_command_collecting<R: tauri::Runtime>(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let (shared_child, stdout, stderr) = {
+    let (shared_child, stdout, stderr, local_install) = {
         let mut tasks = state.tasks.lock().await;
         let task = tasks
             .get_mut(task_id)
             .filter(|task| task.state == TaskState::Running)
             .ok_or_else(|| "任务已取消".to_string())?;
-        let mut child = cmd
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("{what} 启动失败: {e}（请确认已安装 Node.js 与 pnpm）"))?;
+        let local_install =
+            task.holds_install_slot() && task.host_id == crate::config::LOCAL_HOST_ID;
+        let mut child = match cmd.kill_on_drop(true).spawn() {
+            Ok(child) => child,
+            Err(error) if local_install && error.kind() == std::io::ErrorKind::OutOfMemory => {
+                drop(tasks);
+                let failure = format!("{what} 启动失败：内存不够（{error}）");
+                return Err(save_install_diagnostic(&state.data_dir, task_id, &failure, &[]).await);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{what} 启动失败: {error}（请确认已安装 Node.js 与 pnpm）"
+                ))
+            }
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let shared_child = Arc::new(Mutex::new(Some(child)));
         task.child = Some(shared_child.clone());
-        (shared_child, stdout, stderr)
+        (shared_child, stdout, stderr, local_install)
     };
 
     let collected: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2623,6 +2766,16 @@ async fn run_streamed_command_collecting<R: tauri::Runtime>(
     output.extend(collected.lock().await.iter().cloned());
 
     if !status.success() {
+        if local_install {
+            if !task_is_running(state, task_id).await {
+                return Err("任务已取消".to_string());
+            }
+            if let Some(failure) =
+                local_install_failure(&state.data_dir, task_id, what, status, output).await
+            {
+                return Err(failure);
+            }
+        }
         let logs = &*output;
         let is_error_line = |l: &str| {
             let s = l.to_lowercase();
@@ -3029,6 +3182,87 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
         );
     }
 
+    #[tokio::test]
+    async fn a_remote_log_line_truncated_across_pages_does_not_report_oom_from_its_suffix() {
+        let page = "x".repeat(crate::remote::MAX_TAIL_BYTES);
+        let tail = "Out of memory\n最后一行\n<<<DSH-EXIT>>>137<<<DSH-END>>>";
+        let fake = FakeTransport::new();
+        for text in [page.as_str(), page.as_str(), tail] {
+            fake.answering(FakeAnswer::stdout(
+                crate::remote::testing::tail_stdout_after_exit(text, 0),
+            ));
+        }
+        let app = install_app(state_with(fake.clone()));
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let run = RemoteRun {
+            host: remote_target(),
+            pid: 4242,
+        };
+
+        let (outcome, output) = follow_remote_log(
+            app.handle(),
+            &state,
+            "t-1",
+            &state.host_transport,
+            &run,
+            "install.log",
+            "安装",
+        )
+        .await
+        .unwrap();
+
+        let code = outcome.status(&output, "install.log").unwrap();
+        assert_eq!(code, 137);
+        let message = remote_install_failure(&output, Some(code), "install.log");
+        assert!(message.contains("原因待确认"), "{message}");
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0], "x".repeat(crate::remote::CUT_LINE_PREFIX_BYTES));
+        assert!(output[1].contains("已截断"));
+        assert_eq!(output[2], "最后一行");
+    }
+
+    #[tokio::test]
+    async fn a_complete_overlong_remote_log_line_is_truncated_without_exposing_a_url() {
+        let max = crate::remote::MAX_LOG_LINE_BYTES;
+        let complete = "y".repeat(max);
+        let page = format!(
+            "{}\nhttps://fixture:example-password{}@example.test/\n{complete}\n<<<DSH-EXIT>>>1<<<DSH-END>>>\n",
+            "x".repeat(max + 1),
+            "x".repeat(max),
+        );
+        let fake = FakeTransport::new().answering(FakeAnswer::stdout(
+            crate::remote::testing::tail_stdout_after_exit(&page, 0),
+        ));
+        let app = install_app(state_with(fake));
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let run = RemoteRun {
+            host: remote_target(),
+            pid: 4242,
+        };
+
+        let (outcome, output) = follow_remote_log(
+            app.handle(),
+            &state,
+            "t-1",
+            &state.host_transport,
+            &run,
+            "install.log",
+            "安装",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.status(&output, "install.log").unwrap(), 1);
+        assert_eq!(output.len(), 5);
+        assert_eq!(output[0], "x".repeat(crate::remote::CUT_LINE_PREFIX_BYTES));
+        assert!(output[1].contains("已截断"));
+        assert!(output[2].contains("URL") && !output[2].contains("example-password"));
+        assert!(output[3].contains("已截断"));
+        assert_eq!(output[4], complete);
+    }
+
     const IGNORED_BUILDS_LOG: &str = "Progress: resolved 531, reused 0, downloaded 534, added 531, done\n\
 Error: ERR_PNPM_IGNORED_BUILDS\n  \u{00d7} adding a new package\n  \
 \u{2570}\u{2500}\u{25b6} Ignored build scripts: @deepseek-ai/dsh-subprocess-local@0.2.0-rc.2,\n      \
@@ -3259,6 +3493,101 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             assert!(matches!(fake.calls().as_slice(), [FakeCall::Run(script)]
                 if script.contains("apps/cli/package.json")));
             assert_version_cleanups(&fake, &layout, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_install_reports_memory_exhaustion_only_with_evidence() {
+        let oom =
+            "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
+        let version = "0.1.0-rc.6";
+        let mut tasks = Vec::new();
+        let cases = [
+            ("Killed", Some(1), "原因待确认"),
+            (
+                "pkg postinstall$ node setup.js\nKilled",
+                Some(137),
+                "原因待确认",
+            ),
+            ("Killed", None, "原因待确认"),
+            ("", Some(137), "原因待确认"),
+            ("", Some(134), "原因待确认"),
+            ("", Some(139), "原因待确认"),
+            (oom, Some(134), "内存不够"),
+            (
+                "See docs for ENOMEM\ngetaddrinfo EAI_AGAIN",
+                Some(137),
+                "连不上 registry",
+            ),
+            (
+                "postinstall exited with exit status: 127",
+                Some(134),
+                "构建脚本执行失败",
+            ),
+        ];
+        for (index, (line, code, reason)) in cases.into_iter().enumerate() {
+            let fake = FakeTransport::new();
+            let log = match code {
+                Some(code) => format!("{line}\n<<<DSH-EXIT>>>{code}<<<DSH-END>>>\n"),
+                None => line.to_string(),
+            };
+            answer_install_tools_and_registry(&fake);
+            for attempt in 1..=3 {
+                answer_one_install_round(&fake, &log);
+                if code.is_none() {
+                    fake.answering(FakeAnswer::stdout(
+                        crate::remote::testing::tail_stdout_after_exit("", 0),
+                    ));
+                }
+                if attempt >= 2 {
+                    fake.answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
+                }
+            }
+
+            let (state, root, host) =
+                state_for_install(fake.clone(), &format!("remote-memory-{index}"));
+            let app = install_app(state);
+            let id = start_create_instance_task(
+                app.handle().clone(),
+                app.state(),
+                version.to_string(),
+                version.to_string(),
+                Some(host.id),
+            )
+            .await
+            .unwrap();
+            tasks.push((app, root, fake, id, (line, code, reason)));
+        }
+
+        for (app, root, fake, id, (line, code, reason)) in tasks {
+            let task =
+                wait_for_install(&app.state(), &id, |task| task.state == TaskState::Error).await;
+            let message = task.message.as_deref().unwrap();
+            assert!(message.contains(reason), "预期 {reason}：{message}");
+            assert_eq!(message.contains("内存不够"), line == oom, "{message}");
+            assert_eq!(
+                message.contains("原因待确认"),
+                reason == "原因待确认",
+                "{message}"
+            );
+            if let Some(last_line) = line.lines().last() {
+                assert!(message.contains(last_line), "{message}");
+            }
+            let status = code.map_or_else(
+                || "未收到退出码".to_string(),
+                |code| format!("退出码 {code}"),
+            );
+            assert!(message.contains(&status), "{message}");
+            let log_path = format!("{REMOTE_DATA_DIR}/logs/install-{id}-npm-3.log");
+            assert!(message.contains(&log_path), "{message}");
+            assert!(
+                fake.calls()
+                    .iter()
+                    .any(|call| matches!(call, FakeCall::Spawn(script)
+                    if script.contains(&log_path))),
+                "远端命令应将输出写到任务提示中的日志路径：{log_path}"
+            );
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -3856,7 +4185,6 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    #[cfg(unix)]
     async fn wait_for_install(
         state: &State<'_, AppState>,
         id: &str,
@@ -3872,6 +4200,169 @@ printf '%s\\n' 'Error: ERR_PNPM_IGNORED_BUILDS' \\\n  \
         })
         .await
         .expect("安装任务未达到预期状态")
+    }
+
+    #[cfg(unix)]
+    async fn local_install_with_failing_pnpm(root: &Path, failure: &str) -> TaskInfo {
+        let mut state = state_with(crate::remote::testing::idle());
+        state.config_path = root.join("config.json");
+        state.data_dir = root.join("data");
+        let tools = root.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let node = tools.join("node");
+        let pnpm = tools.join("pnpm");
+        write_test_tool(&node, "printf 'v26.0.0\\n'");
+        write_test_tool(&tools.join("npm"), r#"printf '["0.1.0-rc.6"]'"#);
+        write_test_tool(
+            &pnpm,
+            &format!(
+                r#"
+if [ "$1" = "--version" ]; then printf '12.11.2\n'; exit; fi
+[ "$1" = "install" ]
+{failure}
+"#
+            ),
+        );
+        let host = &mut state.config.get_mut().unwrap().hosts[0];
+        host.toolchain_overrides.node = Some(node.clone());
+        host.toolchain_overrides.pnpm = Some(pnpm);
+        host.toolchain.node = Some(crate::config::BoundTool {
+            path: node,
+            version: "v26.0.0".to_string(),
+        });
+
+        let app = install_app(state);
+        let state = app.state::<AppState>();
+        let task_id = start_create_instance_task(
+            app.handle().clone(),
+            app.state::<AppState>(),
+            "0.1.0-rc.6".to_string(),
+            "0.1.0-rc.6".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        wait_for_install(&state, &task_id, |task| task.state == TaskState::Error).await
+    }
+
+    #[cfg(unix)]
+    fn local_install_diagnostic_log(root: &Path, task: &TaskInfo) -> String {
+        let path = root
+            .join("data/logs")
+            .join(format!("install-{}.log", task.id));
+        let message = task.message.as_deref().unwrap();
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_spawn_memory_error_points_to_the_saved_os_error() {
+        let app = install_app(state_with(crate::remote::testing::idle()));
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        state.tasks.lock().await.get_mut("t-1").unwrap().host_id =
+            crate::config::LOCAL_HOST_ID.to_string();
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        unsafe { cmd.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::ENOMEM))) };
+        let message = run_streamed_command(app.handle(), &state, "t-1", cmd, "pnpm install")
+            .await
+            .unwrap_err();
+        let path = state.data_dir.join("logs/install-t-1.log");
+        assert!(message.contains("启动失败：内存不够"), "{message}");
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains(&std::io::Error::from_raw_os_error(libc::ENOMEM).to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_reports_memory_evidence_even_after_more_output() {
+        let root = local_install_scratch("heap");
+        let failed = local_install_with_failing_pnpm(
+            &root,
+            r#"
+printf 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n' >&2
+i=0
+while [ "$i" -lt 1100 ]; do
+  printf 'pending build output %s\n' "$i" >&2
+  i=$((i + 1))
+done
+exit 134
+"#,
+        )
+        .await;
+        let message = failed.message.as_deref().unwrap();
+        assert!(message.contains("内存不够"), "{message}");
+        assert!(
+            message.contains("JavaScript heap out of memory"),
+            "{message}"
+        );
+        assert!(message.contains("134"), "{message}");
+        let log = local_install_diagnostic_log(&root, &failed);
+        assert!(log.contains("JavaScript heap out of memory"), "{log}");
+        assert!(log.contains("pending build output 1099"), "{log}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_reports_killed_without_a_memory_diagnosis() {
+        let root = local_install_scratch("killed");
+        let failed = local_install_with_failing_pnpm(&root, "printf 'Killed\\n' >&2; exit 1").await;
+        let message = failed.message.as_deref().unwrap();
+        assert!(message.contains("原因待确认"), "{message}");
+        assert!(!message.contains("内存不够"), "{message}");
+        assert!(message.contains("exit status: 1"), "{message}");
+        let log = local_install_diagnostic_log(&root, &failed);
+        assert!(log.lines().any(|line| line == "Killed"), "{log}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_reports_uncertain_cause_for_exit_codes_without_output() {
+        let [exit_134, exit_137, exit_139] = [134, 137, 139].map(|code| async move {
+            let root = local_install_scratch(&format!("exit-{code}"));
+            let failed = local_install_with_failing_pnpm(&root, &format!("exit {code}")).await;
+            let message = failed.message.as_deref().unwrap();
+            let status = format!("exit status: {code}");
+            assert!(message.contains("原因待确认"), "{message}");
+            assert!(!message.contains("内存不够"), "{message}");
+            assert!(message.contains(&status), "{message}");
+            let log = local_install_diagnostic_log(&root, &failed);
+            assert!(log.contains(&status), "{log}");
+            std::fs::remove_dir_all(root).unwrap();
+        });
+        tokio::join!(exit_134, exit_137, exit_139);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_keeps_a_network_error_reported_before_exit_137() {
+        let root = local_install_scratch("network-137");
+        let failed =
+            local_install_with_failing_pnpm(&root, "echo 'getaddrinfo EAI_AGAIN'; exit 137").await;
+        let message = failed.message.as_deref().unwrap();
+        assert!(message.contains("getaddrinfo EAI_AGAIN"), "{message}");
+        assert!(message.contains("exit status: 137"), "{message}");
+        assert!(!message.contains("内存不够"), "{message}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_preserves_the_signal_when_the_process_dies_without_output() {
+        let root = local_install_scratch("signal");
+        let failed = local_install_with_failing_pnpm(&root, "kill -KILL \"$$\"").await;
+        let message = failed.message.as_deref().unwrap();
+        assert!(message.contains("原因待确认"), "{message}");
+        assert!(!message.contains("内存不够"), "{message}");
+        assert!(message.contains("SIGKILL"), "{message}");
+        let log = local_install_diagnostic_log(&root, &failed);
+        assert!(log.contains("SIGKILL"), "{log}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -4305,7 +4796,7 @@ printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
 
     #[test]
     fn a_remote_install_that_ran_out_of_memory_is_told_apart_from_a_network_failure() {
-        let log = "Progress: resolved 213, reused 0, downloaded 44\nKilled\n";
+        let log = "Progress: resolved 213, reused 0, downloaded 44\nnode: Cannot allocate memory\n";
         let memory = remote_install_failure(
             &log.lines().map(str::to_string).collect::<Vec<_>>(),
             Some(137),
@@ -4313,7 +4804,7 @@ printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
         );
         assert!(memory.contains("内存不够"), "{memory}");
         assert!(
-            memory.contains("Killed"),
+            memory.contains("Cannot allocate memory"),
             "理由要带上日志里的证据：{memory}"
         );
         assert!(memory.contains(REMOTE_DATA_DIR), "要说清日志在哪：{memory}");
@@ -4333,20 +4824,14 @@ printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
         );
         assert_ne!(memory, network, "两种失败必须给得出不同的理由");
 
-        assert_eq!(
-            classify_remote_install_failure("", Some(137)),
-            RemoteInstallFailure::OutOfMemory
+        let long_url = format!(
+            "ENOMEM: fetch https://user:{}@registry.example",
+            "secret".repeat(40)
         );
-        let killed = remote_install_failure(
-            &["Progress: resolved 213".to_string(), "Killed".to_string()],
-            None,
-            &format!("{REMOTE_DATA_DIR}/logs/install-t-1-npm-2.log"),
-        );
-        assert!(killed.contains("内存不够"), "{killed}");
-        assert_eq!(
-            classify_remote_install_failure("pnpm: unknown option", Some(1)),
-            RemoteInstallFailure::Other
-        );
+        let redacted = remote_install_failure(&[long_url], Some(1), "/logs/install.log");
+        assert!(redacted.contains("ENOMEM"), "{redacted}");
+        assert!(!redacted.contains("secret"));
+
         let other = remote_install_failure(
             &["pnpm: unknown option".to_string()],
             Some(1),
