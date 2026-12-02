@@ -48,7 +48,9 @@ pnpm tauri build   # 打出桌面安装包（dmg）
 pnpm app:local     # 本机构建并用开发证书签名，安装到 /Applications 供自测
 ```
 
-从 `v0.0.1-rc.5` 起，桌面启动器只发布 Apple 芯片版 DMG。发版时在 GitHub Actions 手动运行「Release dmg」。工作流完成验证后，检查可执行文件为 `arm64`，再公开发布安装包和 SHA-256 校验文件，并将该版本设为 GitHub 的 Latest。签名与公证由 `APPLE_*` secrets 决定。签名身份一致的版本可在启动器内下载，点击「重启」后安装。未签名的 DMG 仍可手动安装。
+从 `v0.0.1-rc.5` 起，桌面启动器只发布 Apple 芯片版 DMG。发版前在 GitHub Actions 配置 `APPLE_CERTIFICATE`（Base64 编码的 `.p12` 签名证书及私钥）、`APPLE_CERTIFICATE_PASSWORD`（导出密码）和 `APPLE_SIGNING_IDENTITY`（完整证书名称），再手动运行「Release dmg」。工作流会挂载待发布的 DMG，核对其中的应用标识、入口、版本、`arm64` 架构和 Apple 证书签名，再用这个 DMG 实测替换隔离目录中的启动器。验证通过后，工作流才会发布带 `Signed macOS installer` 标签的 DMG 和 SHA-256 校验文件，并将该版本设为 GitHub 的 Latest。
+
+连续发布需要保持同一应用签名身份。用户在启动器内点击「重启」后即可安装签名身份一致的新版，并沿用 macOS 已授予的权限。旧版未签名、没有重启更新功能，或更换了签名身份时，需要先用 DMG 手动安装一次。本机可用与已安装版本签名身份一致的 Apple Development 证书验证更新。公开分发建议使用 Developer ID Application 证书并公证，公证可同时配置 `APPLE_ID`、`APPLE_PASSWORD`（应用专用密码）和 `APPLE_TEAM_ID` 启用。
 
 ## 合并前检查
 

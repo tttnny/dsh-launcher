@@ -6,6 +6,7 @@ use tauri::{ipc::Channel, AppHandle, Manager};
 use tokio::io::AsyncWriteExt;
 
 const RELEASES_API: &str = "/repos/tttnny/dsh-launcher/releases?per_page=100";
+const LATEST_RELEASE_API: &str = "/repos/tttnny/dsh-launcher/releases/latest";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const SIGNED_INSTALLER_LABEL: &str = "Signed macOS installer";
@@ -93,10 +94,6 @@ fn parse_tag(tag: &str) -> Option<semver::Version> {
     semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
-fn parse_releases_json(body: &[u8]) -> Result<Vec<ReleaseEntry>, String> {
-    serde_json::from_slice(body).map_err(|e| format!("解析 GitHub Releases JSON 失败: {e}"))
-}
-
 fn eligible_version(
     release: &ReleaseEntry,
     current: &semver::Version,
@@ -109,16 +106,42 @@ fn eligible_version(
         .then_some(version)
 }
 
-fn pick_latest<'a>(
+fn pick_release<'a>(
     current: &semver::Version,
     dev_channel: bool,
+    requested: Option<&semver::Version>,
     releases: &'a [ReleaseEntry],
 ) -> Option<&'a ReleaseEntry> {
     releases
         .iter()
-        .filter_map(|r| eligible_version(r, current, dev_channel).map(|v| (v, r)))
+        .filter_map(|release| {
+            let version = eligible_version(release, current, dev_channel)?;
+            requested
+                .is_none_or(|requested| &version == requested)
+                .then_some((version, release))
+        })
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, r)| r)
+}
+
+struct ReleaseFeed {
+    releases: Vec<ReleaseEntry>,
+    source_error: Option<String>,
+}
+
+impl ReleaseFeed {
+    fn find(
+        &self,
+        current: &semver::Version,
+        dev_channel: bool,
+        requested: Option<&semver::Version>,
+    ) -> Result<Option<&ReleaseEntry>, String> {
+        let release = pick_release(current, dev_channel, requested, &self.releases);
+        match (release, &self.source_error) {
+            (None, Some(error)) => Err(error.clone()),
+            _ => Ok(release),
+        }
+    }
 }
 
 fn parse_channel(raw: Option<&str>, current: &semver::Version) -> Result<bool, String> {
@@ -146,19 +169,68 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
-async fn fetch_releases() -> Result<Vec<ReleaseEntry>, String> {
+async fn fetch_releases() -> Result<ReleaseFeed, String> {
     let url = crate::plugins::github_api_url(RELEASES_API);
+    let latest_url = crate::plugins::github_api_url(LATEST_RELEASE_API);
     let client = http_client(Duration::from_secs(15))?;
+    fetch_release_feed(&client, &url, &latest_url).await
+}
+
+async fn fetch_release_feed(
+    client: &reqwest::Client,
+    list_url: &str,
+    latest_url: &str,
+) -> Result<ReleaseFeed, String> {
+    const LIST_SOURCE: &str = "GitHub Releases 列表";
+    let (latest, list) = tokio::join!(
+        fetch_release_json::<ReleaseEntry>(client, latest_url, "GitHub Releases Latest"),
+        fetch_release_json::<Vec<ReleaseEntry>>(client, list_url, LIST_SOURCE),
+    );
+    let list = list.and_then(|list| list.ok_or_else(|| format!("{LIST_SOURCE} 返回 HTTP 404")));
+    match (latest, list) {
+        (Ok(latest), Ok(mut releases)) => {
+            if let Some(latest) = latest {
+                releases.retain(|release| release.tag_name != latest.tag_name);
+                releases.push(latest);
+            }
+            Ok(ReleaseFeed {
+                releases,
+                source_error: None,
+            })
+        }
+        (Ok(latest), Err(error)) => Ok(ReleaseFeed {
+            releases: latest.into_iter().collect(),
+            source_error: Some(error),
+        }),
+        (Err(error), Ok(releases)) => Ok(ReleaseFeed {
+            releases,
+            source_error: Some(error),
+        }),
+        (Err(latest_error), Err(list_error)) => Err(format!("{latest_error}；{list_error}")),
+    }
+}
+
+async fn fetch_release_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    source: &str,
+) -> Result<Option<T>, String> {
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
-        .map_err(|e| format!("请求 GitHub Releases 失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("GitHub Releases 返回 HTTP {}", resp.status()));
+        .map_err(|e| format!("请求 {source} 失败: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
-    let bytes = crate::bounded_http::read_body(resp, MAX_BYTES, "GitHub Releases 响应过大").await?;
-    parse_releases_json(&bytes)
+    if !resp.status().is_success() {
+        return Err(format!("{source} 返回 HTTP {}", resp.status()));
+    }
+    let oversized = format!("{source} 响应过大");
+    let bytes = crate::bounded_http::read_body(resp, MAX_BYTES, &oversized).await?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| format!("解析 {source} JSON 失败: {e}"))
 }
 
 fn installer_cache_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -239,10 +311,13 @@ pub async fn check_launcher_update(
     {
         return Ok(info);
     }
-    let releases = fetch_releases().await?;
-    crate::log_debug!("GitHub Releases API 解析出 {} 条发布记录", releases.len());
+    let feed = fetch_releases().await?;
+    crate::log_debug!(
+        "GitHub Releases API 解析出 {} 条发布记录",
+        feed.releases.len()
+    );
 
-    let latest = pick_latest(&current, dev_channel, &releases);
+    let latest = feed.find(&current, dev_channel, None)?;
     if let Some(release) = latest {
         crate::log_info!(
             "发现新版本 {}（当前 {current_raw}，{channel} 渠道）",
@@ -276,7 +351,7 @@ pub async fn check_launcher_update(
         }
         let allow_prerelease = dev_channel && !current.pre.is_empty();
         if let Some(update) = tauri::async_runtime::spawn_blocking(move || {
-            recover_cached_update(&dir, &current, allow_prerelease, &releases)
+            recover_cached_update(&dir, &current, allow_prerelease, &feed.releases)
         })
         .await
         .map_err(|e| format!("校验已下载的安装包失败：{e}"))?
@@ -306,10 +381,9 @@ pub async fn download_launcher_update(
     if version <= current || (current.pre.is_empty() && !version.pre.is_empty()) {
         return Err("该版本不适用于当前启动器".into());
     }
-    let releases = fetch_releases().await?;
-    let release = releases
-        .iter()
-        .find(|r| eligible_version(r, &current, !current.pre.is_empty()).as_ref() == Some(&version))
+    let feed = fetch_releases().await?;
+    let release = feed
+        .find(&current, !current.pre.is_empty(), Some(&version))?
         .ok_or("找不到该版本，请重新检查更新")?;
     let dir = installer_cache_dir(&app)?;
     let (update, asset) =
@@ -560,9 +634,11 @@ mod macos {
             "读取应用签名身份",
         )?;
         let requirement = [&output.stdout, &output.stderr].iter().find_map(|stream| {
-            String::from_utf8_lossy(stream)
-                .lines()
-                .find_map(|line| line.strip_prefix("designated => ").map(str::to_string))
+            String::from_utf8_lossy(stream).lines().find_map(|line| {
+                line.trim_start_matches("# ")
+                    .strip_prefix("designated => ")
+                    .map(str::to_string)
+            })
         });
         requirement
             .filter(|requirement| {
@@ -636,7 +712,14 @@ mod macos {
 
     pub(super) fn install(update: &DownloadedUpdate) -> Result<PathBuf, RestartError> {
         let (installed, requirement) = installed_identity()?;
+        install_bundle(update, &installed, &requirement)
+    }
 
+    fn install_bundle(
+        update: &DownloadedUpdate,
+        installed: &Path,
+        requirement: &str,
+    ) -> Result<PathBuf, RestartError> {
         let parent = installed
             .parent()
             .ok_or_else(|| "找不到应用安装目录".to_string())?;
@@ -700,14 +783,212 @@ mod macos {
             "验证新版本的签名身份",
         )
         .map_err(RestartError::manual)?;
-        swap_bundles(&installed, &staged).map_err(|e| format!("替换启动器失败：{e}"))?;
+        swap_bundles(installed, &staged).map_err(|e| format!("替换启动器失败：{e}"))?;
         Ok(installed.join("Contents/MacOS/dsh-launcher"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::MetadataExt;
+
+        #[test]
+        #[ignore = "需要可热更新的同身份签名 .app 与 DMG，发布流程提供"]
+        fn signed_dmg_replaces_an_isolated_launcher() {
+            let source = std::env::var_os("DSH_TEST_UPDATE_APP").expect("DSH_TEST_UPDATE_APP");
+            let image = PathBuf::from(
+                std::env::var_os("DSH_TEST_UPDATE_DMG").expect("DSH_TEST_UPDATE_DMG"),
+            );
+            let root = crate::test_scratch_path("signed-update");
+            fs::create_dir(&root).unwrap();
+            let installed = root.join(BUNDLE_NAME);
+            run(
+                Command::new("/usr/bin/ditto").arg(source).arg(&installed),
+                "复制测试启动器",
+            )
+            .unwrap();
+            let requirement = signed_requirement(&installed).unwrap();
+            let original_inode = fs::metadata(&installed).unwrap().ino();
+            let mut digest = Sha256::new();
+            let size = io::copy(&mut File::open(&image).unwrap(), &mut digest).unwrap();
+            let update = DownloadedUpdate {
+                path: image,
+                version: crate::update::current_version().unwrap(),
+                prerelease: false,
+                url: String::new(),
+                published_at: None,
+                size,
+                hash: format!("{:x}", digest.finalize()),
+            };
+            let mut corrupt = update.clone();
+            corrupt.hash = "0".repeat(64);
+            let error = install_bundle(&corrupt, &installed, &requirement).unwrap_err();
+            assert!(matches!(error.action, RestartAction::Download));
+            assert_eq!(original_inode, fs::metadata(&installed).unwrap().ino());
+            let executable = install_bundle(&update, &installed, &requirement).unwrap();
+            assert_ne!(original_inode, fs::metadata(&installed).unwrap().ino());
+            assert_eq!(executable, installed.join("Contents/MacOS/dsh-launcher"));
+            assert!(executable.is_file());
+            assert_eq!(signed_requirement(&installed).unwrap(), requirement);
+            assert_eq!(
+                plist_value(&installed, "CFBundleShortVersionString").unwrap(),
+                update.version.to_string()
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    const RC4_LIST: &str =
+        r#"[{"tag_name":"v0.0.1-rc.4","html_url":"https://example.com/rc4","prerelease":true}]"#;
+    const RC5_LATEST: &str = r#"{
+        "tag_name": "v0.0.1-rc.5",
+        "html_url": "https://example.com/rc5",
+        "assets": [{
+            "name": "dsh-launcher_0.0.1-rc.5_universal.dmg",
+            "size": 100,
+            "label": "",
+            "digest": "sha256:56b1efbbab39b8f4a25b69b2d79b1860f089ec49029d8826b5f7afc5e1581683"
+        }]
+    }"#;
+
+    async fn fixture_feed(list: (&str, &str), latest: (&str, &str)) -> Result<ReleaseFeed, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let responses = [(RELEASES_API, list), (LATEST_RELEASE_API, latest)].map(
+            |(path, (status, body))| {
+                let length = body.len();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+                (path, response)
+            },
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request_line = String::new();
+                stream.read_line(&mut request_line).await.unwrap();
+                let path = request_line.split_ascii_whitespace().nth(1).unwrap();
+                let mut header = String::new();
+                while stream.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    header.clear();
+                }
+                let (_, response) = responses.iter().find(|(route, _)| *route == path).unwrap();
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let result = fetch_release_feed(
+            &client,
+            &format!("{base}{RELEASES_API}"),
+            &format!("{base}{LATEST_RELEASE_API}"),
+        )
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn installed_rc_finds_manual_update_missing_from_release_list() {
+        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
+        let dev_channel = parse_channel(None, &current).unwrap();
+        let feed = fixture_feed(("200 OK", RC4_LIST), ("200 OK", RC5_LATEST))
+            .await
+            .unwrap();
+        let latest = feed
+            .find(&current, dev_channel, None)
+            .unwrap()
+            .expect("rc5 is available");
+        assert_eq!(latest.tag_name, "v0.0.1-rc.5");
+        assert_eq!(latest.html_url, "https://example.com/rc5");
+        assert!(mac_installer(latest, "aarch64").is_none());
+    }
+
+    #[tokio::test]
+    async fn download_finds_signed_latest_missing_from_release_list() {
+        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
+        let version = semver::Version::parse("0.0.1-rc.5").unwrap();
+        let mut signed: serde_json::Value = serde_json::from_str(RC5_LATEST).unwrap();
+        signed["assets"][0]["label"] = SIGNED_INSTALLER_LABEL.into();
+        let signed = signed.to_string();
+        for list in [("200 OK", RC4_LIST), ("404 Not Found", "")] {
+            let feed = fixture_feed(list, ("200 OK", &signed)).await.unwrap();
+            let release = feed.find(&current, true, Some(&version)).unwrap().unwrap();
+            let (installer, _) = release_installer(Path::new("unused"), release, version.clone())
+                .expect("rc5 has a valid signed DMG");
+            assert_eq!(installer.size, 100);
+            assert_eq!(
+                installer.hash,
+                "56b1efbbab39b8f4a25b69b2d79b1860f089ec49029d8826b5f7afc5e1581683"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_metadata_replaces_a_stale_list_entry_for_the_same_tag() {
+        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
+        let version = semver::Version::parse("0.0.1-rc.5").unwrap();
+        let mut stale: serde_json::Value = serde_json::from_str(RC5_LATEST).unwrap();
+        stale["html_url"] = "https://example.com/stale".into();
+        stale["assets"][0]["label"] = SIGNED_INSTALLER_LABEL.into();
+        let list = serde_json::json!([stale]).to_string();
+        let feed = fixture_feed(("200 OK", &list), ("200 OK", RC5_LATEST))
+            .await
+            .unwrap();
+        for requested in [None, Some(&version)] {
+            let release = feed.find(&current, true, requested).unwrap().unwrap();
+            assert_eq!(release.html_url, "https://example.com/rc5");
+            assert!(mac_installer(release, "aarch64").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_failure_surfaces_if_list_has_no_matching_update() {
+        let stale = ("200 OK", RC4_LIST);
+        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
+        let version = semver::Version::parse("0.0.1-rc.5").unwrap();
+        let feed = fixture_feed(stale, ("503 Service Unavailable", ""))
+            .await
+            .unwrap();
+        for requested in [None, Some(&version)] {
+            let error = feed.find(&current, true, requested).unwrap_err();
+            assert!(error.contains("GitHub Releases Latest 返回 HTTP 503"));
+        }
+        let older = semver::Version::parse("0.0.1-rc.3").unwrap();
+        assert_eq!(
+            feed.find(&older, true, None).unwrap().unwrap().tag_name,
+            "v0.0.1-rc.4"
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_not_found_uses_the_list_and_allows_an_up_to_date_result() {
+        let feed = fixture_feed(("200 OK", RC4_LIST), ("404 Not Found", ""))
+            .await
+            .unwrap();
+        let older = semver::Version::parse("0.0.1-rc.3").unwrap();
+        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
+        assert_eq!(
+            feed.find(&older, true, None).unwrap().unwrap().tag_name,
+            "v0.0.1-rc.4"
+        );
+        assert!(feed.find(&current, true, None).unwrap().is_none());
+    }
 
     fn release(tag: &str) -> ReleaseEntry {
         ReleaseEntry {
@@ -759,9 +1040,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn json_feed_extracts_tag_link_and_date() {
-        let body = br#"[
+    #[tokio::test]
+    async fn json_feed_extracts_tag_link_and_date() {
+        let body = r#"[
           {
             "tag_name": "v0.2.0-dev.41",
             "html_url": "https://github.com/tttnny/dsh-launcher/releases/tag/v0.2.0-dev.41",
@@ -773,7 +1054,10 @@ mod tests {
             "published_at": null
           }
         ]"#;
-        let entries = parse_releases_json(body).unwrap();
+        let feed = fixture_feed(("200 OK", body), ("404 Not Found", ""))
+            .await
+            .unwrap();
+        let entries = feed.releases;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].tag_name, "v0.2.0-dev.41");
         assert_eq!(
@@ -787,22 +1071,27 @@ mod tests {
         assert_eq!(entries[1].published_at, None);
     }
 
-    #[test]
-    fn json_feed_rejects_malformed_body() {
-        assert!(parse_releases_json(b"not json").is_err());
+    #[tokio::test]
+    async fn json_feed_rejects_malformed_body() {
+        let feed = fixture_feed(("200 OK", "not json"), ("404 Not Found", ""))
+            .await
+            .unwrap();
+        let current = semver::Version::parse("1.0.0").unwrap();
+        let error = feed.find(&current, false, None).unwrap_err();
+        assert!(error.contains("解析 GitHub Releases 列表 JSON 失败"));
     }
 
     #[test]
     fn stable_channel_ignores_prereleases() {
         let current = semver::Version::parse("0.1.9").unwrap();
         let releases = vec![release("v0.2.0-dev.7"), release("v0.1.9")];
-        assert_eq!(tag_of(pick_latest(&current, false, &releases)), None);
+        assert_eq!(tag_of(pick_release(&current, false, None, &releases)), None);
     }
 
     #[test]
     fn stable_channel_ignores_github_prereleases_with_stable_version_numbers() {
         let current = semver::Version::parse("1.0.0").unwrap();
-        let releases = parse_releases_json(
+        let releases: Vec<ReleaseEntry> = serde_json::from_slice(
             br#"[
               {
                 "tag_name": "v2.0.0",
@@ -818,11 +1107,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            pick_latest(&current, false, &releases).unwrap().tag_name,
+            pick_release(&current, false, None, &releases)
+                .unwrap()
+                .tag_name,
             "v1.1.0"
         );
         assert_eq!(
-            pick_latest(&current, true, &releases).unwrap().tag_name,
+            pick_release(&current, true, None, &releases)
+                .unwrap()
+                .tag_name,
             "v2.0.0"
         );
         assert!(eligible_version(&releases[0], &current, false).is_none());
@@ -833,7 +1126,7 @@ mod tests {
         let current = semver::Version::parse("0.1.9").unwrap();
         let releases = vec![release("v0.2.0-dev.7"), release("v0.2.0")];
         assert_eq!(
-            tag_of(pick_latest(&current, false, &releases)),
+            tag_of(pick_release(&current, false, None, &releases)),
             Some("v0.2.0".to_string())
         );
     }
@@ -850,7 +1143,7 @@ mod tests {
     #[test]
     fn installed_rc_checks_for_the_next_rc_by_default() {
         let current = semver::Version::parse("0.0.1-rc.1").unwrap();
-        let releases = parse_releases_json(
+        let releases: Vec<ReleaseEntry> = serde_json::from_slice(
             br#"[
           {
             "tag_name": "v0.0.1-rc.2",
@@ -868,7 +1161,7 @@ mod tests {
         )
         .unwrap();
         let channel = parse_channel(None, &current).unwrap();
-        let latest = pick_latest(&current, channel, &releases).unwrap();
+        let latest = pick_release(&current, channel, None, &releases).unwrap();
         assert_eq!(latest.tag_name, "v0.0.1-rc.2");
         for arch in ["aarch64", "x86_64"] {
             assert_eq!(mac_installer(latest, arch).unwrap().0.size, 10664909);
@@ -885,7 +1178,7 @@ mod tests {
         let current = semver::Version::parse("0.2.0-dev.3").unwrap();
         let releases = vec![release("v0.2.0-dev.2"), release("v0.2.0-dev.5")];
         assert_eq!(
-            tag_of(pick_latest(&current, true, &releases)),
+            tag_of(pick_release(&current, true, None, &releases)),
             Some("v0.2.0-dev.5".to_string())
         );
     }
@@ -895,7 +1188,7 @@ mod tests {
         let current = semver::Version::parse("0.2.0-dev.9").unwrap();
         let releases = vec![release("v0.2.0")];
         assert_eq!(
-            tag_of(pick_latest(&current, true, &releases)),
+            tag_of(pick_release(&current, true, None, &releases)),
             Some("v0.2.0".to_string())
         );
     }
@@ -904,6 +1197,6 @@ mod tests {
     fn same_version_and_unparsable_tags_are_excluded() {
         let current = semver::Version::parse("0.2.0-dev.9").unwrap();
         let releases = vec![release("v0.2.0-dev.9"), release("garbage-tag")];
-        assert_eq!(tag_of(pick_latest(&current, true, &releases)), None);
+        assert_eq!(tag_of(pick_release(&current, true, None, &releases)), None);
     }
 }

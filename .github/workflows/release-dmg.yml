@@ -57,76 +57,122 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
-      # 签名材料是可选的一组 secrets：配了 APPLE_CERTIFICATE 就签名并按 APPLE_ID 公证，
-      # 没配就产出未签名 dmg，并在 Release 说明里写清首次打开的方式。
-      - name: Configure signing
+      - name: Build signed dmg
+        shell: bash
         env:
-          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -z "$CERTIFICATE" ]; then
-            echo "未配置 APPLE_CERTIFICATE：本次产物不签名、不公证。" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [ -z "$SIGNING_IDENTITY" ]; then
-            echo "::error::配置了 APPLE_CERTIFICATE，但缺少 APPLE_SIGNING_IDENTITY。"
-            exit 1
-          fi
-          {
-            echo "APPLE_CERTIFICATE=$CERTIFICATE"
-            echo "APPLE_CERTIFICATE_PASSWORD=$CERTIFICATE_PASSWORD"
-            echo "APPLE_SIGNING_IDENTITY=$SIGNING_IDENTITY"
-          } >> "$GITHUB_ENV"
-          if [ -n "$APPLE_ID" ]; then
-            {
-              echo "APPLE_ID=$APPLE_ID"
-              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
-              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
-            } >> "$GITHUB_ENV"
-          fi
-
-      - name: Build dmg
-        run: pnpm tauri build --target "$TARGET" --bundles dmg
-
-      - name: Collect artifacts
-        run: |
-          dmg=$(find "src-tauri/target/$TARGET/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -1)
-          if [ -z "$dmg" ]; then
-            echo "::error::没有找到 dmg 产物。"
-            exit 1
-          fi
-          name=$(basename "$dmg")
-          mkdir -p release-assets
-          cp "$dmg" release-assets/
-          ( cd release-assets && shasum -a 256 "$name" > SHA256SUMS.txt )
-          echo "DMG=release-assets/$name" >> "$GITHUB_ENV"
-          echo "SHA256SUMS=release-assets/SHA256SUMS.txt" >> "$GITHUB_ENV"
-
-          app="src-tauri/target/$TARGET/release/bundle/macos/dsh-launcher.app"
-          test "$(lipo -archs "$app/Contents/MacOS/dsh-launcher")" = arm64
-          authority=$(codesign -dv --verbose=4 "$app" 2>&1 | sed -n 's/^Authority=//p' | head -1)
-          if [ -n "$authority" ]; then
-            codesign --verify --deep --strict --all-architectures "$app"
-            requirement=$(codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')
-            if [[ "$requirement" != *"anchor apple"* || "$requirement" == *cdhash* ]]; then
-              echo "::error::应用签名缺少可跨版本保留授权的身份。"
+          for secret in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+            if [[ -z "${!secret}" ]]; then
+              echo "::error::发布需要配置 $secret。"
               exit 1
             fi
-            echo "SIGNED=$authority" >> "$GITHUB_ENV"
-          elif [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            echo "::error::构建已配置签名身份，但应用没有有效的证书签名。"
+          done
+          if [[ -z "$APPLE_ID" && -z "$APPLE_PASSWORD" ]]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          elif [[ -z "$APPLE_ID" || -z "$APPLE_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+            echo "::error::公证需要同时配置 APPLE_ID、APPLE_PASSWORD 和 APPLE_TEAM_ID。"
             exit 1
           fi
+          # 同时生成 app，避免 Tauri 在打包 DMG 后清理它。
+          pnpm tauri build --target "$TARGET" --bundles app,dmg
+
+      - name: Verify release installer
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          fail() {
+            echo "::error::$1" >&2
+            exit 1
+          }
+
+          signed_requirement() {
+            local app="$1" details authority requirement
+            details=$(codesign -dv --verbose=4 "$app" 2>&1) || fail "无法读取应用签名。"
+            authority=$(sed -n 's/^Authority=//p' <<< "$details" | sed -n '1p')
+            if [[ -z "$authority" || "$authority" != "$APPLE_SIGNING_IDENTITY" ]]; then
+              fail "应用的签名证书与 APPLE_SIGNING_IDENTITY 不符。"
+            fi
+            details=$(codesign -d -r- "$app" 2>&1) || fail "无法读取应用签名身份。"
+            requirement=$(sed -n -E 's/^(#[[:space:]]*)?designated => //p' <<< "$details")
+            if [[ "$requirement" != *"anchor apple"* || "$requirement" != *"certificate "* || "$requirement" == *cdhash* ]]; then
+              fail "应用签名缺少可跨版本保留授权的 Apple 证书身份。"
+            fi
+            codesign --verify --deep --strict --all-architectures "$app" >&2 \
+              || fail "应用的代码签名无效。"
+            codesign --verify --all-architectures \
+              "-R=($requirement) and identifier \"$bundle_id\" and anchor apple generic" "$app" >&2 \
+              || fail "应用签名未通过 Apple 证书和应用标识校验。"
+            printf '%s\n' "$requirement"
+          }
+
+          bundle_id=in.dsh-plug.dsh-launcher
+          bundle_dir="src-tauri/target/$TARGET/release/bundle"
+          shopt -s nullglob
+          images=("$bundle_dir"/dmg/*.dmg)
+          [[ "${#images[@]}" == 1 ]] || fail "应当恰好生成一个 dmg 产物。"
+          name=$(basename "${images[0]}")
+          [[ "$name" == "dsh-launcher_${VERSION}_aarch64.dmg" ]] || fail "安装包文件名与启动器的更新规则不符。"
+          mkdir -p release-assets tmp
+          dmg="release-assets/$name"
+          cp "${images[0]}" "$dmg"
+
+          build_requirement=$(signed_requirement "$bundle_dir/macos/dsh-launcher.app")
+          mount=$(mktemp -d "$PWD/tmp/release-mount.XXXXXX")
+          mounted=false
+          cleanup() {
+            if [[ "$mounted" == true ]]; then
+              hdiutil detach "$mount" >&2 || return 1
+              mounted=false
+            fi
+            rmdir "$mount"
+          }
+          trap cleanup EXIT
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg"
+          mounted=true
+
+          app="$mount/dsh-launcher.app"
+          plist="$app/Contents/Info.plist"
+          executable="$app/Contents/MacOS/dsh-launcher"
+          [[ -d "$app" && ! -L "$app" ]] || fail "安装包缺少 dsh-launcher.app。"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" == "$bundle_id" ]] \
+            || fail "安装包内的应用标识不符。"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" == dsh-launcher && -x "$executable" ]] \
+            || fail "安装包内的应用入口不符。"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "$VERSION" ]] \
+            || fail "安装包内的应用版本与发布版本不符。"
+          [[ "$(lipo -archs "$executable")" == arm64 ]] || fail "安装包内的可执行文件必须是 arm64。"
+          installer_requirement=$(signed_requirement "$app")
+          [[ "$installer_requirement" == "$build_requirement" ]] || fail "安装包与构建出的应用签名身份不一致。"
+          cleanup
+          trap - EXIT
+
+          ( cd release-assets && shasum -a 256 "$name" > SHA256SUMS.txt )
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+          echo "SHA256SUMS=release-assets/SHA256SUMS.txt" >> "$GITHUB_ENV"
+
+      - name: Test in-app update
+        run: |
+          export TMPDIR="$PWD/tmp"
+          export DSH_TEST_UPDATE_APP="$PWD/src-tauri/target/$TARGET/release/bundle/macos/dsh-launcher.app"
+          export DSH_TEST_UPDATE_DMG="$PWD/$DMG"
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
+            update::macos::tests::signed_dmg_replaces_an_isolated_launcher -- --ignored --exact
 
       - name: Upload dmg artifact
         uses: actions/upload-artifact@v4
         with:
           name: dsh-launcher-${{ steps.version.outputs.tag }}-aarch64
-          path: release-assets/
+          path: |
+            ${{ env.DMG }}
+            ${{ env.SHA256SUMS }}
           if-no-files-found: error
 
       - name: Publish release
@@ -139,18 +185,14 @@ jobs:
             exit 1
           fi
 
-          notes=$(mktemp)
+          notes=$(mktemp "$PWD/tmp/release-notes.XXXXXX")
+          trap 'rm -f "$notes"' EXIT
           {
             echo "## 安装"
             echo
             echo "适用于 Apple 芯片 Mac。下载 \`$(basename "$DMG")\`，打开后把 dsh-launcher 拖进「应用程序」。"
-            if [ -z "${SIGNED:-}" ]; then
-              echo
-              echo "> 本次构建未签名、未公证。首次打开需在访达里右键 →「打开」，或执行 \`xattr -dr com.apple.quarantine /Applications/dsh-launcher.app\`。"
-            else
-              echo
-              echo "从不支持重启更新的旧版升级时，请用 DMG 安装一次。原版未签名或签名身份发生变化时，macOS 可能需要重新授权。"
-            fi
+            echo
+            echo "从不支持重启更新或签名身份不同的旧版升级时，请用 DMG 安装一次。签名身份变化后，macOS 可能需要重新授权。"
             echo
             echo "## 变更"
             echo
@@ -159,9 +201,7 @@ jobs:
               || echo "（未能自动生成变更说明，见提交历史。）"
           } > "$notes"
 
-          installer="$DMG"
-          if [ -n "${SIGNED:-}" ]; then installer="$DMG#Signed macOS installer"; fi
-          gh release create "$TAG" "$installer" "$SHA256SUMS" \
+          gh release create "$TAG" "$DMG#Signed macOS installer" "$SHA256SUMS" \
             --latest --title "$TAG" --notes-file "$notes" --target "$GITHUB_SHA"
 
       - name: Summary
@@ -170,13 +210,11 @@ jobs:
           {
             echo "### dsh-launcher ${{ steps.version.outputs.tag }} (Apple Silicon)"
             echo
-            if [ -n "${SIGNED:-}" ]; then
-              echo "- 签名：$SIGNED"
-            else
-              echo "- 签名：未签名、未公证"
-            fi
             if [ -n "${DMG:-}" ]; then
+              echo "- 签名：已验证安装包内的应用签名"
               echo "- 产物：\`$(basename "$DMG")\`"
               echo "- 校验：\`$(cat "$SHA256SUMS")\`"
+            else
+              echo "- 签名：安装包未通过验证或尚未构建"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
