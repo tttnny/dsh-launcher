@@ -5,14 +5,6 @@ name: Release dmg
 on:
   workflow_dispatch:
     inputs:
-      arch:
-        description: 构建架构
-        type: choice
-        options:
-          - universal
-          - aarch64
-          - x86_64
-        default: universal
       draft:
         description: 创建草稿 Release（确认后再公开）
         type: boolean
@@ -31,11 +23,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  TARGET: aarch64-apple-darwin
 
 jobs:
   release:
-    name: dmg (${{ inputs.arch }})
-    runs-on: macos-latest
+    name: dmg (Apple Silicon)
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -56,7 +49,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ env.TARGET }}
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -106,17 +99,7 @@ jobs:
           fi
 
       - name: Build dmg
-        env:
-          ARCH: ${{ inputs.arch }}
-        run: |
-          case "$ARCH" in
-            universal) target=universal-apple-darwin ;;
-            aarch64) target=aarch64-apple-darwin ;;
-            x86_64) target=x86_64-apple-darwin ;;
-            *) echo "::error::未知架构 $ARCH"; exit 1 ;;
-          esac
-          pnpm tauri build --target "$target" --bundles dmg
-          echo "TARGET=$target" >> "$GITHUB_ENV"
+        run: pnpm tauri build --target "$TARGET" --bundles dmg
 
       - name: Collect artifacts
         run: |
@@ -133,6 +116,7 @@ jobs:
           echo "SHA256SUMS=release-assets/SHA256SUMS.txt" >> "$GITHUB_ENV"
 
           app="src-tauri/target/$TARGET/release/bundle/macos/dsh-launcher.app"
+          test "$(lipo -archs "$app/Contents/MacOS/dsh-launcher")" = arm64
           authority=$(codesign -dv --verbose=4 "$app" 2>&1 | sed -n 's/^Authority=//p' | head -1)
           if [ -n "$authority" ]; then
             codesign --verify --deep --strict --all-architectures "$app"
@@ -150,7 +134,7 @@ jobs:
       - name: Upload dmg artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dsh-launcher-${{ steps.version.outputs.tag }}-${{ inputs.arch }}
+          name: dsh-launcher-${{ steps.version.outputs.tag }}-aarch64
           path: release-assets/
           if-no-files-found: error
 
@@ -170,7 +154,7 @@ jobs:
           {
             echo "## 安装"
             echo
-            echo "下载 \`$(basename "$DMG")\`，打开后把 dsh-launcher 拖进「应用程序」。"
+            echo "适用于 Apple 芯片 Mac。下载 \`$(basename "$DMG")\`，打开后把 dsh-launcher 拖进「应用程序」。"
             if [ -z "${SIGNED:-}" ]; then
               echo
               echo "> 本次构建未签名、未公证。首次打开需在访达里右键 →「打开」，或执行 \`xattr -dr com.apple.quarantine /Applications/dsh-launcher.app\`。"
@@ -197,7 +181,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### dsh-launcher ${{ steps.version.outputs.tag }} (${{ inputs.arch }})"
+            echo "### dsh-launcher ${{ steps.version.outputs.tag }} (Apple Silicon)"
             echo
             if [ -n "${SIGNED:-}" ]; then
               echo "- 签名：$SIGNED"

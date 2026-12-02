@@ -28,7 +28,7 @@ DeepSeek Harness（DSH）的桌面启动器。它把多份 DSH 版本、多个�
 
 ## 环境要求
 
-- macOS 12.0 或更高版本
+- 配备 Apple 芯片的 Mac，运行 macOS 12.0 或更高版本
 - Node.js 与 pnpm（用 `corepack enable` 启用 pnpm）
 - Rust 工具链（通过 [rustup](https://rustup.rs) 安装，需要 rustfmt 和 clippy 组件）
 
@@ -48,7 +48,7 @@ pnpm tauri build   # 打出桌面安装包（dmg）
 pnpm app:local     # 本机构建并用开发证书签名，安装到 /Applications 供自测
 ```
 
-发版走 GitHub Actions 的「Release dmg」工作流：在 Actions 页手动触发，选架构与是否草稿，它会跑完整门禁、打包 dmg 并创建 Release。签名与公证由 `APPLE_*` secrets 决定。签名身份一致的版本可在启动器内下载，点击「重启」后安装。未签名的 dmg 仍可手动安装。
+从 `v0.0.1-rc.5` 起，桌面启动器只发布 Apple 芯片版 DMG。发版时在 GitHub Actions 手动运行「Release dmg」，选择是否创建草稿或标记为预发布。工作流完成验证后，检查可执行文件为 `arm64`，再上传安装包和 SHA-256 校验文件。签名与公证由 `APPLE_*` secrets 决定。签名身份一致的版本可在启动器内下载，点击「重启」后安装。未签名的 DMG 仍可手动安装。
 
 ## 合并前检查
 
