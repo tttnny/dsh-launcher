@@ -153,13 +153,8 @@ function goBack() {
 const pickerVisible = ref(false)
 const pickerProfiles = ref<string[]>([])
 
-const startAction = useAction(
-  async (profile: string) => {
-    const instanceId = id.value
-    await api.startInstance(instanceId, profile)
-    return profile
-  },
-  { success: () => '实例已启动' },
+const startAction = useAction((profile: string) =>
+  api.startInstance(id.value, profile),
 )
 
 async function requestStart() {

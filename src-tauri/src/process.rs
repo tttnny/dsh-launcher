@@ -160,7 +160,22 @@ fn local_port_state(address: SocketAddr) -> LocalPortState {
     }
 }
 
-async fn local_listener_pids(port: u16, address: Option<SocketAddr>) -> Option<Vec<i32>> {
+#[derive(Clone, Copy)]
+struct LocalListener {
+    pid: i32,
+    address: SocketAddr,
+}
+
+impl LocalListener {
+    fn serves(self, address: SocketAddr) -> bool {
+        self.address.port() == address.port()
+            && (self.address.ip() == address.ip()
+                || (self.address.is_ipv4() == address.is_ipv4()
+                    && self.address.ip().is_unspecified()))
+    }
+}
+
+async fn local_listeners(port: u16) -> Option<Vec<LocalListener>> {
     let mut cmd = Command::new("lsof");
     hide_console(&mut cmd);
     cmd.args([
@@ -179,7 +194,7 @@ async fn local_listener_pids(port: u16, address: Option<SocketAddr>) -> Option<V
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut pids = Vec::new();
+    let mut listeners = Vec::new();
     let mut pid = None;
     let mut address_type = "";
     for line in text.lines() {
@@ -190,20 +205,112 @@ async fn local_listener_pids(port: u16, address: Option<SocketAddr>) -> Option<V
         } else if let Some(value) = line.strip_prefix('t') {
             address_type = value;
         } else if let Some(value) = line.strip_prefix('n') {
-            let matches = address.is_none_or(|address| {
-                value.parse::<SocketAddr>().ok() == Some(address)
-                    || (value.starts_with("*:")
-                        && matches!(
-                            (address.ip(), address_type),
-                            (IpAddr::V4(_), "IPv4") | (IpAddr::V6(_), "IPv6")
-                        ))
+            let address = value.parse::<SocketAddr>().ok().or_else(|| {
+                let wildcard_port = value.strip_prefix("*:")?.parse().ok()?;
+                let ip = match address_type {
+                    "IPv4" => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    "IPv6" => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    _ => return None,
+                };
+                Some(SocketAddr::new(ip, wildcard_port))
             });
-            if let Some(pid) = pid.filter(|pid| matches && !pids.contains(pid)) {
-                pids.push(pid);
+            if let (Some(pid), Some(address)) = (pid, address) {
+                listeners.push(LocalListener { pid, address });
             }
         }
     }
-    Some(pids)
+    Some(listeners)
+}
+
+fn listener_pids(listeners: impl Iterator<Item = LocalListener>) -> Vec<i32> {
+    let mut pids = Vec::new();
+    for listener in listeners {
+        if !pids.contains(&listener.pid) {
+            pids.push(listener.pid);
+        }
+    }
+    pids
+}
+
+fn endpoint_pids(listeners: &[LocalListener], address: SocketAddr) -> Vec<i32> {
+    listener_pids(
+        listeners
+            .iter()
+            .copied()
+            .filter(|listener| listener.serves(address)),
+    )
+}
+
+fn browser_address(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
+}
+
+struct LocalWebUrl {
+    url: reqwest::Url,
+    addresses: Vec<SocketAddr>,
+}
+
+impl LocalWebUrl {
+    async fn resolve(raw: &str) -> Option<Self> {
+        let mut url = reqwest::Url::parse(raw.trim()).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let port = url.port_or_known_default()?;
+        let host = url.host_str()?;
+        let addresses = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            let address = browser_address(SocketAddr::new(ip, port));
+            if ip.is_unspecified() {
+                url.set_ip_host(address.ip()).ok()?;
+            }
+            vec![address]
+        } else {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .ok()?
+            .ok()?
+            .collect()
+        };
+        Some(Self { url, addresses })
+    }
+
+    fn verified_addresses(
+        &self,
+        listeners: &[LocalListener],
+        owns_pid: impl Fn(i32) -> bool,
+    ) -> Option<Vec<SocketAddr>> {
+        let localhost = self.url.domain() == Some("localhost");
+        let mut verified = Vec::new();
+        for &address in &self.addresses {
+            if localhost && !address.ip().is_loopback() {
+                return None;
+            }
+            let pids = endpoint_pids(listeners, address);
+            if localhost && pids.is_empty() {
+                continue;
+            }
+            if pids.is_empty() || pids.into_iter().any(|pid| !owns_pid(pid)) {
+                return None;
+            }
+            verified.push(address);
+        }
+        (!verified.is_empty()).then_some(verified)
+    }
+}
+
+async fn local_listener_pids(port: u16, address: Option<SocketAddr>) -> Option<Vec<i32>> {
+    let listeners = local_listeners(port).await?;
+    Some(listener_pids(listeners.into_iter().filter(|listener| {
+        address.is_none_or(|address| listener.serves(address))
+    })))
 }
 
 async fn probe_port_owner(port: u16) -> Option<PortOwner> {
@@ -217,16 +324,30 @@ async fn probe_local_listener(port: u16, address: Option<SocketAddr>) -> Option<
         [pid, ..] if address.is_none() => *pid,
         _ => return None,
     };
+    Some(local_port_owner(pid).await)
+}
+
+async fn conflicting_local_owner(address: SocketAddr) -> Option<PortOwner> {
+    let listeners = local_listeners(address.port()).await?;
+    let pids = listener_pids(listeners.into_iter().filter(|listener| {
+        listener.serves(address)
+            || (address.ip().is_unspecified() && address.is_ipv4() == listener.address.is_ipv4())
+    }));
+    let [pid] = pids.as_slice() else { return None };
+    Some(local_port_owner(*pid).await)
+}
+
+async fn local_port_owner(pid: i32) -> PortOwner {
     let started_at = local_start_time(pid);
     let command = process_field(pid, "comm").await.unwrap_or_default();
     let args = process_field(pid, "args").await.unwrap_or_default();
     let started_at = started_at.filter(|time| local_start_time(pid) == Some(*time));
-    Some(PortOwner {
+    PortOwner {
         pid,
         command,
         args,
         started_at,
-    })
+    }
 }
 
 async fn process_field(pid: i32, field: &str) -> Option<String> {
@@ -257,7 +378,7 @@ fn pid_alive(pid: i32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn local_start_time(pid: i32) -> Option<u64> {
+fn local_process_info(pid: i32) -> Option<(i32, u64)> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     let read = unsafe {
@@ -273,23 +394,57 @@ fn local_start_time(pid: i32) -> Option<u64> {
         return None;
     }
     let info = unsafe { info.assume_init() };
-    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    Some((
+        info.pbi_ppid as i32,
+        info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+    ))
 }
 
 #[cfg(target_os = "linux")]
-fn local_start_time(pid: i32) -> Option<u64> {
+fn local_process_info(pid: i32) -> Option<(i32, u64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let started = fields.nth(17)?.parse().ok()?;
+    Some((parent, started))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn local_start_time(_pid: i32) -> Option<u64> {
+fn local_process_info(_pid: i32) -> Option<(i32, u64)> {
     None
+}
+
+fn local_start_time(pid: i32) -> Option<u64> {
+    local_process_info(pid).map(|(_, started)| started)
+}
+
+#[derive(Clone, Copy)]
+struct LocalLaunchProcess {
+    pid: i32,
+    started: u64,
+}
+
+impl LocalLaunchProcess {
+    fn includes(self, mut pid: i32) -> bool {
+        let mut last_started = u64::MAX;
+        while pid > 1 {
+            let Some((parent, started)) = local_process_info(pid) else {
+                return false;
+            };
+            if started > last_started || started < self.started {
+                return false;
+            }
+            if pid == self.pid {
+                return started == self.started;
+            }
+            if parent == pid {
+                return false;
+            }
+            pid = parent;
+            last_started = started;
+        }
+        false
+    }
 }
 
 fn signal_local_adoption(state: &AppState, id: &str, pid: i32) -> Result<Option<u64>, String> {
@@ -354,43 +509,57 @@ async fn adopt_external_process<R: tauri::Runtime>(
         return Err(local_port_occupied(address, Some(&owner)));
     };
     let data_dir = state.data_dir.clone();
-    let browser_address = match address.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => {
-            SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)
-        }
-        IpAddr::V6(ip) if ip.is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)
-        }
-        _ => address,
-    };
+    let browser_address = browser_address(address);
     let bare = format!("http://{browser_address}");
     let remembered_url = recall_url(&data_dir, instance_id);
     let auth_timeout = std::time::Duration::from_secs(if instance.port.is_some() { 1 } else { 30 });
-    let remembered = match remembered_url {
-        Some(url) if port_of_url(&url) == Some(port) => {
-            match tokio::time::timeout(auth_timeout, crate::native::NativeClient::connect(&url))
-                .await
-            {
-                Ok(Ok(_)) => Some(url),
-                Ok(Err(_)) => {
-                    forget_url(&data_dir, instance_id);
-                    None
-                }
-                Err(_) => None,
-            }
-        }
-        Some(_) => {
-            forget_url(&data_dir, instance_id);
-            None
-        }
+    let candidate = match remembered_url.as_deref() {
+        Some(url) => LocalWebUrl::resolve(url)
+            .await
+            .filter(|url| url.url.port_or_known_default() == Some(port)),
         None => None,
     };
-    if local_listener_pids(port, instance.port.map(|_| address))
-        .await
-        .as_deref()
-        != Some(&[pid])
-    {
+    let mut listeners = local_listeners(port).await.unwrap_or_default();
+    let owns_binding = |listeners: &[LocalListener]| {
+        endpoint_pids(listeners, address) == [pid]
+            && endpoint_pids(listeners, browser_address) == [pid]
+            && local_start_time(pid) == Some(started_at)
+    };
+    if !owns_binding(&listeners) {
         return Err(local_port_occupied(address, None));
+    }
+    let mut remembered = None;
+    let mut forget_remembered = remembered_url.is_some();
+    if let Some(candidate) = candidate {
+        if let Some(addresses) = candidate.verified_addresses(&listeners, |owner| owner == pid) {
+            let authenticated = tokio::time::timeout(
+                auth_timeout,
+                crate::native::NativeClient::verify_local_token(&candidate.url, &addresses),
+            )
+            .await;
+            listeners = local_listeners(port).await.unwrap_or_default();
+            match authenticated {
+                Ok(Ok(())) => {
+                    if owns_binding(&listeners)
+                        && candidate
+                            .verified_addresses(&listeners, |owner| owner == pid)
+                            .as_deref()
+                            == Some(addresses.as_slice())
+                    {
+                        remembered = Some(candidate.url.to_string());
+                        forget_remembered = false;
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => forget_remembered = false,
+            }
+        }
+    }
+    if !owns_binding(&listeners) || (instance.port.is_none() && remembered.is_none()) {
+        return Err(local_port_occupied(address, None));
+    }
+    if forget_remembered {
+        forget_url(&data_dir, instance_id);
     }
     let url = remembered.clone().unwrap_or(bare);
     let kill = Arc::new(Notify::new());
@@ -496,7 +665,7 @@ async fn adopt_external_process<R: tauri::Runtime>(
                     &state,
                     &watcher_instance,
                     &watcher_profile,
-                    address,
+                    address.port(),
                     observation,
                 )
                 .await;
@@ -526,9 +695,12 @@ async fn adopt_occupied_local_port<R: tauri::Runtime>(
     profile: &str,
     address: SocketAddr,
 ) -> Result<(), String> {
-    let owner = probe_local_listener(address.port(), Some(address))
-        .await
-        .ok_or_else(|| local_port_occupied(address, None))?;
+    let Some(owner) = probe_local_listener(address.port(), Some(address)).await else {
+        return Err(local_port_occupied(
+            address,
+            conflicting_local_owner(address).await.as_ref(),
+        ));
+    };
     adopt_external_process(app, state, inst, profile, address, owner).await
 }
 
@@ -550,9 +722,8 @@ pub async fn adopt_surviving_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
     struct Candidate {
         instance: DshInstance,
         profile: String,
-        address: SocketAddr,
+        fixed_address: Option<SocketAddr>,
         remembered: Option<String>,
-        pinned: bool,
     }
     let candidates: Vec<Candidate> = {
         let cfg = state.config.lock().unwrap();
@@ -563,49 +734,62 @@ pub async fn adopt_surviving_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
             })
             .filter_map(|inst| {
                 let remembered = recall_url(&data_dir, &inst.id);
-                let port = inst
-                    .port
-                    .or_else(|| remembered.as_deref().and_then(port_of_url))?;
+                if inst.port.is_none() && remembered.is_none() {
+                    return None;
+                }
                 let profile = recall_profile(&data_dir, &inst.id)
                     .or_else(|| inst.last_profile.clone())
                     .or_else(|| inst.default_profile.clone())
                     .unwrap_or_else(|| "web".to_string());
                 let home = cfg.homes.iter().find(|home| home.id == inst.home_id);
-                let address =
-                    local_web_address(home.map(|home| home.path.as_path()), &profile, port).ok()?;
+                let fixed_address = inst
+                    .port
+                    .map(|port| {
+                        local_web_address(home.map(|home| home.path.as_path()), &profile, port)
+                    })
+                    .transpose()
+                    .ok()?;
                 Some(Candidate {
                     instance: inst.clone(),
                     profile,
-                    address,
-                    pinned: inst.port.is_some(),
+                    fixed_address,
                     remembered,
                 })
             })
             .collect()
     };
     for c in candidates {
-        if c.pinned && !matches!(local_port_state(c.address), LocalPortState::Occupied) {
-            continue;
-        }
-        let Some(owner) =
-            probe_local_listener(c.address.port(), c.pinned.then_some(c.address)).await
-        else {
-            continue;
-        };
-        if !looks_like_dsh(&owner.command, &owner.args) {
-            continue;
-        }
-        if !c.pinned {
-            let authenticates = match c.remembered.as_deref() {
-                Some(url) => crate::native::NativeClient::connect(url).await.is_ok(),
-                None => false,
-            };
-            if !authenticates {
-                continue;
+        if let Some(address) = c.fixed_address {
+            if matches!(local_port_state(address), LocalPortState::Occupied) {
+                let _ =
+                    adopt_occupied_local_port(app, &state, &c.instance, &c.profile, address).await;
             }
+        } else if let Some(url) = c.remembered {
+            let Some(url) = LocalWebUrl::resolve(&url).await else {
+                continue;
+            };
+            let Some(port) = url.url.port_or_known_default() else {
+                continue;
+            };
+            let Some(listeners) = local_listeners(port).await else {
+                continue;
+            };
+            let Some(addresses) = url.verified_addresses(&listeners, |_| true) else {
+                continue;
+            };
+            let pids = listener_pids(
+                listeners
+                    .into_iter()
+                    .filter(|listener| addresses.iter().any(|&address| listener.serves(address))),
+            );
+            let [pid] = pids.as_slice() else {
+                continue;
+            };
+            let owner = local_port_owner(*pid).await;
+            let _ =
+                adopt_external_process(app, &state, &c.instance, &c.profile, addresses[0], owner)
+                    .await;
         }
-        let _ =
-            adopt_external_process(app, &state, &c.instance, &c.profile, c.address, owner).await;
     }
 }
 
@@ -770,7 +954,6 @@ async fn repair_remote_address(
     {
         crate::log_warn!("实例 {instance_id} 的远端运行记录没写上（{e}）");
     }
-    let local_url = local_address_for(state, instance_id, &run.host, &remote_url).await;
     let mut running = state.running.lock().await;
     let entry = running.get_mut(instance_id)?;
     let current = entry
@@ -781,8 +964,25 @@ async fn repair_remote_address(
         return Some(existing.clone());
     }
     current.remote_url = Some(remote_url.clone());
-    entry.url = local_url;
     Some(remote_url)
+}
+
+async fn repair_remote_address_and_emit<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    profile: &str,
+    run: &RemoteRun,
+) {
+    let Some(remote_url) = repair_remote_address(state, id, profile, run).await else {
+        return;
+    };
+    if let Err(e) =
+        publish_reachable_remote_url(state, id, run, &remote_url, None, NOT_RUNNING).await
+    {
+        crate::log_warn!("实例 {id} 的端口转发没建起来：{e}");
+    }
+    emit_address_found(app, state, id, run).await;
 }
 
 async fn emit_address_found<R: tauri::Runtime>(
@@ -865,13 +1065,31 @@ async fn resolve_running_url(
             .await
             .ok_or_else(|| ADDRESS_UNKNOWN.to_string())?,
     };
-    let reachable = crate::tunnel::reachable_url(state, &run.host, &remote_url).await;
+    publish_reachable_remote_url(
+        state,
+        instance_id,
+        &run,
+        &remote_url,
+        Some(&identity),
+        run_changed,
+    )
+    .await
+}
+
+async fn publish_reachable_remote_url(
+    state: &AppState,
+    instance_id: &str,
+    run: &RemoteRun,
+    remote_url: &str,
+    identity: Option<&Arc<Notify>>,
+    run_changed: &str,
+) -> Result<String, String> {
+    let reachable = crate::tunnel::reachable_url(state, &run.host, remote_url).await;
     let mut running = state.running.lock().await;
     let entry = running.get_mut(instance_id).filter(|entry| {
-        Arc::ptr_eq(&entry.kill, &identity)
+        identity.is_none_or(|identity| Arc::ptr_eq(&entry.kill, identity))
             && entry.remote.as_ref().is_some_and(|current| {
-                current.same_process(&run)
-                    && current.remote_url.as_deref() == Some(remote_url.as_str())
+                current.same_process(run) && current.remote_url.as_deref() == Some(remote_url)
             })
     });
     let Some(entry) = entry else {
@@ -2767,12 +2985,8 @@ async fn reconcile_remote_exit<R: tauri::Runtime>(
                 }
                 let discover_address = run.remote_url.is_none();
                 finish_remote_adoption(app, state, id, profile, run.clone()).await;
-                if discover_address
-                    && repair_remote_address(state, id, profile, &run)
-                        .await
-                        .is_some()
-                {
-                    emit_address_found(app, state, id, &run).await;
+                if discover_address {
+                    repair_remote_address_and_emit(app, state, id, profile, &run).await;
                 }
                 return false;
             }
@@ -2872,12 +3086,8 @@ pub(crate) async fn settle_remote_instance<R: tauri::Runtime>(
     if let Some(existing) = running_snapshot(state, &inst.id).await {
         drop(observe);
         if let Some(run) = existing.remote {
-            if run.remote_url.is_none()
-                && repair_remote_address(state, &inst.id, &existing.profile, &run)
-                    .await
-                    .is_some()
-            {
-                emit_address_found(app, state, &inst.id, &run).await;
+            if run.remote_url.is_none() {
+                repair_remote_address_and_emit(app, state, &inst.id, &existing.profile, &run).await;
             }
         }
         return InstanceState::Running;
@@ -2927,12 +3137,8 @@ pub(crate) async fn settle_remote_instance<R: tauri::Runtime>(
             }
             drop(commit);
             finish_remote_adoption(app, state, &inst.id, &profile, run.clone()).await;
-            if url.is_none()
-                && repair_remote_address(state, &inst.id, &profile, &run)
-                    .await
-                    .is_some()
-            {
-                emit_address_found(app, state, &inst.id, &run).await;
+            if url.is_none() {
+                repair_remote_address_and_emit(app, state, &inst.id, &profile, &run).await;
             }
             InstanceState::Running
         }
@@ -3187,7 +3393,12 @@ async fn start_local_instance<R: tauri::Runtime>(
     }
 
     if let (Some(path), Some(port)) = (home_path.as_deref(), web_port) {
-        crate::profile::assert_profile_lan_bind_port(path, profile, port);
+        if let Err(error) = crate::profile::assert_profile_lan_bind_port(path, profile, port) {
+            if let Some(address) = pinned_port {
+                return Err(format!("无法确认端口状态（{address}）：{error}"));
+            }
+            crate::log_warn!("实例 {instance_id} 启动前同步 Profile 端口失败：{error}");
+        }
     }
 
     if let Some(hp) = home_path.as_deref() {
@@ -3223,6 +3434,8 @@ async fn start_local_instance<R: tauri::Runtime>(
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败: {e}"))?;
     let local_pid = child.id().map(|pid| pid as i32);
+    let launched = local_pid
+        .and_then(|pid| local_start_time(pid).map(|started| LocalLaunchProcess { pid, started }));
     crate::log_info!("实例 {instance_id} 进程已拉起（profile: {profile}）");
 
     let stdout = child.stdout.take();
@@ -3293,6 +3506,7 @@ async fn start_local_instance<R: tauri::Runtime>(
                 stdout,
                 stderr,
                 pinned_port,
+                launched,
             );
             tokio::pin!(output);
             let mut output_complete = false;
@@ -3322,8 +3536,13 @@ async fn start_local_instance<R: tauri::Runtime>(
                     .flatten()
             };
             let conflict = conflict.or(drained_conflict).filter(|_| !stopped);
-            if let Some(message) = &conflict {
-                report_local_port(&waiter_app, &state, &waiter_id, message).await;
+            if let Some(address) = conflict {
+                let owner = conflicting_local_owner(address).await;
+                let message = format!(
+                    "DSH 监听失败。{}",
+                    local_port_occupied(address, owner.as_ref())
+                );
+                report_local_port(&waiter_app, &state, &waiter_id, &message).await;
             }
             let successor_port = pinned_port.filter(|_| !stopped && conflict.is_none());
             let observation = unregister_local_entry(
@@ -3356,7 +3575,7 @@ async fn start_local_instance<R: tauri::Runtime>(
                         &state,
                         &waiter_instance,
                         &waiter_profile,
-                        address,
+                        address.port(),
                         observation,
                     )
                     .await;
@@ -3388,7 +3607,8 @@ async fn read_local_launch_output<R: tauri::Runtime>(
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
     address: Option<SocketAddr>,
-) -> Option<String> {
+    launched: Option<LocalLaunchProcess>,
+) -> Option<SocketAddr> {
     let mut stdout = stdout.map(|pipe| BufReader::new(pipe).lines());
     let mut stderr = stderr.map(|pipe| BufReader::new(pipe).lines());
     let mut ready = false;
@@ -3409,13 +3629,11 @@ async fn read_local_launch_output<R: tauri::Runtime>(
         if let Some(address) =
             address.filter(|address| !ready && local_listen_conflict(&line, *address))
         {
-            return Some(format!(
-                "本机端口 {address} 已被占用，DSH 监听失败。请释放端口或修改实例端口"
-            ));
+            return Some(address);
         }
-        if is_stdout {
-            if let Some(cap) = url_re().captures(&line) {
-                if !publish_local_ready(app, state, id, kill, profile, cap[1].to_string()).await {
+        if let (true, Some(launched), Some(url)) = (is_stdout, launched, url_re().captures(&line)) {
+            if let Some(url) = verified_local_ready_url(&url[1], address, launched).await {
+                if !publish_local_ready(app, state, id, kill, profile, url).await {
                     return None;
                 }
                 ready = true;
@@ -3423,6 +3641,27 @@ async fn read_local_launch_output<R: tauri::Runtime>(
         }
     }
     None
+}
+
+async fn verified_local_ready_url(
+    raw: &str,
+    expected: Option<SocketAddr>,
+    launched: LocalLaunchProcess,
+) -> Option<String> {
+    let candidate = LocalWebUrl::resolve(raw).await?;
+    let port = candidate.url.port_or_known_default()?;
+    if expected.is_some_and(|address| address.port() != port) {
+        return None;
+    }
+    let listeners = local_listeners(port).await?;
+    if let Some(address) = expected {
+        let owners = endpoint_pids(&listeners, address);
+        if owners.is_empty() || owners.into_iter().any(|pid| !launched.includes(pid)) {
+            return None;
+        }
+    }
+    candidate.verified_addresses(&listeners, |pid| launched.includes(pid))?;
+    Some(candidate.url.to_string())
 }
 
 fn local_listen_conflict(line: &str, address: SocketAddr) -> bool {
@@ -4386,7 +4625,7 @@ fn recover_local_successor<'a, R: tauri::Runtime>(
     state: &'a State<'_, AppState>,
     previous: &'a DshInstance,
     profile: &'a str,
-    address: SocketAddr,
+    port: u16,
     observation: Arc<()>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
@@ -4399,34 +4638,44 @@ fn recover_local_successor<'a, R: tauri::Runtime>(
             let Ok(_lifecycle) = lock_lifecycle(state).await else {
                 return;
             };
-            let same_binding = state
-                .config
-                .lock()
-                .unwrap()
-                .instances
-                .iter()
-                .any(|instance| {
+            let address = {
+                let cfg = state.config.lock().unwrap();
+                let same_binding = cfg.instances.iter().any(|instance| {
                     instance.id == previous.id
                         && instance.host_id == previous.host_id
                         && instance.home_id == previous.home_id
                         && instance.version_id == previous.version_id
                         && instance.port == previous.port
                 });
-            if !same_binding
-                || !state.lifecycle.still_observing(&previous.id, &observation)
+                if !same_binding {
+                    return;
+                }
+                let home = cfg.homes.iter().find(|home| home.id == previous.home_id);
+                local_web_address(home.map(|home| home.path.as_path()), profile, port)
+            };
+            if !state.lifecycle.still_observing(&previous.id, &observation)
                 || state.running.lock().await.contains_key(&previous.id)
             {
                 return;
             }
-            let outcome = match local_port_state(address) {
-                LocalPortState::Available => format!("本机端口 {address} 当前空闲，可手动启动实例"),
-                LocalPortState::Occupied => {
-                    match adopt_occupied_local_port(app, state, previous, profile, address).await {
-                        Ok(()) => return,
-                        Err(message) => message,
+            let outcome = match address {
+                Ok(address) => match local_port_state(address) {
+                    LocalPortState::Available => {
+                        format!("本机端口 {address} 当前空闲，可手动启动实例")
                     }
-                }
-                LocalPortState::Unknown(error) => format!("无法确认端口状态（{address}）：{error}"),
+                    LocalPortState::Occupied => {
+                        match adopt_occupied_local_port(app, state, previous, profile, address)
+                            .await
+                        {
+                            Ok(()) => return,
+                            Err(message) => message,
+                        }
+                    }
+                    LocalPortState::Unknown(error) => {
+                        format!("无法确认端口状态（{address}）：{error}")
+                    }
+                },
+                Err(error) => error,
             };
             if tokio::time::Instant::now() >= deadline {
                 forget_url(&state.data_dir, &previous.id);
@@ -5528,27 +5777,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_surviving_instance_recovers_its_private_readiness_address() {
-        let fake = FakeTransport::new()
+        let fake = remote_address_recovery_answers(READY_URL).answering(FakeAnswer::Done);
+        let (state, run) = remote_address_recovery_state(&fake);
+
+        let found = reachable_url_for(&state, "i-remote").await.unwrap();
+
+        assert!(found.contains(READY_TOKEN));
+        assert_eq!(forwarded(&fake).len(), 1);
+        let written = last_write_of(&fake, &format!("{REMOTE_DATA}/running.json"));
+        let records: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(records["i-remote"]["pid"], run.pid);
+        assert_eq!(records["i-remote"]["token"], READY_TOKEN);
+        let entry = state.running.lock().await;
+        let entry = entry.get("i-remote").unwrap();
+        assert_eq!(
+            entry.remote.as_ref().unwrap().remote_url.as_deref(),
+            Some(READY_URL)
+        );
+        assert_eq!(entry.url.as_deref(), Some(found.as_str()));
+    }
+
+    fn remote_address_recovery_answers(ready_url: &str) -> Arc<FakeTransport> {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+
+        let parsed = reqwest::Url::parse(ready_url).unwrap();
+        let digest = Sha256::digest(parsed.authority());
+        let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+        FakeTransport::new()
             .answering(FakeAnswer::stdout(marked(&format!(
                 r#"{{"path":null,"data":"","ready":"{}"}}"#,
-                base64_of(READY_URL)
+                base64_of(ready_url)
             ))))
             .answering(FakeAnswer::stdout(marked(&format!(
                 r#"{{"exists":true,"data":"{}"}}"#,
                 base64_of("dsh web: http://127.0.0.1:3080/[已隐藏]\n")
             ))))
             .answering(FakeAnswer::stdout(marked(&format!(
-                r#"{{"status":303,"cookie":"{REMOTE_COOKIE}"}}"#
+                r#"{{"status":303,"cookie":"dsh-auth-{name}=v1.payload.sig"}}"#
             ))))
             .answering(FakeAnswer::failed(2, "远端没有这个文件：running.json"))
             .answering(FakeAnswer::Done)
-            .answering(FakeAnswer::Done);
+    }
+
+    fn remote_address_recovery_state(fake: &Arc<FakeTransport>) -> (AppState, RemoteRun) {
         let state = AppState {
             host_transport: fake.clone(),
             ..app_state(Vec::new(), Vec::new())
         };
         let run = remote_run();
-        state.running.lock().await.insert(
+        state.running.try_lock().unwrap().insert(
             "i-remote".into(),
             RunningInstance {
                 home_id: "h1".into(),
@@ -5561,30 +5839,96 @@ mod tests {
                 remote: Some(run.clone()),
             },
         );
+        (state, run)
+    }
 
-        let found = repair_remote_address(&state, "i-remote", "web", &run).await;
+    #[tokio::test]
+    async fn opening_a_recovered_remote_address_reports_the_first_forward_failure() {
+        for (answer, clue) in [
+            (
+                FakeAnswer::fail(crate::ssh::HostErrorKind::Auth, "Permission denied"),
+                "Permission denied",
+            ),
+            (
+                FakeAnswer::failed(
+                    255,
+                    "mux_client_read_packet: read header failed: Operation timed out",
+                ),
+                "timed out",
+            ),
+            (
+                FakeAnswer::failed(
+                    255,
+                    "mux_client_read_packet: read header failed: Broken pipe",
+                ),
+                "Broken pipe",
+            ),
+        ] {
+            let fake = remote_address_recovery_answers(READY_URL)
+                .answering(answer)
+                .answering(FakeAnswer::Done);
+            let (state, _) = remote_address_recovery_state(&fake);
 
-        assert_eq!(found.as_deref(), Some(READY_URL), "地址补回来了");
-        let written = last_write_of(&fake, &format!("{REMOTE_DATA}/running.json"));
-        let records: serde_json::Value = serde_json::from_slice(&written).unwrap();
-        assert_eq!(records["i-remote"]["pid"], run.pid);
-        assert_eq!(records["i-remote"]["token"], READY_TOKEN);
-        let entry = state.running.lock().await;
-        let entry = entry.get("i-remote").unwrap();
-        assert_eq!(
-            entry.remote.as_ref().and_then(|r| r.remote_url.as_deref()),
-            Some(READY_URL),
-            "那条运行记录也带上了地址"
-        );
-        assert!(
-            entry
-                .url
-                .as_deref()
-                .map(|u| u.contains(&format!("token={READY_TOKEN}")))
-                .unwrap_or(false),
-            "本机可达的地址也补回来了：{:?}",
-            entry.url
-        );
+            let error = reachable_url_for(&state, "i-remote").await.unwrap_err();
+
+            assert!(error.contains(clue), "{error}");
+            assert_eq!(forwarded(&fake).len(), 1);
+            let running = state.running.lock().await;
+            let entry = &running["i-remote"];
+            assert_eq!(
+                entry.remote.as_ref().unwrap().remote_url.as_deref(),
+                Some(READY_URL)
+            );
+            assert_eq!(entry.url, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_a_recovered_remote_address_stops_after_three_bind_conflicts() {
+        let ready_url = format!("http://127.0.0.1:{}/?token={READY_TOKEN}", free_port());
+        let fake = remote_address_recovery_answers(&ready_url);
+        let pauses: Vec<_> = (0..3)
+            .map(|_| {
+                let entered = Arc::new(Notify::new());
+                let release = Arc::new(Notify::new());
+                fake.answering(FakeAnswer::Paused {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    answer: Box::new(FakeAnswer::failed(
+                        255,
+                        "mux_client_forward: forwarding request failed: Port forwarding failed",
+                    )),
+                });
+                (entered, release)
+            })
+            .collect();
+        fake.answering(FakeAnswer::Done);
+        let (state, _) = remote_address_recovery_state(&fake);
+
+        let (result, _listeners) = tokio::join!(reachable_url_for(&state, "i-remote"), async {
+            let mut listeners = Vec::new();
+            for (index, (entered, release)) in pauses.into_iter().enumerate() {
+                tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                    .await
+                    .unwrap();
+                let port = fake
+                    .calls()
+                    .into_iter()
+                    .filter_map(|call| match call {
+                        FakeCall::OpenForward { forward, .. } => Some(forward.local_port),
+                        _ => None,
+                    })
+                    .nth(index)
+                    .unwrap();
+                listeners.push(TcpListener::bind(("127.0.0.1", port)).unwrap());
+                release.notify_one();
+            }
+            listeners
+        });
+
+        let error = result.unwrap_err();
+        assert!(error.contains("已尝试 3 次"), "{error}");
+        assert_eq!(forwarded(&fake).len(), 3);
     }
 
     #[tokio::test]
@@ -5840,6 +6184,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_fixed_port_refuses_to_start_if_the_managed_port_cannot_be_updated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = LifecycleFixture::new();
+        let old_port = free_port();
+        let (mut state, mut inst) = dir.fixed_port_state(
+            old_port,
+            Some("127.0.0.1"),
+            "#!/bin/sh\ntouch \"$DSH_HOME/started\"\n",
+        );
+        inst.port = Some(free_port());
+        state.config.get_mut().unwrap().instances[0].port = inst.port;
+        let patch = dir.0.join("home/profiles/web/cordis.patch.yml");
+        std::fs::set_permissions(&patch, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+
+        let error = start_instance_process(app.handle(), &state, &inst.id, "web")
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("无法确认端口状态"), "{error}");
+        assert!(
+            error.contains(&format!("监听端口 {}", inst.port.unwrap())),
+            "{error}"
+        );
+        assert!(error.contains("cordis.patch.yml"), "{error}");
+        assert!(state.running.lock().await.is_empty());
+        assert!(!dir.0.join("home/started").exists());
+    }
+
+    #[tokio::test]
     async fn local_fixed_port_reports_a_listen_conflict_after_successful_precheck() {
         use tauri::Listener;
 
@@ -5906,6 +6283,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_fixed_wildcard_reports_a_specific_listener_after_a_bind_conflict() {
+        let dir = LifecycleFixture::new();
+        let port = free_port();
+        let (state, inst) = dir.fixed_port_state(
+            port,
+            Some("0.0.0.0"),
+            &format!(
+                "#!/bin/sh\nwhile [ ! -f \"$DSH_HOME/continue\" ]; do sleep 0.05; done\n\
+                 echo 'Error: listen EADDRINUSE: address already in use 0.0.0.0:{port}' >&2\n\
+                 exec /bin/sleep 20\n"
+            ),
+        );
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+
+        start_instance_process(app.handle(), &state, &inst.id, "web")
+            .await
+            .unwrap();
+        let listener = listen_as_dsh(format!("127.0.0.1:{port}").parse().unwrap()).await;
+        std::fs::write(dir.0.join("home/continue"), "").unwrap();
+
+        dir.wait_for_log(&format!(
+            "本机端口 0.0.0.0:{port} 已被占用（pid {}",
+            listener.id().unwrap()
+        ))
+        .await;
+        let log = std::fs::read_to_string(dir.0.join("logs/local-fixed.log")).unwrap();
+        assert!(
+            log.contains("node") || log.contains("dsh-test-listener"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
     async fn local_fixed_port_reports_available_after_exit_without_restarting() {
         let dir = LifecycleFixture::new();
         let port = free_port();
@@ -5938,14 +6350,20 @@ mod tests {
         let dir = LifecycleFixture::new();
         let other_address = TcpListener::bind("[::1]:0").unwrap();
         let port = other_address.local_addr().unwrap().port();
-        let (state, inst) = dir.fixed_port_state(port, None, "#!/bin/sh\nexec node \"$@\"\n");
+        let (state, inst) = dir.fixed_port_state(port, None, "#!/bin/sh\nnode \"$@\"\n");
         let bin = version_bin(&state.config.lock().unwrap().versions[0].dir);
         std::fs::write(&bin, format!(r#"
 const fs = require('node:fs');
 const net = require('node:net');
+console.log('dsh web: http://[::1]:{port}/?token=foreign-listener');
+const wrong = net.createServer().listen(0, '127.0.0.1', () => {{
+  console.log(`dsh web: http://127.0.0.1:${{wrong.address().port}}/?token=wrong-port`);
+  fs.writeFileSync(process.env.DSH_HOME + '/early-addresses', '');
+}});
 const poll = setInterval(() => {{
+  if (process.ppid === 1 || fs.existsSync(process.env.DSH_HOME + '/exit')) process.exit(0);
   if (!fs.existsSync(process.env.DSH_HOME + '/continue')) return;
-  clearInterval(poll);
+  fs.unlinkSync(process.env.DSH_HOME + '/continue');
   net.createServer().listen({port}, '127.0.0.1', () => console.log('dsh web: http://127.0.0.1:{port}/'));
 }}, 10);
 "#)).unwrap();
@@ -5963,6 +6381,19 @@ const poll = setInterval(() => {{
         start_instance_process(app.handle(), &state, &inst.id, "web")
             .await
             .unwrap();
+        dir.wait_for_log("dsh web: http://[::1]:").await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !dir.0.join("home/early-addresses").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), ready.notified())
+                .await
+                .is_err()
+        );
         assert_eq!(
             list_statuses(&state).await[0].state,
             InstanceState::Starting
@@ -5974,7 +6405,12 @@ const poll = setInterval(() => {{
             .unwrap();
 
         assert_eq!(list_statuses(&state).await[0].state, InstanceState::Running);
+        assert_eq!(
+            list_statuses(&state).await[0].url.as_deref(),
+            Some(format!("http://127.0.0.1:{port}/").as_str())
+        );
         assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
+        std::fs::write(dir.0.join("home/exit"), "").unwrap();
         stop_instance_process(app.handle(), &state, &inst.id)
             .await
             .unwrap();
@@ -6082,15 +6518,21 @@ const poll = setInterval(() => {{
     #[tokio::test]
     async fn local_fixed_port_after_exit_reports_an_unknown_bind_state() {
         let dir = LifecycleFixture::new();
-        let port = free_port();
-        let (state, inst) = dir.fixed_port_state(port, Some("192.0.2.1"), "#!/bin/sh\nexit 17\n");
+        let (state, inst) = dir.before_local_replacement();
+        let port = inst.port.unwrap();
         let app = tauri::test::mock_app();
         app.manage(state);
         let state = app.state::<AppState>();
-        let address = format!("192.0.2.1:{port}").parse().unwrap();
-        let observation = state.lifecycle.observe(&inst.id);
-
-        recover_local_successor(app.handle(), &state, &inst, "web", address, observation).await;
+        start_instance_process(app.handle(), &state, &inst.id, "web")
+            .await
+            .unwrap();
+        let address = format!("192.0.2.1:{port}");
+        std::fs::write(
+            dir.0.join("home/profiles/web/cordis.patch.yml"),
+            "- id: webserver\n  config:\n    host: '192.0.2.1'\n",
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("home/continue"), "").unwrap();
 
         dir.wait_for_log(&format!(
             "无法确认端口状态（{address}）：{}",
@@ -6098,6 +6540,98 @@ const poll = setInterval(() => {{
         ))
         .await;
         assert!(state.running.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_fixed_takeover_does_not_send_a_stored_token_to_another_address() {
+        let dir = LifecycleFixture::new();
+        let foreign = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = foreign.local_addr().unwrap().port();
+        let mut external = listen_as_dsh(format!("[::1]:{port}").parse().unwrap()).await;
+        let (state, inst) = dir.fixed_port_state(port, Some("::1"), "#!/bin/sh\nexit 1\n");
+        remember_url(
+            &state.data_dir,
+            &inst.id,
+            &format!("http://127.0.0.1:{port}/?token=old-token"),
+            "web",
+        );
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+
+        let (adopted, request) = tokio::join!(
+            start_instance_process(app.handle(), &state, &inst.id, "web"),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(1), foreign.accept()).await
+            },
+        );
+
+        adopted.unwrap();
+        assert!(
+            request.is_err(),
+            "the stored URL pointed at the other listener"
+        );
+        assert_eq!(
+            reachable_url_for(&state, &inst.id).await.unwrap(),
+            format!("http://[::1]:{port}")
+        );
+        external.kill().await.unwrap();
+        stop_instance_process(app.handle(), &state, &inst.id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_surviving_local_random_port_authenticates_once_at_its_recorded_endpoint() {
+        let dir = LifecycleFixture::new();
+        let (mut state, inst) =
+            dir.fixed_port_state(free_port(), Some("localhost"), "#!/bin/sh\nexit 1\n");
+        state.config.get_mut().unwrap().instances[0].port = None;
+        let requests = dir.0.join("requests");
+        let mut dsh = Command::new("node")
+            .args([
+                "-e",
+                r#"
+process.title = 'dsh-test-listener';
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const server = require('node:http').createServer((request, response) => {
+  fs.appendFileSync(process.argv[1], request.url + '\n');
+  const digest = createHash('sha256').update(request.headers.host).digest('base64url');
+  response.writeHead(303, { 'Set-Cookie': `dsh-auth-${digest}=valid`, Location: '/' });
+  response.end();
+});
+server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+"#,
+            ])
+            .arg(&requests)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(dsh.stdout.take().unwrap()).lines();
+        let port = tokio::time::timeout(std::time::Duration::from_secs(3), output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let url = format!("http://localhost:{port}/?token=remembered-token");
+        remember_url(&state.data_dir, &inst.id, &url, "web");
+        let app = tauri::test::mock_app();
+        app.manage(state);
+
+        adopt_surviving_instances(app.handle()).await;
+
+        let state = app.state::<AppState>();
+        assert_eq!(reachable_url_for(&state, &inst.id).await.unwrap(), url);
+        assert_eq!(
+            std::fs::read_to_string(requests).unwrap(),
+            "/?token=remembered-token\n"
+        );
+        dsh.kill().await.unwrap();
+        stop_instance_process(app.handle(), &state, &inst.id)
+            .await
+            .unwrap();
     }
 
     async fn listen_as_dsh(address: SocketAddr) -> tokio::process::Child {

@@ -146,18 +146,24 @@ pub(crate) fn scrub_profile_port_pin(profile_dir: &Path) {
     }
 }
 
-pub(crate) fn assert_profile_lan_bind_port(home: &Path, profile: &str, port: u16) {
-    let Ok(dir) = profile_dir(home, profile) else {
-        return;
-    };
+pub(crate) fn assert_profile_lan_bind_port(
+    home: &Path,
+    profile: &str,
+    port: u16,
+) -> Result<(), String> {
+    let dir = profile_dir(home, profile)?;
     let patch = patch_path(&dir);
-    let Ok(raw) = std::fs::read_to_string(&patch) else {
-        return;
+    let raw = match std::fs::read_to_string(&patch) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("读取 {} 失败：{error}", patch.display())),
     };
     let updated = set_lan_bind_port(&raw, port);
     if updated != raw {
-        let _ = std::fs::write(&patch, updated);
+        std::fs::write(&patch, updated)
+            .map_err(|error| format!("写入 {} 的监听端口 {port} 失败：{error}", patch.display()))?;
     }
+    Ok(())
 }
 
 pub(crate) fn lan_bind_patch_path(home: &Path, profile: &str) -> Option<PathBuf> {
