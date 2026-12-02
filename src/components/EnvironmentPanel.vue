@@ -291,6 +291,13 @@ onUnmounted(() => {
               >
               <span v-else-if="!detecting" class="tag tag--danger">未安装</span>
             </div>
+            <div
+              v-if="tool.ok && tool.path"
+              class="env-path mono"
+              :title="tool.path"
+            >
+              {{ tool.path }}
+            </div>
             <div v-if="tool.broken" class="error-text">
               指定的路径已不可用，已改回自动检测
             </div>
