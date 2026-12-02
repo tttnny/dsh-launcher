@@ -10,6 +10,11 @@ How the engineering skills should consume this repo's domain documentation when 
 
 If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
 
+## 安装与远程操作
+
+- 改安装重试、目录清理、源码复用或安装结果判定时，读 [ADR-0014 安装失败语义](../adr/0014-remote-install-failure-semantics.md)。
+- 改 SSH 传输、远程命令或 Shell 脚本生成时，读 [ADR-0018 远程命令协议](../adr/0018-remote-command-protocol.md)。
+
 ## File structure
 
 Single-context repo (most repos):
