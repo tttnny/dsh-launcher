@@ -1179,7 +1179,16 @@ async fn install_remote_from_npm<R: tauri::Runtime>(
         attempt += 1;
     }
 
-    ensure_remote_pending_builds(app, state, task_id, target, layout, pnpm).await
+    ensure_remote_pending_builds(
+        app,
+        state,
+        task_id,
+        target,
+        layout,
+        pnpm,
+        BuildManifestStage::NpmInstall,
+    )
+    .await
 }
 
 async fn install_remote_from_source<R: tauri::Runtime>(
@@ -1284,7 +1293,16 @@ async fn install_remote_from_source<R: tauri::Runtime>(
     )
     .await?
     .pnpm_result(&log_path, layout)?;
-    ensure_remote_pending_builds(app, state, task_id, target, layout, pnpm).await?;
+    ensure_remote_pending_builds(
+        app,
+        state,
+        task_id,
+        target,
+        layout,
+        pnpm,
+        BuildManifestStage::SourceInstall,
+    )
+    .await?;
 
     push_task_log(app, state, task_id, "构建（pnpm run build）…").await;
     let argv = crate::remote::measured_argv(
@@ -1330,10 +1348,10 @@ async fn ensure_remote_pending_builds<R: tauri::Runtime>(
     target: &crate::ssh::RemoteHost,
     layout: &InstallLayout,
     pnpm: &Path,
+    stage: BuildManifestStage,
 ) -> Result<(), RemoteStepFailure> {
-    let modules = layout.dir.join("node_modules").join(".modules.yaml");
-    let path = modules.to_string_lossy().to_string();
-    let mut pending = remote_pending_builds(state, target, &path).await?;
+    let mut pending =
+        remote_pending_builds(app, state, task_id, target, &layout.dir, stage).await?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -1370,7 +1388,15 @@ async fn ensure_remote_pending_builds<R: tauri::Runtime>(
     )
     .await?
     .pnpm_result(&log_path, layout)?;
-    pending = remote_pending_builds(state, target, &path).await?;
+    pending = remote_pending_builds(
+        app,
+        state,
+        task_id,
+        target,
+        &layout.dir,
+        BuildManifestStage::Rebuild,
+    )
+    .await?;
     if !pending.is_empty() {
         let shown = pending
             .iter()
@@ -1387,19 +1413,42 @@ async fn ensure_remote_pending_builds<R: tauri::Runtime>(
     Ok(())
 }
 
-async fn remote_pending_builds(
+async fn remote_pending_builds<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &State<'_, AppState>,
+    task_id: &str,
     target: &crate::ssh::RemoteHost,
-    modules_yaml: &str,
+    dir: &Path,
+    stage: BuildManifestStage,
 ) -> Result<Vec<String>, RemoteStepFailure> {
-    let bytes = crate::remote::read_file_optional(&*state.host_transport, target, modules_yaml)
+    let path = dir.join(BUILD_MANIFEST_PATH);
+    let manifest = format!("远端依赖构建清单 {}", path.display());
+    let transport = &*state.host_transport;
+    let bytes = crate::remote::read_file_optional(transport, target, &path.to_string_lossy())
+        .await
+        .map_err(|e| RemoteStepFailure::unconfirmed(format!("读取{manifest} 失败：{e}")))?;
+    if let Some(bytes) = bytes {
+        return parse_pending_builds(&bytes)
+            .map_err(|e| RemoteStepFailure::failed(format!("解析{manifest} 失败：{e}")));
+    }
+
+    let missing = stage.missing_manifest(&manifest);
+    if stage != BuildManifestStage::SourceInstall {
+        return Err(RemoteStepFailure::failed(missing));
+    }
+    let lockfile = dir.join("pnpm-lock.yaml");
+    let bytes = crate::remote::read_file_optional(transport, target, &lockfile.to_string_lossy())
         .await
         .map_err(|e| {
-            RemoteStepFailure::unconfirmed(format!("读取远端依赖构建清单 {modules_yaml} 失败：{e}"))
+            RemoteStepFailure::unconfirmed(format!(
+                "{missing}。读取远端源码锁文件 {} 失败：{e}",
+                lockfile.display()
+            ))
         })?;
-    Ok(parse_pending_builds(&String::from_utf8_lossy(
-        bytes.as_deref().unwrap_or_default(),
-    )))
+    let reason = explain_source_manifest_absence(&missing, &lockfile, bytes.as_deref())
+        .map_err(RemoteStepFailure::failed)?;
+    push_task_log(app, state, task_id, &reason).await;
+    Ok(Vec::new())
 }
 
 fn remote_argv(
@@ -2256,7 +2305,15 @@ async fn install_via_pnpm<R: tauri::Runtime>(
         }
     }
 
-    ensure_pending_builds(app, state, task_id, layout, pnpm_prog).await
+    ensure_pending_builds(
+        app,
+        state,
+        task_id,
+        layout,
+        pnpm_prog,
+        BuildManifestStage::NpmInstall,
+    )
+    .await
 }
 
 async fn ensure_pending_builds<R: tauri::Runtime>(
@@ -2264,10 +2321,11 @@ async fn ensure_pending_builds<R: tauri::Runtime>(
     state: &State<'_, AppState>,
     task_id: &str,
     layout: &InstallLayout,
-    pnpm_prog: &std::path::Path,
+    pnpm_prog: &Path,
+    stage: BuildManifestStage,
 ) -> Result<(), String> {
     let dir = &layout.dir;
-    let pending = pending_builds(dir);
+    let pending = local_pending_builds(app, state, task_id, dir, stage).await?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -2291,7 +2349,7 @@ async fn ensure_pending_builds<R: tauri::Runtime>(
     crate::process::hide_console(&mut cmd);
     cmd.current_dir(dir).arg("rebuild").env("CI", "true");
     run_local_pnpm_step(app, state, task_id, layout, cmd, "pnpm rebuild").await?;
-    let still = pending_builds(dir);
+    let still = local_pending_builds(app, state, task_id, dir, BuildManifestStage::Rebuild).await?;
     if !still.is_empty() {
         let shown = still.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
         return Err(format!(
@@ -2406,7 +2464,15 @@ async fn install_version_from_repo<R: tauri::Runtime>(
     crate::toolchain::apply_pnpm_network_env(&mut cmd);
     cmd.env("CI", "true");
     run_local_pnpm_step(app, state, task_id, layout, cmd, "pnpm install（源码）").await?;
-    ensure_pending_builds(app, state, task_id, layout, &pnpm_prog).await?;
+    ensure_pending_builds(
+        app,
+        state,
+        task_id,
+        layout,
+        &pnpm_prog,
+        BuildManifestStage::SourceInstall,
+    )
+    .await?;
 
     push_task_log(app, state, task_id, "构建（pnpm run build）…").await;
     let mut cmd = tokio::process::Command::new(&pnpm_prog);
@@ -2420,22 +2486,117 @@ async fn install_version_from_repo<R: tauri::Runtime>(
     Ok(installed_version(version, dir.clone(), host_id))
 }
 
-fn pending_builds(dir: &std::path::Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(dir.join("node_modules").join(".modules.yaml")) else {
-        return Vec::new();
-    };
-    parse_pending_builds(&raw)
+const BUILD_MANIFEST_PATH: &str = "node_modules/.modules.yaml";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildManifestStage {
+    NpmInstall,
+    SourceInstall,
+    Rebuild,
 }
 
-fn parse_pending_builds(raw: &str) -> Vec<String> {
-    #[derive(Default, serde::Deserialize)]
-    struct ModulesYaml {
-        #[serde(rename = "pendingBuilds", default)]
-        pending_builds: Vec<String>,
+impl BuildManifestStage {
+    fn missing_manifest(self, manifest: &str) -> String {
+        let command = match self {
+            Self::NpmInstall => "pnpm install",
+            Self::SourceInstall => "pnpm install（源码）",
+            Self::Rebuild => "pnpm rebuild",
+        };
+        format!("{command} 后缺少{manifest}")
     }
-    serde_yaml::from_str::<ModulesYaml>(raw)
-        .map(|m| m.pending_builds)
-        .unwrap_or_default()
+}
+
+async fn local_pending_builds<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &State<'_, AppState>,
+    task_id: &str,
+    dir: &Path,
+    stage: BuildManifestStage,
+) -> Result<Vec<String>, String> {
+    let path = dir.join(BUILD_MANIFEST_PATH);
+    let manifest = format!("依赖构建清单 {}", path.display());
+    let bytes = read_local_build_file(&path).map_err(|e| format!("读取{manifest} 失败：{e}"))?;
+    if let Some(bytes) = bytes {
+        return parse_pending_builds(&bytes).map_err(|e| format!("解析{manifest} 失败：{e}"));
+    }
+
+    let missing = stage.missing_manifest(&manifest);
+    if stage != BuildManifestStage::SourceInstall {
+        return Err(missing);
+    }
+    let lockfile = dir.join("pnpm-lock.yaml");
+    let bytes = read_local_build_file(&lockfile)
+        .map_err(|e| format!("{missing}。读取源码锁文件 {} 失败：{e}", lockfile.display()))?;
+    let reason = explain_source_manifest_absence(&missing, &lockfile, bytes.as_deref())?;
+    push_task_log(app, state, task_id, &reason).await;
+    Ok(Vec::new())
+}
+
+fn read_local_build_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Error, ErrorKind};
+
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => std::fs::read(path).map(Some),
+        Ok(_) => Err(Error::new(ErrorKind::InvalidData, "该路径不是普通文件")),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            for entry in path.ancestors() {
+                match std::fs::symlink_metadata(entry) {
+                    Ok(metadata) if metadata.is_symlink() => {
+                        std::fs::metadata(entry)?;
+                    }
+                    Ok(_) => break,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn parse_pending_builds(raw: &[u8]) -> Result<Vec<String>, String> {
+    let manifest = serde_yaml::from_slice(raw).map_err(|e| e.to_string())?;
+    let serde_yaml::Value::Mapping(mut manifest) = manifest else {
+        return Err("清单必须是键值映射".to_string());
+    };
+    match manifest.remove("pendingBuilds") {
+        Some(pending) => serde_yaml::from_value(pending).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn explain_source_manifest_absence(
+    missing: &str,
+    lockfile: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<String, String> {
+    let path = lockfile.display();
+    let bytes =
+        bytes.ok_or_else(|| format!("{missing}。找不到源码锁文件 {path}，无法确认缺失原因"))?;
+    // A successful frozen install can omit .modules.yaml when the checkout has no external packages.
+    let lock: serde_yaml::Mapping = serde_yaml::from_slice(bytes)
+        .map_err(|e| format!("{missing}。解析源码锁文件 {path} 失败：{e}"))?;
+    let has_version = lock
+        .get("lockfileVersion")
+        .is_some_and(|value| value.is_string() || value.is_number());
+    let has_importers = lock
+        .get("importers")
+        .and_then(|value| value.as_mapping())
+        .is_some_and(|importers| !importers.is_empty());
+    let no_packages = ["packages", "snapshots"].into_iter().all(|key| {
+        lock.get(key)
+            .is_none_or(|value| value.as_mapping().is_some_and(|map| map.is_empty()))
+    });
+    if has_version && has_importers && no_packages {
+        Ok(format!(
+            "{missing}。源码锁文件 {path} 没有外部依赖可补建，继续构建源码"
+        ))
+    } else {
+        Err(format!(
+            "{missing}。源码锁文件 {path} 无法证明没有外部依赖，无法确认缺失原因"
+        ))
+    }
 }
 
 enum StreamPipe {
@@ -2831,23 +2992,21 @@ mod tests {
     "default": "https://registry.npmjs.org/"
   }
 }"#;
-        assert!(parse_pending_builds(raw).is_empty());
+        assert!(parse_pending_builds(raw.as_bytes()).unwrap().is_empty());
     }
 
     #[test]
     fn pending_builds_reads_populated_block_list() {
         let raw = "pendingBuilds:\n  - koffi@3.2.1\n  - protobufjs@7.6.6\npublicHoistPattern: []\n";
         assert_eq!(
-            parse_pending_builds(raw),
+            parse_pending_builds(raw.as_bytes()).unwrap(),
             vec!["koffi@3.2.1".to_string(), "protobufjs@7.6.6".to_string()]
         );
     }
 
     #[test]
-    fn pending_builds_missing_or_garbage_means_nothing_pending() {
-        assert!(parse_pending_builds("").is_empty());
-        assert!(parse_pending_builds("not yaml: [unclosed").is_empty());
-        assert!(parse_pending_builds("{\"other\": 1}").is_empty());
+    fn a_valid_build_manifest_can_omit_the_pending_builds_key() {
+        assert!(parse_pending_builds(br#"{"other": 1}"#).unwrap().is_empty());
     }
 
     fn test_tmp_dir() -> PathBuf {
@@ -3236,7 +3395,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             &fake,
             "Done in 30.9s using pnpm v12.11.2\n<<<DSH-EXIT>>>0<<<DSH-END>>>\n",
         );
-        fake.answering(FakeAnswer::failed(2, "没有模块清单"));
+        fake.answering(empty_build_manifest_reply());
         let app = install_app(state_with(fake.clone()));
         running_install_task(&app, "t-1").await;
         let state = app.state::<AppState>();
@@ -3408,7 +3567,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 fake.answering(FakeAnswer::stdout(marked(r#"{"data":"e30="}"#)))
                     .answering(FakeAnswer::Pid(4242))
                     .answering(FakeAnswer::stdout(tail(EXIT_OK)))
-                    .answering(FakeAnswer::failed(2, "没有模块清单"))
+                    .answering(empty_build_manifest_reply())
                     .answering(FakeAnswer::Pid(4243))
                     .answering(FakeAnswer::stdout(tail(EXIT_FAILED)));
             }
@@ -3442,30 +3601,210 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
     }
 
     #[tokio::test]
+    async fn remote_source_install_can_explain_a_missing_build_manifest_from_the_lockfile() {
+        const EMPTY_LOCK: &[u8] = b"lockfileVersion: '9.0'\nimporters:\n  .: {}\n";
+        const NONEMPTY_LOCK: &[u8] =
+            b"lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages:\n  koffi@3.2.1: {}\n";
+        let success = || {
+            FakeAnswer::stdout(crate::remote::testing::tail_stdout_after_exit(
+                "<<<DSH-EXIT>>>0<<<DSH-END>>>\n",
+                0,
+            ))
+        };
+        for (lockfile, can_build) in [
+            (None, true),
+            (Some(EMPTY_LOCK), true),
+            (Some(NONEMPTY_LOCK), false),
+        ] {
+            let fake = FakeTransport::new();
+            fake.answering(FakeAnswer::stdout(crate::remote::testing::file_stdout(
+                b"{}",
+            )))
+            .answering(FakeAnswer::Pid(4242))
+            .answering(success());
+            if let Some(contents) = lockfile {
+                fake.answering(FakeAnswer::failed(2, "没有模块清单"))
+                    .answering(FakeAnswer::stdout(crate::remote::testing::file_stdout(
+                        contents,
+                    )));
+            } else {
+                fake.answering(empty_build_manifest_reply());
+            }
+            if can_build {
+                fake.answering(FakeAnswer::Pid(4243))
+                    .answering(success())
+                    .answering(FakeAnswer::stdout(marked(&format!(
+                        r#"{{"versions":[{{"name":"0.1.0-rc.6","dir":"{REMOTE_DATA_DIR}/versions/0.1.0-rc.6","bin_ready":true}}]}}"#
+                    ))));
+            }
+            let app = install_app(state_with(fake.clone()));
+            running_install_task(&app, "t-1").await;
+            let state = app.state::<AppState>();
+            let layout =
+                install_layout(&remote_host(), Path::new("/launcher"), "0.1.0-rc.6").unwrap();
+            let result = run_remote_install_steps(
+                app.handle(),
+                &state,
+                "t-1",
+                &remote_target(),
+                &layout,
+                Path::new("/usr/bin/pnpm"),
+                "0.1.0-rc.6",
+                false,
+            )
+            .await;
+            let tasks = state.tasks.lock().await;
+            let logs = &tasks["t-1"].logs;
+            if can_build {
+                assert!(result.is_ok(), "{result:?}");
+                let explained = logs.iter().any(|line| line.contains("没有外部依赖可补建"));
+                assert_eq!(explained, lockfile.is_some(), "{logs:?}");
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    err.contains("pnpm install（源码） 后缺少远端依赖构建清单"),
+                    "{err}"
+                );
+                assert!(err.contains("pnpm-lock.yaml"), "{err}");
+                assert!(
+                    !logs.iter().any(|line| line.contains("pnpm run build")),
+                    "{logs:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_install_task_fails_when_the_build_manifest_cannot_be_parsed() {
+        for bytes in [
+            b"pendingBuilds: [unclosed".as_slice(),
+            b"pendingBuilds: [42]",
+            b"pendingBuilds: scalar",
+            b"pendingBuilds: [invalid-\xff]",
+            b"# only a comment",
+        ] {
+            let (fake, task) = remote_install_with_build_manifest([FakeAnswer::stdout(
+                crate::remote::testing::file_stdout(bytes),
+            )])
+            .await;
+            assert_remote_manifest_failure(&fake, task, "解析远端依赖构建清单");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_install_task_fails_when_the_build_manifest_is_missing() {
+        let (fake, task) =
+            remote_install_with_build_manifest([FakeAnswer::failed(2, "没有模块清单")]).await;
+        assert_remote_manifest_failure(&fake, task, "pnpm install 后缺少远端依赖构建清单");
+    }
+
+    #[tokio::test]
     async fn a_failed_pending_builds_read_does_not_mark_the_install_complete() {
-        let fake = FakeTransport::new();
-        answer_install_start(&fake);
-        fake.answering(FakeAnswer::stdout(
-            crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
-        ))
-        .answering(FakeAnswer::failed(3, "Permission denied"));
-        let (state, root, host) = state_for_install(fake.clone(), "modules-read");
-        let app = install_app(state);
-        running_install_task(&app, "t-1").await;
-        let state = app.state::<AppState>();
+        for (answer, detail) in [
+            (
+                FakeAnswer::failed(3, "Permission denied"),
+                "Permission denied",
+            ),
+            (
+                FakeAnswer::fail(crate::ssh::HostErrorKind::Unreachable, "connection closed"),
+                "connection closed",
+            ),
+            (
+                FakeAnswer::stdout(marked(r#"{"data":"invalid base64"}"#)),
+                "文件内容无法解码",
+            ),
+        ] {
+            let (fake, task) = remote_install_with_build_manifest([answer]).await;
+            assert!(
+                task.message.as_deref().unwrap_or_default().contains(detail),
+                "{task:?}"
+            );
+            assert_remote_manifest_failure(&fake, task, "读取远端依赖构建清单");
+        }
+    }
 
-        let err = install_version_remote(app.handle(), &state, "t-1", &host, "0.1.0-rc.6")
-            .await
-            .unwrap_err();
+    #[tokio::test]
+    async fn remote_install_tasks_rebuild_only_when_the_build_manifest_lists_pending_packages() {
+        let (_, task) = remote_install_with_build_manifest([empty_build_manifest_reply()]).await;
+        assert_eq!(task.state, TaskState::Done, "{task:?}");
+        assert!(!task.logs.iter().any(|line| line.contains("pnpm rebuild")));
 
+        let retry_manifest = |after_rebuild| {
+            [
+                FakeAnswer::stdout(crate::remote::testing::file_stdout(
+                    b"pendingBuilds: [koffi@3.2.1]",
+                )),
+                FakeAnswer::Pid(4243),
+                FakeAnswer::stdout(crate::remote::testing::tail_stdout_after_exit(
+                    "<<<DSH-EXIT>>>0<<<DSH-END>>>\n",
+                    0,
+                )),
+                after_rebuild,
+            ]
+        };
+        let (fake, task) =
+            remote_install_with_build_manifest(retry_manifest(empty_build_manifest_reply())).await;
+        assert_eq!(task.state, TaskState::Done, "{task:?}");
+        assert!(fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, FakeCall::Spawn(script)
+            if script.contains("-rebuild.log"))));
+        assert!(task
+            .logs
+            .iter()
+            .any(|line| line.contains("依赖构建脚本补建完成")));
+
+        let (fake, task) = remote_install_with_build_manifest(retry_manifest(FakeAnswer::failed(
+            2,
+            "没有模块清单",
+        )))
+        .await;
+        assert_remote_manifest_failure(&fake, task, "pnpm rebuild 后缺少远端依赖构建清单");
+    }
+
+    fn assert_remote_manifest_failure(fake: &Arc<FakeTransport>, task: TaskInfo, expected: &str) {
+        assert_eq!(task.state, TaskState::Error);
+        let err = task.message.unwrap();
         assert!(
-            err.contains("读取远端依赖构建清单") && err.contains("Permission denied"),
+            err.contains(expected) && err.contains(".modules.yaml"),
             "{err}"
         );
         assert!(matches!(fake.calls().last(), Some(FakeCall::Run(script))
             if script.contains("node_modules/.modules.yaml")));
-        assert!(!removed_anything(&fake));
+        assert!(!removed_anything(fake));
+    }
+
+    async fn remote_install_with_build_manifest(
+        replies: impl IntoIterator<Item = FakeAnswer>,
+    ) -> (Arc<FakeTransport>, TaskInfo) {
+        let fake = FakeTransport::new();
+        answer_install_tools_registry_and_claim(&fake, true);
+        answer_one_install_round(&fake, "<<<DSH-EXIT>>>0<<<DSH-END>>>\n");
+        for reply in replies {
+            fake.answering(reply);
+        }
+        fake.answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)))
+            .answering(FakeAnswer::stdout(marked(&format!(
+                r#"{{"path":"{REMOTE_DATA_DIR}/homes/0.1.0-rc.6"}}"#
+            ))))
+            .answering(FakeAnswer::stdout(marked(r#"{"profiles":["web"]}"#)));
+        let tag = format!("build-manifest-{}", uuid::Uuid::new_v4().simple());
+        let (state, root, host) = state_for_install(fake.clone(), &tag);
+        let app = install_app(state);
+        let state = app.state::<AppState>();
+        let id = start_create_instance_task(
+            app.handle().clone(),
+            app.state::<AppState>(),
+            "0.1.0-rc.6".to_string(),
+            "0.1.0-rc.6".to_string(),
+            Some(host.id),
+        )
+        .await
+        .unwrap();
+        let task = wait_for_install(&state, &id, |task| !task.holds_install_slot()).await;
         std::fs::remove_dir_all(root).unwrap();
+        (fake, task)
     }
 
     fn state_for_install(
@@ -3527,6 +3866,12 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             r#"{{"complete":false,"rebuildable":{rebuildable}}}"#
         ))))
         .answering(FakeAnswer::stdout(marked(r#"["0.1.0-rc.6"]"#)));
+    }
+
+    fn empty_build_manifest_reply() -> FakeAnswer {
+        FakeAnswer::stdout(crate::remote::testing::file_stdout(
+            br#"{"pendingBuilds":[]}"#,
+        ))
     }
 
     fn answer_install_start(fake: &Arc<FakeTransport>) {
@@ -3648,7 +3993,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 0,
             ),
         ))
-        .answering(FakeAnswer::failed(2, "没有模块清单"))
+        .answering(empty_build_manifest_reply())
         .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
         let (state, root, host) = state_for_install(fake.clone(), "follow-timeout");
         let app = install_app(state);
@@ -3743,7 +4088,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             .answering(FakeAnswer::stdout(
                 crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
             ))
-            .answering(FakeAnswer::failed(2, "没有模块清单"))
+            .answering(empty_build_manifest_reply())
             .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
         running_install_task(&app, "t-3").await;
         install_version_remote(app.handle(), &state, "t-3", &host, "0.1.0-rc.6")
@@ -3760,7 +4105,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
         fake.answering(FakeAnswer::stdout(
             crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
         ))
-        .answering(FakeAnswer::failed(2, "没有模块清单"))
+        .answering(empty_build_manifest_reply())
         .answering(FakeAnswer::fail(
             crate::ssh::HostErrorKind::Unreachable,
             "完成状态回执丢失",
@@ -3844,7 +4189,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
         fake.answering(FakeAnswer::stdout(
             crate::remote::testing::tail_stdout_after_exit("<<<DSH-EXIT>>>0<<<DSH-END>>>\n", 0),
         ))
-        .answering(FakeAnswer::failed(2, "没有模块清单"))
+        .answering(empty_build_manifest_reply())
         .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
         let (state, root, host) = state_for_install(fake, "inherit-settings");
         let new_version = "0.1.0-rc.6";
@@ -4011,7 +4356,11 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
         let count = root.join(format!("runs-{tag}"));
         let gate = match accepts {
             Some(name) => format!(
-                "if grep -q '{name}: true' {} 2>/dev/null; then echo 'Done in 1.2s using pnpm v12.11.2'; exit 0; fi\n",
+                "if grep -q '{name}: true' {} 2>/dev/null; then\n\
+                 mkdir -p \"$3/node_modules\"\n\
+                 printf 'pendingBuilds: []\\n' > \"$3/node_modules/.modules.yaml\"\n\
+                 echo 'Done in 1.2s using pnpm v12.11.2'\n\
+                 exit 0\nfi\n",
                 manifest.display()
             ),
             None => String::new(),
@@ -4253,6 +4602,120 @@ exit {exit_code}
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_local_install_task_reports_an_unreadable_build_manifest() {
+        let task = local_install_with_build_manifest(r#"mkdir "$manifest""#, "exit 1").await;
+        assert_eq!(task.state, TaskState::Error);
+        let error = task.message.unwrap();
+        assert!(
+            error.contains("读取依赖构建清单") && error.contains(".modules.yaml"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_install_tasks_rebuild_only_when_the_build_manifest_lists_pending_packages() {
+        const EMPTY: &str = r#"printf '{"pendingBuilds":[]}\n' > "$manifest""#;
+        const PENDING: &str = r#"printf 'pendingBuilds: [koffi@3.2.1]\n' > "$manifest""#;
+
+        let task = local_install_with_build_manifest(EMPTY, "exit 1").await;
+        assert_eq!(task.state, TaskState::Done, "{task:?}");
+        assert!(!task.logs.iter().any(|line| line.contains("pnpm rebuild")));
+
+        let task = local_install_with_build_manifest(PENDING, EMPTY).await;
+        assert_eq!(task.state, TaskState::Done, "{task:?}");
+        assert!(task
+            .logs
+            .iter()
+            .any(|line| line.contains("依赖构建脚本补建完成")));
+
+        for (install, rebuild, expected) in [
+            (":", "exit 1", "pnpm install 后缺少依赖构建清单"),
+            (
+                r#"printf '[]\n' > "$manifest""#,
+                "exit 1",
+                "解析依赖构建清单",
+            ),
+            (
+                PENDING,
+                r#"rm "$manifest""#,
+                "pnpm rebuild 后缺少依赖构建清单",
+            ),
+        ] {
+            let task = local_install_with_build_manifest(install, rebuild).await;
+            assert_eq!(task.state, TaskState::Error);
+            let error = task.message.unwrap();
+            assert!(
+                error.contains(expected) && error.contains(".modules.yaml"),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    async fn local_install_with_build_manifest(install: &str, rebuild: &str) -> TaskInfo {
+        let mut state = state_with(crate::remote::testing::idle());
+        let root = state.data_dir.clone();
+        let tools = root.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let node = tools.join("node");
+        let pnpm = tools.join("pnpm");
+        write_test_tool(&tools.join("npm"), r#"printf '["0.1.0-rc.6"]'"#);
+        write_test_tool(
+            &node,
+            r#"
+mkdir -p "$DSH_HOME/profiles/web"
+printf '{}\n' > "$DSH_HOME/profiles/web/package.json"
+printf 'dsh web: http://127.0.0.1:8080/?token=fixture-secret\n'
+"#,
+        );
+        write_test_tool(
+            &pnpm,
+            &format!(
+                r#"
+case "$1" in
+    --version) printf '12.11.2\n' ;;
+    install)
+        cd "$3"
+        mkdir -p node_modules/@deepseek-ai/dsh/lib
+        printf 'fixture\n' > node_modules/@deepseek-ai/dsh/lib/bin.js
+        manifest=node_modules/.modules.yaml
+        {install}
+        ;;
+    rebuild)
+        manifest=node_modules/.modules.yaml
+        {rebuild}
+        ;;
+    *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        let host = &mut state.config.get_mut().unwrap().hosts[0];
+        host.toolchain_overrides.node = Some(node.clone());
+        host.toolchain_overrides.pnpm = Some(pnpm);
+        host.toolchain.node = Some(crate::config::BoundTool {
+            path: node,
+            version: "v26.0.0".to_string(),
+        });
+        let app = install_app(state);
+        let state = app.state::<AppState>();
+        let id = start_create_instance_task(
+            app.handle().clone(),
+            app.state::<AppState>(),
+            "0.1.0-rc.6".to_string(),
+            "0.1.0-rc.6".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let task = wait_for_install(&state, &id, |task| !task.holds_install_slot()).await;
+        std::fs::remove_dir_all(root).unwrap();
+        task
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn local_install_can_retry_after_template_failure_and_cancellation() {
         let root = local_install_scratch("template-retry");
         let mut state = state_with(crate::remote::testing::idle());
@@ -4278,6 +4741,7 @@ if [ "$1" = "--version" ]; then printf '12.11.2\n'; exit; fi
 case " $* " in *" --registry https://registry.example.invalid/npm "*) ;; *) exit 1 ;; esac
 mkdir -p "$3/node_modules/@deepseek-ai/dsh/lib"
 printf 'fixture\n' > "$3/node_modules/@deepseek-ai/dsh/lib/bin.js"
+printf 'pendingBuilds: []\n' > "$3/node_modules/.modules.yaml"
 "#,
         );
         write_test_tool(&node, "echo 'fixture template failure' >&2; exit 1");
