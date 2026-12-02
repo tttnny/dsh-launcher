@@ -98,6 +98,10 @@ test('toolchain and file-opening calls send the keys declared by Rust', () => {
     'open_launcher_log',
     'open_instance_log',
     'open_instance_directory',
+    'instance_remote_location',
+    'get_instance_address',
+    'peek_window_action',
+    'acknowledge_window_action',
   ]
   for (const name of relevant) {
     const [, module] = registered.find((entry) => entry[2] === name)
@@ -111,7 +115,15 @@ test('toolchain and file-opening calls send the keys declared by Rust', () => {
     assert.ok(signature, `Missing Rust signature for ${name}`)
     const [, attribute, params] = signature
     const rustKeys = [...params.matchAll(/(\w+):\s*(\w+(?:::\w+)?)/g)]
-      .filter(([, , type]) => type !== 'State' && type !== 'tauri::AppHandle')
+      .filter(
+        ([, , type]) =>
+          ![
+            'State',
+            'AppHandle',
+            'tauri::AppHandle',
+            'tauri::WebviewWindow',
+          ].includes(type),
+      )
       .map(([, key]) =>
         attribute.includes('"snake_case"')
           ? key

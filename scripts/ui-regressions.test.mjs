@@ -148,6 +148,12 @@ if (scenario === 'save') {
 }
 if (scenario === 'address' || scenario === 'remote-address') {
   api.listInstanceStatus = async () => fixture.address ? [fixture.address] : []
+  api.getInstanceAddress = async (id) => {
+    if (fixture.addressError) throw new Error(fixture.addressError)
+    const address = fixture.reachableAddress ?? fixture.address
+    if (address?.id !== id || !address.url) throw new Error('当前没有可复制的本机地址')
+    return address.url
+  }
 }
 if (scenario === 'avatar') {
   fixture.iconReads = 0
@@ -210,7 +216,16 @@ if (scenario.startsWith('launch')) {
     fixture.notify = callback
     return () => {}
   }
-  api.takeWindowAction = async () => fixture.actions.shift()
+  let nextActionId = 1
+  api.peekWindowAction = async () => {
+    const action = fixture.actions[0]
+    return action ? { id: String(nextActionId), action } : null
+  }
+  api.acknowledgeWindowAction = async (id) => {
+    if (id !== String(nextActionId)) throw new Error('unexpected window action')
+    fixture.actions.shift()
+    nextActionId++
+  }
   api.startInstance = async (id, profile) => {
     fixture.starts.push({ id, profile })
     fixture.status({ id, profile, state: 'starting', url: null, exit_code: null })
@@ -1258,6 +1273,23 @@ test(
       )
 
       await runScenario(
+        'preview reads the remote location using instanceId',
+        async () => {
+          await goto('remote-location-contract')
+          const location = await evaluate(
+            `await (await import('/api/index.ts')).api.instanceRemoteLocation('i-remote')`,
+          )
+          assert.equal(location.host_id, 'host-aliyun')
+          await assert.rejects(
+            evaluate(
+              `await (await import('/api/tauri.ts')).call('instance_remote_location', { instance_id: 'i-remote' })`,
+            ),
+            /instanceId/,
+          )
+        },
+      )
+
+      await runScenario(
         'preview downloads report progress through the public API',
         async () => {
           await goto('download-contract')
@@ -1418,6 +1450,36 @@ test(
       )
 
       await runScenario(
+        'changing the local npm registry and switching back reads a fresh list',
+        async () => {
+          await goto('local-registry-cache', '#/settings')
+          const queries = await evaluate(`await (async () => {
+            const { useLauncherStore } = await import('/stores/launcher.ts')
+            const { api } = await import('/api/index.ts')
+            const store = useLauncherStore()
+            await store.init()
+            const hostId = store.currentHostId
+            const calls = []
+            api.fetchGithubVersions = async () => []
+            api.fetchAvailableVersions = async () => {
+              const { registry } = store.hostById(hostId)
+              calls.push(registry)
+              return [{ version: '1.2.' + calls.length }]
+            }
+            for (const registry of ['https://a.invalid', 'https://b.invalid', 'https://a.invalid']) {
+              store.setHosts(store.hosts.map(host => host.id === hostId ? { ...host, registry } : host))
+              await store.refreshRemoteVersions()
+            }
+            return [calls, store.remoteVersions[0].version]
+          })()`)
+          assert.deepEqual(queries, [
+            ['https://a.invalid', 'https://b.invalid', 'https://a.invalid'],
+            '1.2.3',
+          ])
+        },
+      )
+
+      await runScenario(
         'shared registries reuse one request and render before GitHub',
         async () => {
           await goto('catalog-shared', '#/install')
@@ -1541,9 +1603,13 @@ test(
           await click(dropdown, '复制地址')
           await check('fixture.clipboard.length === 1')
           await status(45102, false)
+          await evaluate(
+            `fixture.reachableAddress = { ...fixture.address, url: 'http://127.0.0.1:45112' }`,
+          )
           await more()
           await click(dropdown, '复制地址')
           await check('fixture.clipboard.length === 2')
+          await evaluate('delete fixture.reachableAddress')
           const remoteMenu =
             '.instance-row:has(.inst-name[title="服务器实例"]) [title="更多操作"]'
           await evaluate(`location.hash = '#/instances'`)
@@ -1553,16 +1619,17 @@ test(
           await check('fixture.clipboard.length === 3')
           assert.deepEqual(await evaluate('fixture.clipboard'), [
             'http://127.0.0.1:45101',
-            'http://127.0.0.1:45102',
+            'http://127.0.0.1:45112',
             'http://127.0.0.1:45103',
           ])
-          await evaluate('fixture.address = null')
+          await evaluate(`fixture.addressError = '当前没有可复制的本机地址'`)
           await click(remoteMenu)
           await click(dropdown, '复制地址')
           await check(
             hasText('当前没有可复制的本机地址', '.arco-message-error'),
           )
           assert.equal(await evaluate('fixture.clipboard.length'), 3)
+          await evaluate('delete fixture.addressError')
           await evaluate(`location.hash = '#/instances/i-main'`)
           await check(hasText('主实例', '.detail-page'))
           await evaluate(`fixture.address = {

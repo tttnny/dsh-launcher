@@ -147,9 +147,10 @@ async function drainWindowActions() {
   try {
     while (windowActionsPending && !windowActionsDisposed) {
       windowActionsPending = false
-      const action = await api.takeWindowAction()
-      if (!action || windowActionsDisposed) continue
+      const queued = await api.peekWindowAction()
+      if (!queued || windowActionsDisposed) continue
       windowActionsPending = true
+      const { action, id } = queued
       switch (action.kind) {
         case 'navigate': {
           const target = resolveMenuRoute(action.value)
@@ -183,6 +184,7 @@ async function drainWindowActions() {
           break
         }
       }
+      await api.acknowledgeWindowAction(id)
     }
   } catch (error) {
     Message.error(`读取菜单操作和启动请求失败：${error}`)

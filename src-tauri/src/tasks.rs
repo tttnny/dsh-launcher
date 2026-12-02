@@ -580,6 +580,7 @@ async fn commit_installed_instance(
         host,
         ..
     } = *request;
+    let _lifecycle = crate::process::lock_lifecycle(state).await?;
     let mut tasks = state.tasks.lock().await;
     let task = tasks
         .get_mut(task_id)
@@ -1695,7 +1696,7 @@ async fn follow_remote_log<R: tauri::Runtime>(
                     continue;
                 }
                 return Err(RemoteStepFailure::unconfirmed(format!(
-                    "{what} 读取远端日志失败：{e}。读不到日志不等于命令失败：那台机器上它可能还在跑。"
+                    "{what} 读取远端日志失败：{e}。读不到日志不等于命令失败：那台机器上它可能还在跑。远端日志：{log_path}"
                 )));
             }
         };
@@ -1960,8 +1961,9 @@ static OUT_OF_MEMORY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::n
         r"spawn\s+.+\s+ENOMEM(?::\s|$)|",
         r"(?:out of memory|cannot allocate memory|memory allocation(?: of [0-9]+ bytes)? failed)[.!]?$)|",
         r#"(?:code[:=]|npm (?:ERR!|error) code)\s+['\"]?ENOMEM(?:['\"]?[\s,}]|$)|"#,
-        r"FATAL ERROR:\s+(?:(?:Reached heap limit|Ineffective mark-compacts near heap limit) )?",
-        r"(?:Allocation failed - )?(?:JavaScript heap|process) out of memory\b|",
+        r"FATAL ERROR:\s+(?:(?:[^\r\n]+ )?Allocation failed - |",
+        r"(?:Reached heap limit|Ineffective mark-compacts near heap limit) )?",
+        r"(?:JavaScript heap|process) out of memory\b|",
         r"(?:kernel:\s+|\[[0-9. ]+\]\s+)?(?:oom-kill:constraint=|(?:Memory cgroup )?Out of memory: Killed process [0-9]+|",
         r"[A-Za-z0-9_./-]+ invoked oom-killer:)|",
         r"(?:[^:]+: )?(?:fork: |virtual memory exhausted: )?Cannot allocate memory$|",
@@ -4541,6 +4543,11 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 134,
             ),
             (
+                "v8-zone-memory",
+                "FATAL ERROR: Zone Allocation failed - process out of memory",
+                134,
+            ),
+            (
                 "kernel-memory",
                 "kernel: oom-kill:constraint=CONSTRAINT_MEMCG,task=node,pid=123",
                 137,
@@ -4746,6 +4753,10 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
 
         assert!(err.contains("读取远端日志失败"), "{err}");
         assert!(
+            err.contains(&format!("{REMOTE_DATA_DIR}/logs/install-t-1-npm-1.log")),
+            "{err}"
+        );
+        assert!(
             !removed_anything(&fake),
             "读不到日志时那台机器上可能还在装，版本目录要留下：{:?}",
             fake.calls()
@@ -4940,6 +4951,90 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             .calls()
             .iter()
             .any(|call| matches!(call, FakeCall::Spawn(_))));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_install_commits_its_inherited_home_after_other_bindings_finish_changing() {
+        let (state, root, host) = state_for_install(FakeTransport::new(), "inherit-after-removal");
+        {
+            let mut initial = state.config.lock().unwrap();
+            for name in ["old", "kept"] {
+                initial.homes.push(DshHome {
+                    id: name.into(),
+                    name: name.into(),
+                    path: PathBuf::from(format!("{REMOTE_DATA_DIR}/homes/{name}")),
+                    host_id: host.id.clone(),
+                });
+            }
+            let version = DshVersion {
+                id: "v-old".into(),
+                version: "1.0.0".into(),
+                dir: PathBuf::from(format!("{REMOTE_DATA_DIR}/versions/1.0.0")),
+                host_id: host.id.clone(),
+            };
+            initial.versions.push(version.clone());
+            initial.instances.push(DshInstance {
+                id: "i-old".into(),
+                name: "old".into(),
+                version_id: version.id,
+                home_id: "old".into(),
+                host_id: host.id.clone(),
+                env_overrides: Default::default(),
+                default_profile: None,
+                last_profile: None,
+                icon: None,
+                port: None,
+            });
+        }
+        let app = install_app(state);
+        running_install_task(&app, "t-1").await;
+        let state = app.state::<AppState>();
+        let removal = crate::process::lock_lifecycle(&state).await.unwrap();
+        let request = InstallRequest {
+            task_id: "t-1",
+            name: "new",
+            version: "2.0.0",
+            reserved_home_path: None,
+            host: &host,
+        };
+        let installed = DshVersion {
+            id: "v-new".into(),
+            version: request.version.into(),
+            dir: PathBuf::from(format!("{REMOTE_DATA_DIR}/versions/2.0.0")),
+            host_id: host.id.clone(),
+        };
+        let mut finish = std::pin::pin!(commit_installed_instance(
+            &state, &request, &installed, false, None
+        ));
+        assert!(matches!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+                finish.as_mut(),
+                cx
+            )))
+            .await,
+            std::task::Poll::Pending
+        ));
+        crate::commands::commit_config(&state, |cfg| {
+            cfg.instances[0].home_id = "kept".into();
+            cfg.homes.retain(|home| home.id != "old");
+            Ok(())
+        })
+        .unwrap();
+        drop(removal);
+        let id = finish.await.unwrap().unwrap();
+        assert_eq!(
+            state
+                .config
+                .lock()
+                .unwrap()
+                .instances
+                .iter()
+                .find(|instance| instance.id == id)
+                .unwrap()
+                .home_id,
+            "kept"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5464,6 +5559,7 @@ exit 1
         for evidence in [
             "ERR_PNPM_ENOMEM mmap failed",
             "Error: spawn /Applications/Tools Folder/node ENOMEM",
+            "FATAL ERROR: Zone Allocation failed - process out of memory",
         ] {
             let (root, layout, failed) =
                 local_install_failure_case(evidence, "exit 1", false).await;

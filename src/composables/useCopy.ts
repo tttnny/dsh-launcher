@@ -33,10 +33,8 @@ export function useCopy() {
 
   function copyInstanceAddress(instanceId: string, isCurrent = () => true) {
     return copy(async () => {
-      const statuses = await api.listInstanceStatus()
+      const url = await api.getInstanceAddress(instanceId)
       if (!isCurrent()) throw new Error('实例已切换，请重新复制')
-      const url = statuses.find((status) => status.id === instanceId)?.url
-      if (!url) throw new Error('当前没有可复制的本机地址')
       return url
     }, '地址已复制')
   }

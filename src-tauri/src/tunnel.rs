@@ -845,10 +845,20 @@ mod tests {
         let remote_url = std::env::var("DSH_LAUNCHER_TEST_SSH_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:22/".to_string());
         let far_log = std::env::var("DSH_LAUNCHER_TEST_SSH_LOG").ok();
-        let socket_dir = std::path::PathBuf::from("/tmp").join(format!(
-            "d9{}",
-            uuid::Uuid::new_v4().simple().to_string().split_at(6).0
-        ));
+        let configured_dir = std::env::var_os("DSH_LAUNCHER_TEST_SSH_DATA_DIR");
+        let socket_dir = configured_dir
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .join("tmp")
+                    .join(format!(
+                        "d9{}",
+                        uuid::Uuid::new_v4().simple().to_string().split_at(6).0
+                    ))
+            });
         let host = RemoteHost::of(
             &Host {
                 id: "host-real".into(),
@@ -928,7 +938,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(!port_answers(port), "退出时本机端口要一起放掉");
-        std::fs::remove_dir_all(&socket_dir).ok();
+        if configured_dir.is_none() {
+            std::fs::remove_dir_all(&socket_dir).ok();
+        }
     }
 
     #[tokio::test]

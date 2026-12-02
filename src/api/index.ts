@@ -147,7 +147,10 @@ export const api = {
     call<PendingIconCleanup[]>('list_pending_icon_cleanup'),
   discardPendingIconCleanup: (id: string) =>
     call<void>('discard_pending_icon_cleanup', { id }),
-  takeWindowAction: () => call<WindowAction | null>('take_window_action'),
+  peekWindowAction: () =>
+    call<{ id: string; action: WindowAction } | null>('peek_window_action'),
+  acknowledgeWindowAction: (id: string) =>
+    call<void>('acknowledge_window_action', { id }),
   subscribeWindowActions: (cb: () => void) =>
     isTauri ? subscribeTauriWindowActions(cb) : Promise.resolve(() => {}),
 
@@ -160,6 +163,8 @@ export const api = {
     }),
   stopInstance: (id: string) => call<void>('stop_instance', { id }),
   restartInstance: (id: string) => call<void>('restart_instance', { id }),
+  getInstanceAddress: (id: string) =>
+    call<string>('get_instance_address', { id }),
   openInstanceWindow: (id: string) =>
     call<void>('open_instance_window', { id }),
   openExternal: (url: string) => call<void>('open_external', { url }),

@@ -338,7 +338,10 @@ export const useLauncherStore = defineStore('launcher', {
       delete this.versionsByHost[hostId]
       delete this.homeErrors[hostId]
       delete this.versionErrors[hostId]
-      const source = `remote:${hostId}`
+      this.dropRegistryCache(`remote:${hostId}`)
+    },
+
+    dropRegistryCache(source: string) {
       delete this.registryReads[source]
       delete this.registryVersions[source]
       delete this.remoteErrors[source]
@@ -370,6 +373,10 @@ export const useLauncherStore = defineStore('launcher', {
           before.registry !== host.registry
         if (!changed) continue
         this.dropHostCache(host.id)
+        if (host.builtin && registrySource(before) !== registrySource(host)) {
+          this.dropRegistryCache(registrySource(before))
+          this.dropRegistryCache(registrySource(host))
+        }
         if (host.id === this.currentHostId) currentWentStale = true
       }
       this.hosts = hosts

@@ -1605,10 +1605,12 @@ export async function mockCall<T>(
       }
       return undefined as T
     }
+    case 'get_instance_address':
     case 'open_instance_window': {
       const id = String(args?.id ?? '')
       const url = db.running[id]?.url
       if (!url) fail('实例未在运行或尚未就绪')
+      if (cmd === 'get_instance_address') return url as T
       window.open(url, '_blank', 'noopener,noreferrer')
       return undefined as T
     }
@@ -1633,8 +1635,11 @@ export async function mockCall<T>(
       return LOCAL_DATA_DIR as T
     }
     case 'instance_remote_location': {
-      const inst = db.instances.find((i) => i.id === String(args?.instanceId))
-      const home = db.homes.find((h) => h.id === inst?.home_id)
+      const instanceId = args?.instanceId
+      if (typeof instanceId !== 'string') fail('缺少有效的 instanceId 参数')
+      const inst = db.instances.find((i) => i.id === instanceId)
+      if (!inst) fail('实例不存在')
+      const home = db.homes.find((h) => h.id === inst.home_id)
       const host = hostOf(db, home?.host_id ?? LOCAL_HOST_ID)
       if (host.builtin) fail('本机实例的目录就在这台 Mac 上，用「打开目录」')
       const path = String(home?.path ?? '')
@@ -1664,8 +1669,10 @@ export async function mockCall<T>(
     }
     case 'get_launcher_directory':
       return LOCAL_DATA_DIR as T
-    case 'take_window_action':
+    case 'peek_window_action':
       return null as T
+    case 'acknowledge_window_action':
+      return undefined as T
     case 'list_pending_icon_cleanup':
       return [] as T
     case 'discard_pending_icon_cleanup':

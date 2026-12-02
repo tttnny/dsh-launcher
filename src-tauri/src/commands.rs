@@ -981,8 +981,16 @@ async fn remove_version_in<R: tauri::Runtime>(
         .builtin
         .then(|| crate::pathlink::home_dir().ok())
         .flatten();
-    removal.finish(state, local_home.as_deref()).await?;
+    let pending_icons = removal.finish(state, local_home.as_deref()).await?;
     drop(_lifecycle);
+    if !pending_icons.is_empty() {
+        let _icon_files = state.lifecycle.icon_files.lock().await;
+        for icon in &pending_icons {
+            if let Some(warning) = crate::icons::cleanup_warning_locked(state, Some(icon)).await {
+                crate::log_warn!("{warning}");
+            }
+        }
+    }
     crate::tray::rebuild_tray_menu(app).await;
     Ok(())
 }
@@ -1054,7 +1062,11 @@ impl VersionRemoval {
         })
     }
 
-    async fn finish(&self, state: &AppState, local_home: Option<&Path>) -> Result<(), String> {
+    async fn finish(
+        &self,
+        state: &AppState,
+        local_home: Option<&Path>,
+    ) -> Result<Vec<crate::config::PendingIconCleanup>, String> {
         let home = self.home.as_deref().filter(|path| {
             let cfg = state.config.lock().unwrap();
             let unused = dedicated_home_users(&cfg, &self.host, &self.version.id, path)
@@ -1085,7 +1097,17 @@ impl VersionRemoval {
             remove_remote_version_dirs(state, &self.host, &paths).await
         };
         result.map_err(|e| format!("删除版本未完成，保留版本记录，可重试：{e}"))?;
-        commit_config(state, |cfg| {
+        let pending_icons = commit_config(state, |cfg| {
+            let pending_icons: Vec<_> = cfg
+                .instances
+                .iter()
+                .filter(|instance| self.instance_ids.contains(&instance.id))
+                .filter_map(|instance| crate::icons::instance_icon_path(cfg, instance))
+                .map(|path| crate::config::PendingIconCleanup::new(&self.host, path))
+                .collect();
+            for icon in &pending_icons {
+                icon.enqueue(cfg);
+            }
             cfg.instances.retain(|i| !self.instance_ids.contains(&i.id));
             if cfg
                 .settings
@@ -1101,13 +1123,13 @@ impl VersionRemoval {
                 cfg.homes
                     .retain(|h| h.host_id != self.host.id || !self.home_ids.contains(&h.id));
             }
-            Ok(())
+            Ok(pending_icons)
         })
         .map_err(|e| format!("目录已清理，但保存版本删除结果失败，可重试：{e}"))?;
         for id in &self.instance_ids {
             crate::icons::forget_icon(id);
         }
-        Ok(())
+        Ok(pending_icons)
     }
 }
 
@@ -1965,6 +1987,15 @@ pub async fn refresh_instance_status(
             Ok(())
         }
     }
+}
+
+#[tauri::command]
+pub async fn get_instance_address(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
+    process::reachable_url_and_emit(&app, &state, &id).await
 }
 
 #[tauri::command]
@@ -5220,6 +5251,10 @@ mod tests {
         std::fs::create_dir_all(dedicated.join("sessions")).unwrap();
         std::fs::write(dedicated.join("sessions/fixture"), "kept").unwrap();
         cfg.homes[0].path = dedicated.clone();
+        cfg.instances[0].icon = Some("local".into());
+        let removed_icon = crate::icons::instance_icon_path(&cfg, &cfg.instances[0]).unwrap();
+        std::fs::create_dir_all(removed_icon.parent().unwrap()).unwrap();
+        std::fs::write(&removed_icon, "fixture icon").unwrap();
         cfg.versions.push(DshVersion {
             id: "v-other".into(),
             version: "2.0".into(),
@@ -5241,6 +5276,10 @@ mod tests {
         assert_eq!(cfg.versions[0].id, "v-other");
         assert_eq!(cfg.instances[0].id, "i-other");
         assert_eq!(cfg.homes[0].id, "h-lab");
+        let [pending] = cfg.pending_icon_cleanup.as_slice() else {
+            panic!("实例随版本删除时应保存待清理图标");
+        };
+        assert_eq!(pending.path, removed_icon);
         assert_eq!(
             std::fs::read_to_string(dedicated.join("sessions/fixture")).unwrap(),
             "kept"
