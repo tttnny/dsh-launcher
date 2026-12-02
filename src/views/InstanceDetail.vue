@@ -42,6 +42,20 @@ const versionName = computed(() => version.value?.version ?? '未知版本')
 const homeName = computed(() => home.value?.name ?? '未知数据目录')
 const homePath = computed(() => home.value?.path ?? '')
 const isRemote = computed(() => !!host.value && !host.value.builtin)
+const remoteAddressForDisplay = computed(() => {
+  const address = status.value.remote_url?.trim()
+  if (!isRemote.value || !address) return ''
+  try {
+    const url = new URL(address)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+    const defaultPort = url.port
+      ? ''
+      : (address.match(/^https?:\/\/[^/?#\\]+(:\d+)(?=[/?#\\]|$)/i)?.[1] ?? '')
+    return `${url.origin}${defaultPort}${url.pathname}`
+  } catch {
+    return ''
+  }
+})
 
 const statusTitle = computed(() =>
   status.value.state === 'unreachable'
@@ -662,9 +676,22 @@ function confirmDelete() {
             <span class="section-title">运行状态</span>
           </div>
           <div class="surface">
+            <div v-if="remoteAddressForDisplay" class="field-row">
+              <div class="field-row-info">
+                <span class="field-label">远端位置</span>
+                <span class="field-hint">DSH 在远程主机上的监听地址</span>
+              </div>
+              <div class="field-value">
+                <span class="mono remote-addr">{{
+                  remoteAddressForDisplay
+                }}</span>
+              </div>
+            </div>
             <div class="field-row">
               <div class="field-row-info">
-                <span class="field-label">地址</span>
+                <span class="field-label">{{
+                  isRemote ? '本机可达的地址' : '地址'
+                }}</span>
                 <span class="field-hint"
                   >在这个 Mac 上打开实例的浏览器地址</span
                 >
@@ -683,6 +710,7 @@ function confirmDelete() {
                     <DlIcon name="external" :size="14" />
                   </button>
                 </template>
+                <span v-else-if="isRemote" class="muted">不可用</span>
                 <span v-else class="muted">—</span>
               </div>
             </div>
@@ -1151,6 +1179,10 @@ function confirmDelete() {
   min-width: 0;
   max-width: 62%;
   text-align: right;
+}
+
+.remote-addr {
+  overflow-wrap: anywhere;
 }
 
 .addr {

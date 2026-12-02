@@ -138,7 +138,7 @@ if (scenario === 'save') {
     })
   }
 }
-if (scenario === 'address') {
+if (scenario === 'address' || scenario === 'remote-address') {
   api.listInstanceStatus = async () => fixture.address ? [fixture.address] : []
 }
 if (scenario === 'avatar') {
@@ -201,6 +201,8 @@ if (scenario.startsWith('launch')) {
       fixture.status({ id, profile, state: 'exited', url: null, exit_code: 17 })
     }
   }
+}
+if (scenario === 'remote-address' || scenario.startsWith('launch')) {
   api.openInstanceWindow = async (id) => { fixture.opens.push(id) }
 }
 if (['tasks', 'cancel', 'complete'].includes(scenario)) {
@@ -1301,6 +1303,91 @@ test(
           assert.equal(
             await evaluate('fixture.clipboard[3]'),
             'http://127.0.0.1:45104',
+          )
+        },
+      )
+
+      await runScenario(
+        '50 在实例详情区分远端位置与本机可达的地址',
+        async () => {
+          await goto('remote-address', '#/instances/i-remote')
+          async function showAddresses(
+            remoteAddress,
+            localAddress,
+            id = 'i-remote',
+          ) {
+            await evaluate(`fixture.address = {
+              id: ${JSON.stringify(id)}, state: 'running', profile: 'web', exit_code: null,
+              remote_url: ${JSON.stringify(remoteAddress)},
+              url: ${JSON.stringify(localAddress)},
+            }; fixture.status(fixture.address)`)
+          }
+          const addressRow = (label) =>
+            `[...document.querySelectorAll('.detail-page .field-row')].find(
+              row => row.querySelector('.field-label')?.innerText === ${JSON.stringify(label)})`
+          async function expectAddress(label, address) {
+            await check(
+              `${addressRow(label)}?.querySelector('.field-value')?.innerText.trim() === ${JSON.stringify(address)}`,
+            )
+          }
+
+          await showAddresses(
+            'http://remote-user:remote-pass@127.0.0.1:3080/dsh?token=remote-token#private',
+            'http://127.0.0.1:3080/dsh?token=local-token',
+          )
+          await expectAddress('远端位置', 'http://127.0.0.1:3080/dsh')
+          await expectAddress(
+            '本机可达的地址',
+            'http://127.0.0.1:3080/dsh?token=local-token',
+          )
+
+          const forwarded = 'http://127.0.0.1:41080/dsh?token=local-token'
+          await showAddresses(
+            'http://192.0.2.10:80/dsh?token=remote-token',
+            forwarded,
+          )
+          await expectAddress('远端位置', 'http://192.0.2.10:80/dsh')
+          await expectAddress('本机可达的地址', forwarded)
+          await click('.detail-page .field-value [title="复制地址"]')
+          await check('fixture.clipboard.length === 1')
+          assert.deepEqual(await evaluate('fixture.clipboard'), [forwarded])
+          await click('.detail-page .field-value [title="打开"]')
+          await check('fixture.opens[0] === "i-remote"')
+
+          await showAddresses(
+            'http://192.0.2.10:3080/dsh?token=remote-token',
+            null,
+          )
+          await expectAddress('远端位置', 'http://192.0.2.10:3080/dsh')
+          await expectAddress('本机可达的地址', '不可用')
+          assert.equal(
+            await evaluate(
+              `${addressRow('本机可达的地址')}?.querySelectorAll('button').length`,
+            ),
+            0,
+          )
+
+          await showAddresses(null, forwarded)
+          await expectAddress('本机可达的地址', forwarded)
+          await check(`!(${addressRow('远端位置')})`)
+          await showAddresses(null, null)
+          await expectAddress('本机可达的地址', '不可用')
+
+          await showAddresses('http://192.0.2.10:3080/dsh', null)
+          await expectAddress('远端位置', 'http://192.0.2.10:3080/dsh')
+          await evaluate("location.hash = '#/instances'")
+          await check(hasText('服务器实例', '.instance-row'))
+          assert.equal(
+            await evaluate(hasText('192.0.2.10:3080', '.app-shell')),
+            false,
+          )
+
+          await evaluate("location.hash = '#/instances/i-main'")
+          await check(hasText('主实例', '.detail-page'))
+          await showAddresses(null, 'http://127.0.0.1:45104', 'i-main')
+          await expectAddress('地址', 'http://127.0.0.1:45104')
+          await check(
+            `!(${addressRow('远端位置')}) && !(${addressRow('本机可达的地址')})`,
           )
         },
       )
