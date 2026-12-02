@@ -49,6 +49,10 @@ function changeDb(change) {
 }
 changeDb((db) => {
   db.hosts[0].data_dir = '/fixture/stale-local-path'
+  if (scenario === 'preview-contract') {
+    db.hosts.push({ ...db.hosts.find((host) => host.id === 'host-aliyun'),
+      id: 'host-no-sample', display_name: '无样本主机', ssh_target: 'no-sample' })
+  }
   db.homes.push(remoteHome)
   db.versions.push(remoteVersion)
   if (scenario === 'catalog') {
@@ -265,6 +269,27 @@ if (scenario === 'catalog-shared') {
 await import('/main.ts')
 </script>`
 
+const desktopContractPage = `<!doctype html><meta charset="utf-8">
+<script type="module">
+const calls = []
+const paths = ['/fixture/data', '/fixture/data/logs/latest.log', '/fixture/data/logs']
+window.__TAURI_INTERNALS__ = {
+  invoke: async (name, args) => {
+    calls.push([name, args])
+    return paths[calls.length - 1]
+  },
+}
+window.fixture = (async () => {
+  const { api } = await import('/api/index.ts')
+  const results = [
+    await api.openLauncherDirectory(),
+    await api.openLauncherLog(),
+    await api.openInstanceLog('i-main'),
+  ]
+  return { calls, results }
+})()
+</script>`
+
 async function until(check, description) {
   for (let count = 0; count < 100; count += 1) {
     if (await check()) return
@@ -412,9 +437,17 @@ test(
             configureServer(server) {
               server.middlewares.use(
                 '/__ui-regression',
-                (_request, response) => {
+                (request, response) => {
                   response.setHeader('Content-Type', 'text/html; charset=utf-8')
-                  response.end(fixturePage)
+                  const scenario = new URL(
+                    request.url,
+                    'http://localhost',
+                  ).searchParams.get('scenario')
+                  response.end(
+                    scenario === 'desktop-contract'
+                      ? desktopContractPage
+                      : fixturePage,
+                  )
                 },
               )
             },
@@ -1057,6 +1090,93 @@ test(
             ['数据目录（可选）', true],
             ['额外环境变量（可选）', true],
           ])
+        },
+      )
+
+      await runScenario(
+        '60 browser preview distinguishes missing samples and desktop actions',
+        async () => {
+          await goto('preview-contract', '#/machines/host-local')
+          const toolPath = (path) =>
+            `!!document.querySelector('.env-path[title="${path}"]')`
+          await check(toolPath('/usr/local/bin/node'))
+          await check(toolPath('/usr/local/bin/pnpm'))
+          await evaluate(`location.hash = '#/machines/host-aliyun'`)
+          await check(
+            toolPath('/home/demo/.nvm/versions/node/v22.14.0/bin/node'),
+          )
+          await check(toolPath('/home/demo/.local/share/pnpm/pnpm'))
+          const override = await evaluate(`await (async () => {
+            const { api } = await import('/api/index.ts')
+            return api.setToolchainOverride('pnpm', '/fixture/pnpm', 'host-aliyun')
+          })()`)
+          assert.equal(override.host_id, 'host-aliyun')
+          assert.equal(override.pnpm.manual_path, '/fixture/pnpm')
+          await evaluate(`location.hash = '#/machines/host-no-sample'`)
+          await check(hasText('无模拟探测样本', '.env-error'))
+          assert.equal(await evaluate(hasText('未安装')), false)
+          await evaluate(`location.hash = '#/machines/host-local'`)
+          await check(toolPath('/usr/local/bin/node'))
+          await check(toolPath('/usr/local/bin/pnpm'))
+          assert.equal(
+            await evaluate('!!document.querySelector(".env-error")'),
+            false,
+          )
+
+          for (const [action, scenario] of [
+            ['打开目录', 'open-data-dir'],
+            ['查看运行日志', 'open-launcher-log'],
+          ]) {
+            await goto(scenario, '#/settings')
+            await click('button', action)
+            await check(hasText('仅桌面支持', '.arco-message-error'))
+            assert.equal(await evaluate(hasText('已打开')), false)
+          }
+          await goto('open-instance-list-log')
+          await click('.instance-row [title="更多操作"]')
+          await click(dropdown, '查看日志')
+          await check(hasText('仅桌面支持', '.arco-message-error'))
+          assert.equal(await evaluate(hasText('已在访达中定位日志')), false)
+
+          await goto('open-instance-detail-log', '#/instances/i-main')
+          await more()
+          await click(dropdown, '查看日志')
+          await check(hasText('仅桌面支持', '.arco-message-error'))
+          assert.equal(await evaluate(hasText('已在访达中定位日志')), false)
+        },
+      )
+
+      await runScenario(
+        'preview downloads report progress through the public API',
+        async () => {
+          await goto('download-contract')
+          const progress = await evaluate(`await (async () => {
+          const { api } = await import('/api/index.ts')
+          const values = []
+          await api.downloadLauncherUpdate('1.0.0', value => values.push(value))
+          return values
+        })()`)
+          assert.ok(progress.some((value) => value > 0 && value <= 100))
+        },
+      )
+
+      await runScenario(
+        '60 desktop API forwards file-opening calls and returns the native paths',
+        async () => {
+          await goto('desktop-contract', '#/', false)
+          const result = await evaluate('await window.fixture')
+          assert.deepEqual(result, {
+            calls: [
+              ['open_launcher_directory', {}],
+              ['open_launcher_log', {}],
+              ['open_instance_log', { instanceId: 'i-main' }],
+            ],
+            results: [
+              '/fixture/data',
+              '/fixture/data/logs/latest.log',
+              '/fixture/data/logs',
+            ],
+          })
         },
       )
 

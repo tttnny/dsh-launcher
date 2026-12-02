@@ -2383,19 +2383,31 @@ fn reveal_log_file(
     _app: &tauri::AppHandle,
     log_path: std::path::PathBuf,
 ) -> Result<String, String> {
+    reveal_log_file_with(
+        log_path,
+        |path| {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .status()
+        },
+        |path| open::that(path),
+    )
+}
+
+fn reveal_log_file_with(
+    log_path: std::path::PathBuf,
+    reveal: impl FnOnce(&std::path::Path) -> std::io::Result<std::process::ExitStatus>,
+    open: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<String, String> {
     let path_str = log_path.to_string_lossy().to_string();
     if log_path.exists() {
         crate::log_info!("在访达中定位日志文件 {path_str}");
-        let status = std::process::Command::new("open")
-            .arg("-R")
-            .arg(&log_path)
-            .spawn()
-            .and_then(|mut c| c.wait());
-        if status.is_ok() {
+        if reveal(&log_path).is_ok_and(|status| status.success()) {
             return Ok(path_str);
         }
         crate::log_warn!("open -R 失败，改用默认打开方式");
-        open::that(&log_path).map_err(|e| format!("打开日志文件失败: {e}"))?;
+        open(&log_path).map_err(|e| format!("打开日志文件失败: {e}"))?;
         Ok(path_str)
     } else {
         let dir = log_path
@@ -2403,7 +2415,7 @@ fn reveal_log_file(
             .map(|d| d.to_path_buf())
             .unwrap_or_default();
         crate::log_info!("日志文件不存在，打开日志目录 {}", dir.display());
-        open::that(&dir).map_err(|e| format!("打开日志目录失败: {e}"))?;
+        open(&dir).map_err(|e| format!("打开日志目录失败: {e}"))?;
         Ok(dir.to_string_lossy().to_string())
     }
 }
@@ -5604,6 +5616,80 @@ mod tests {
         let err = instance_location_for(&state, "i1").unwrap_err();
 
         assert!(err.contains("打开目录"), "{err}");
+    }
+
+    #[test]
+    fn reveal_log_file_returns_the_existing_log_path_when_reveal_succeeds() {
+        let data = ScratchDir::new("reveal-log-success");
+        let log_path = data.path().join("latest.log");
+        std::fs::write(&log_path, "log entry").unwrap();
+
+        let path = reveal_log_file_with(
+            log_path.clone(),
+            |path| {
+                assert_eq!(path, log_path);
+                Ok(std::process::ExitStatus::default())
+            },
+            |_| panic!("must skip the fallback when reveal succeeds"),
+        )
+        .unwrap();
+
+        assert_eq!(path, log_path.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reveal_log_file_uses_the_default_opener_after_a_nonzero_exit() {
+        let data = ScratchDir::new("reveal-log-fallback");
+        let log_path = data.path().join("latest.log");
+        std::fs::write(&log_path, "log entry").unwrap();
+        let reject_reveal = |path: &std::path::Path| {
+            assert_eq!(path, log_path);
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 1"])
+                .status()
+        };
+
+        let mut fallback_used = false;
+        let path = reveal_log_file_with(log_path.clone(), reject_reveal, |path| {
+            assert_eq!(path, log_path);
+            fallback_used = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(fallback_used);
+        assert_eq!(path, log_path.to_string_lossy());
+
+        let err = reveal_log_file_with(log_path.clone(), reject_reveal, |path| {
+            assert_eq!(path, log_path);
+            Err(std::io::Error::other("opener failed"))
+        })
+        .unwrap_err();
+        assert_eq!(err, "打开日志文件失败: opener failed");
+    }
+
+    #[test]
+    fn reveal_log_file_opens_the_parent_directory_for_a_missing_log() {
+        let data = ScratchDir::new("reveal-log-missing");
+        let log_path = data.path().join("latest.log");
+        let skip_reveal = |_: &std::path::Path| panic!("must skip reveal when the log is missing");
+
+        let mut directory_opened = false;
+        let path = reveal_log_file_with(log_path.clone(), skip_reveal, |path| {
+            assert_eq!(path, data.path());
+            directory_opened = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(directory_opened);
+        assert_eq!(path, data.path().to_string_lossy());
+
+        let err = reveal_log_file_with(log_path, skip_reveal, |path| {
+            assert_eq!(path, data.path());
+            Err(std::io::Error::other("opener failed"))
+        })
+        .unwrap_err();
+        assert_eq!(err, "打开日志目录失败: opener failed");
     }
 
     #[test]
