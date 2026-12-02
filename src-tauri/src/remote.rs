@@ -207,6 +207,41 @@ pub struct TailChunk {
     pub ready_url: Option<String>,
 }
 
+pub(crate) struct InstallLogPage {
+    pub bytes: Vec<u8>,
+    pub offset: u64,
+    pub alive: bool,
+}
+
+struct TailBytes {
+    bytes: Vec<u8>,
+    offset: u64,
+    alive: bool,
+    ready_url: Option<String>,
+}
+
+impl TailBytes {
+    fn into_text(self) -> TailChunk {
+        TailChunk {
+            text: String::from_utf8_lossy(&self.bytes).into_owned(),
+            offset: self.offset,
+            alive: self.alive,
+            ready_url: self.ready_url,
+        }
+    }
+
+    fn into_install_page(self, requested_offset: u64) -> Result<InstallLogPage, HostError> {
+        let offset = requested_offset
+            .checked_add(self.bytes.len() as u64)
+            .ok_or_else(|| HostError::remote_command("远端安装日志的读取位置超出范围"))?;
+        Ok(InstallLogPage {
+            bytes: self.bytes,
+            offset,
+            alive: self.alive,
+        })
+    }
+}
+
 pub const MAX_TAIL_BYTES: usize = 256 * 1024;
 
 const WAIT_OVERHEAD_SECS: u64 = 30;
@@ -230,6 +265,7 @@ pub async fn tail(
         wait_secs,
     )
     .await
+    .map(TailBytes::into_text)
 }
 
 pub(crate) async fn tail_instance(
@@ -247,6 +283,25 @@ pub(crate) async fn tail_instance(
         wait_secs,
     )
     .await
+    .map(TailBytes::into_text)
+}
+
+pub(crate) async fn read_install_log_page(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    log_path: &str,
+    offset: u64,
+    pid: i32,
+    wait_secs: u64,
+) -> Result<InstallLogPage, HostError> {
+    read_tail(
+        transport,
+        host,
+        install_log_page_script(log_path, offset, pid, wait_secs),
+        wait_secs,
+    )
+    .await?
+    .into_install_page(offset)
 }
 
 async fn read_tail(
@@ -254,7 +309,14 @@ async fn read_tail(
     host: &RemoteHost,
     script: String,
     wait_secs: u64,
-) -> Result<TailChunk, HostError> {
+) -> Result<TailBytes, HostError> {
+    let out = transport
+        .run(host, RemoteCall::within(script, budget_for(wait_secs)))
+        .await?;
+    decode_tail(&out)
+}
+
+fn decode_tail(out: &RemoteOutput) -> Result<TailBytes, HostError> {
     #[derive(Deserialize)]
     struct Chunk {
         offset: u64,
@@ -263,16 +325,13 @@ async fn read_tail(
         #[serde(default)]
         ready: String,
     }
-    let out = transport
-        .run(host, RemoteCall::within(script, budget_for(wait_secs)))
-        .await?;
-    let chunk: Chunk = parse_marked(&out)?;
+    let chunk: Chunk = parse_marked(out)?;
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(chunk.data.as_bytes())
         .map_err(|e| HostError::remote_command(format!("远端日志无法解码：{e}")))?;
-    Ok(TailChunk {
-        text: String::from_utf8_lossy(&bytes).to_string(),
+    Ok(TailBytes {
+        bytes,
         offset: chunk.offset,
         alive: chunk.alive,
         ready_url: decode_ready_url(&chunk.ready)?,
@@ -2268,6 +2327,7 @@ dsh_offset=%%OFFSET%%
 dsh_pid=%%PID%%
 dsh_wait=%%WAIT%%
 dsh_max=%%MAX%%
+dsh_skip_backlog=%%SKIP_BACKLOG%%
 
 dsh_alive() {
   if [ "$dsh_pid" -le 0 ]; then return 0; fi
@@ -2289,7 +2349,8 @@ done
 
 dsh_end=$(dsh_size) || exit 3
 dsh_from=$((dsh_offset + 1))
-if [ "$dsh_end" -gt "$dsh_offset" ] && [ $((dsh_end - dsh_offset)) -gt "$dsh_max" ]; then
+if [ "$dsh_skip_backlog" = true ] && [ "$dsh_end" -gt "$dsh_offset" ] &&
+   [ $((dsh_end - dsh_offset)) -gt "$dsh_max" ]; then
   dsh_from=$((dsh_end - dsh_max + 1))
 fi
 dsh_data=$(
@@ -2628,9 +2689,25 @@ fn instance_tail_script(
     wait_secs: u64,
     read_ready: &str,
 ) -> String {
+    tail_script_with(log_path, offset, pid, wait_secs, read_ready, true)
+}
+
+fn install_log_page_script(log_path: &str, offset: u64, pid: i32, wait_secs: u64) -> String {
+    tail_script_with(log_path, offset, pid, wait_secs, "dsh_ready=", false)
+}
+
+fn tail_script_with(
+    log_path: &str,
+    offset: u64,
+    pid: i32,
+    wait_secs: u64,
+    read_ready: &str,
+    skip_backlog: bool,
+) -> String {
     fill(
         TAIL,
         &[
+            ("%%SKIP_BACKLOG%%", skip_backlog.to_string()),
             ("%%LOG%%", quote(log_path)),
             ("%%OFFSET%%", offset.to_string()),
             ("%%PID%%", pid.to_string()),
@@ -5251,6 +5328,78 @@ const wait = setInterval(() => {
         let parsed: serde_json::Value = parse_marked(&again).unwrap();
         assert_eq!(parsed["offset"], size);
         assert_eq!(parsed["data"], "");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn install_log_pages_keep_early_oom_evidence_and_the_final_exit_record() {
+        let dir = scratch("dsh-install-log-pages");
+        let log = dir.join("install.log");
+        let path = log.to_string_lossy();
+        let evidence = "FATAL ERROR: JavaScript heap out of memory\n";
+        let mut expected = evidence.as_bytes().to_vec();
+        expected.resize(MAX_TAIL_BYTES - 1, b'x');
+        expected.extend_from_slice("内存\n".as_bytes());
+        expected.resize(2 * MAX_TAIL_BYTES - 5, b'x');
+        expected.extend_from_slice(b"\n<<<DSH-EXIT>>>1<<<DSH-END>>>\n");
+        std::fs::write(&log, &expected).unwrap();
+
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        for _ in 0..3 {
+            let out = local_shell(&install_log_page_script(&path, offset, 999_999, 0));
+            let page = decode_tail(&out)
+                .unwrap()
+                .into_install_page(offset)
+                .unwrap();
+            if offset == 0 {
+                assert!(
+                    page.bytes.starts_with(evidence.as_bytes()),
+                    "开头的内存错误丢失"
+                );
+            }
+            assert!(!page.alive);
+            assert!(!page.bytes.is_empty() && page.bytes.len() <= MAX_TAIL_BYTES);
+            offset = page.offset;
+            bytes.extend_from_slice(&page.bytes);
+            assert_eq!(offset, bytes.len() as u64);
+        }
+
+        assert!(bytes == expected, "逐页拼接必须完整还原日志中的字节");
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(text.lines().find_map(exit_status_of), Some(1));
+
+        let out = local_shell(&install_log_page_script(&path, offset, 999_999, 0));
+        let page = decode_tail(&out)
+            .unwrap()
+            .into_install_page(offset)
+            .unwrap();
+        assert!(page.bytes.is_empty());
+        assert_eq!(page.offset, offset);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_install_log_page_counts_bytes_appended_after_sampling_the_size() {
+        let dir = scratch("dsh-growing-install-log-page");
+        let log = dir.join("install.log");
+        let path = log.to_string_lossy();
+        std::fs::write(&log, b"first\n").unwrap();
+
+        let script = format!(
+            "tail() {{ printf 'second\\n' >> \"$dsh_log\"; command tail \"$@\"; }}\n{}",
+            install_log_page_script(&path, 6, 999_999, 0),
+        );
+        let result = decode_tail(&local_shell(&script)).unwrap();
+        assert_eq!(result.offset, 6, "文件长度是在写入前取样的");
+        let page = result.into_install_page(6).unwrap();
+        assert_eq!(page.bytes, b"second\n");
+        assert_eq!(page.offset, 13, "下次读取要从实际读过的字节后开始");
+
+        let next = local_shell(&install_log_page_script(&path, page.offset, 999_999, 0));
+        assert!(decode_tail(&next).unwrap().bytes.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }
