@@ -1269,12 +1269,11 @@ test(
           await more()
           await click(dropdown, '复制地址')
           await check('fixture.clipboard.length === 2')
+          const remoteMenu =
+            '.instance-row:has(.inst-name[title="服务器实例"]) [title="更多操作"]'
           await evaluate(`location.hash = '#/instances'`)
-          await check(hasText('服务器实例'))
           await status(45103, false)
-          await evaluate(`[...document.querySelectorAll('.instance-row')]
-            .find(row => row.innerText.includes('服务器实例'))
-            .querySelector('[title="更多操作"]').click()`)
+          await click(remoteMenu)
           await click(dropdown, '复制地址')
           await check('fixture.clipboard.length === 3')
           assert.deepEqual(await evaluate('fixture.clipboard'), [
@@ -1282,10 +1281,8 @@ test(
             'http://127.0.0.1:45102',
             'http://127.0.0.1:45103',
           ])
-          await evaluate(`fixture.address = null;
-            [...document.querySelectorAll('.instance-row')]
-              .find(row => row.innerText.includes('服务器实例'))
-              .querySelector('[title="更多操作"]').click()`)
+          await evaluate('fixture.address = null')
+          await click(remoteMenu)
           await click(dropdown, '复制地址')
           await check(
             hasText('当前没有可复制的本机地址', '.arco-message-error'),
