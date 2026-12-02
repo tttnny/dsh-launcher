@@ -2893,6 +2893,7 @@ pub(crate) mod testing {
     use super::*;
     use crate::ssh::{ForwardError, HostFuture, PortForward};
     use std::collections::VecDeque;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     pub(crate) fn marked(payload: &str) -> String {
@@ -2930,6 +2931,7 @@ pub(crate) mod testing {
         Bytes(Vec<u8>),
         Names(Vec<String>),
         Done,
+        ForwardOpenedOn(PathBuf),
         Fail(HostError),
         Paused {
             entered: Arc<tokio::sync::Notify>,
@@ -3334,7 +3336,7 @@ pub(crate) mod testing {
             &'a self,
             host: &'a RemoteHost,
             forward: PortForward,
-        ) -> HostFuture<'a, Result<(), ForwardError>> {
+        ) -> HostFuture<'a, Result<PathBuf, ForwardError>> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push(FakeCall::OpenForward {
                     host: host.clone(),
@@ -3352,7 +3354,8 @@ pub(crate) mod testing {
                     answer = *deferred;
                 }
                 match answer {
-                    FakeAnswer::Done => Ok(()),
+                    FakeAnswer::Done => Ok(host.socket.clone()),
+                    FakeAnswer::ForwardOpenedOn(socket) => Ok(socket),
                     FakeAnswer::Fail(error) => Err(ForwardError::Connect(error)),
                     FakeAnswer::Output {
                         status,
@@ -3362,7 +3365,8 @@ pub(crate) mod testing {
                         status,
                         stdout,
                         stderr,
-                    }),
+                    })
+                    .map(|()| host.socket.clone()),
                     other => Err(ForwardError::Connect(wrong_shape(&other))),
                 }
             })
