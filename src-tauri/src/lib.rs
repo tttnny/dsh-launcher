@@ -3,6 +3,7 @@ mod applog;
 mod bounded_http;
 mod commands;
 mod config;
+mod connections;
 mod doctor;
 mod icons;
 mod launch;
@@ -45,20 +46,17 @@ pub struct AppState {
     pub tasks: tokio::sync::Mutex<HashMap<String, tasks::TaskInfo>>,
     pub host_transport: Arc<dyn ssh::HostTransport>,
     pub forwards: tunnel::Forwards,
-    pub host_statuses: StdMutex<HashMap<String, config::HostStatus>>,
+    pub(crate) connections: connections::Connections,
     pub remote_scan: StdMutex<std::collections::HashSet<String>>,
 }
 
 impl AppState {
     pub fn host_status(&self, host_id: &str) -> Option<config::HostStatus> {
-        self.host_statuses.lock().unwrap().get(host_id).cloned()
+        self.connections.status(host_id)
     }
 
     pub fn set_host_status(&self, host_id: &str, status: config::HostStatus) {
-        self.host_statuses
-            .lock()
-            .unwrap()
-            .insert(host_id.to_string(), status);
+        self.connections.observe(host_id, status);
     }
 
     pub fn host_unreachable_reason(&self, host_id: &str) -> Option<String> {
@@ -75,7 +73,15 @@ impl AppState {
     }
 
     pub fn forget_host_status(&self, host_id: &str) {
-        self.host_statuses.lock().unwrap().remove(host_id);
+        self.connections.forget(host_id);
+    }
+
+    pub fn monitor_host(&self, host_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let cfg = self.config.lock().unwrap();
+        if cfg.paused_host_checks.contains(host_id) {
+            return None;
+        }
+        self.connections.monitor(host_id)
     }
 }
 
@@ -191,7 +197,7 @@ pub fn run() {
                 lifecycle: Default::default(),
                 tasks: tokio::sync::Mutex::new(HashMap::new()),
                 host_transport: Arc::new(ssh::SshTransport::new()),
-                host_statuses: StdMutex::new(HashMap::new()),
+                connections: Default::default(),
                 remote_scan: StdMutex::new(std::collections::HashSet::new()),
                 forwards: tunnel::Forwards::default(),
             });
@@ -242,6 +248,12 @@ pub fn run() {
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
+                    crate::commands::watch_host_connections(&handle).await;
+                });
+            }
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
                     icons::watch_pending_icon_cleanup(&handle).await;
                 });
             }
@@ -258,6 +270,7 @@ pub fn run() {
             commands::update_host,
             commands::delete_host,
             commands::test_host_connection,
+            commands::set_host_auto_connect,
             commands::list_ssh_aliases,
             commands::list_homes,
             commands::create_home,

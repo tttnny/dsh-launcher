@@ -55,17 +55,22 @@ changeDb((db) => {
   }
   db.homes.push(remoteHome)
   db.versions.push(remoteVersion)
-  if (scenario === 'catalog') {
+  if (scenario === 'catalog' || scenario === 'host-recovery') {
     db.hosts.find((host) => host.id === 'host-aliyun').registry = 'https://fixture.invalid'
   }
   if (scenario === 'invalid-proxy') {
     db.settings.proxy_enabled = true
     db.settings.proxy_url = 'missing-scheme'
   }
-  if (scenario === 'duplicate') {
+  if (scenario === 'duplicate' || scenario === 'offline-version') {
     Object.assign(db.instances.find((i) => i.id === remote.id), {
       home_id: remoteHome.id, version_id: remoteVersion.id,
     })
+  }
+  if (scenario === 'offline-version') {
+    db.running[local.id] = {
+      id: local.id, state: 'running', url: null, profile: 'web', exit_code: null,
+    }
   }
   if (scenario === 'uninstall' || scenario === 'remove-version-case') {
     const version = db.versions.find((v) => v.id === local.version_id)
@@ -90,8 +95,12 @@ changeDb((db) => {
     })
   }
 })
-if (scenario !== 'unreachable') {
+if (!['unreachable', 'offline-version', 'install-reentry', 'host-recovery'].includes(scenario)) {
   await api.testHostConnection('host-aliyun')
+}
+if (scenario === 'unreachable' || scenario === 'install-reentry') {
+  api.listHosts = async () => (await regular.listHosts()).map(host =>
+    host.id === 'host-aliyun' ? { ...host, status: null } : host)
 }
 api.onInstanceStatus = async (callback) => {
   fixture.status = callback
@@ -115,6 +124,39 @@ if (scenario === 'unreachable') {
     holdRemote = false
     for (const finish of remoteRequests.splice(0)) finish()
   }
+}
+if (scenario === 'install-reentry') {
+  fixture.remoteVersionReads = 0
+  api.listVersions = (hostId) => {
+    if (hostId !== 'host-aliyun') return regular.listVersions(hostId)
+    fixture.remoteVersionReads++
+    if (!fixture.holdInstallVersions) return regular.listVersions(hostId)
+    return new Promise((resolve, reject) => {
+      fixture.finishInstallVersions = () => regular.testHostConnection(hostId)
+        .then(() => regular.listVersions(hostId)).then(resolve, reject)
+    })
+  }
+}
+if (scenario === 'host-recovery') {
+  fixture.hostReads = []
+  for (const name of ['listHomes', 'listVersions', 'fetchAvailableVersions']) {
+    api[name] = (hostId, registeredOnly) => {
+      if (hostId === 'host-aliyun' && !registeredOnly) fixture.hostReads.push(name)
+      return regular[name](hostId, registeredOnly)
+    }
+  }
+  const listProfiles = api.listProfiles
+  api.listProfiles = (homeId) => {
+    if (homeId === 'h-remote') fixture.hostReads.push('listProfiles')
+    return listProfiles(homeId)
+  }
+  api.testHostConnection = (hostId) => new Promise((resolve, reject) => {
+    fixture.finishHostTest = (ok) => {
+      fixture.finishHostTest = null
+      if (ok) return regular.testHostConnection(hostId).then(resolve, reject)
+      resolve({ ok: false, message: '测试连接仍然失败' })
+    }
+  })
 }
 if (scenario === 'theme') {
   fixture.themes = []
@@ -696,6 +738,42 @@ test(
       )
 
       await runScenario(
+        'group instances by machine and show the saved version while offline',
+        async () => {
+          await goto('offline-version')
+          const remoteRow = '.instance-row:has([title="主机不可达"])'
+          await check(hasText('服务器实例', remoteRow))
+          assert.deepEqual(
+            await evaluate(`[...document.querySelectorAll('.instance-group')].map(group => [
+              group.querySelector('.group-title').textContent,
+              group.querySelectorAll('.instance-row').length,
+            ])`),
+            [
+              ['本机', 2],
+              ['阿里云服务器', 1],
+            ],
+          )
+          assert.equal(
+            await evaluate(
+              `document.querySelector('${remoteRow} .row-meta .mono').textContent.trim()`,
+            ),
+            '9.8.7-fixture',
+          )
+          await click('.host-chips button', '阿里云服务器')
+          await check(
+            `!document.querySelector('.group-head') && document.querySelectorAll('.instance-row').length === 1`,
+          )
+          await fill('.search-input', 'no-match')
+          await check(hasText('没有匹配的实例'))
+          await fill('.search-input', '9.8.7-fixture')
+          await check(hasText('服务器实例', remoteRow))
+          await click(`${remoteRow} .inst-name`)
+          await check(hasText('主机不可达', '.detail-page'))
+          await check(hasText('9.8.7-fixture', '.detail-page'))
+        },
+      )
+
+      await runScenario(
         '65 switch away from an unreachable host through New Instance',
         async () => {
           await goto('unreachable')
@@ -726,6 +804,109 @@ test(
             await evaluate(`(await (await import('/api/index.ts')).api.listInstances(null, true))
           .find(i => i.name === '本机恢复后新建')`)
           assert.equal(instance.host_id, 'host-local')
+        },
+      )
+
+      await runScenario(
+        'returning to Install preserves the unreachable host error until retry',
+        async () => {
+          await goto('install-reentry', '#/install')
+          await click('.host-bar button', '阿里云服务器')
+          const installed = '.section:has([title="刷新已安装版本"])'
+          await check(hasText('读不到这台机器的已安装版本', installed))
+          const reads = await evaluate('fixture.remoteVersionReads')
+
+          await evaluate("location.hash = '#/instances'")
+          await check('!!document.querySelector(".host-chips")')
+          await evaluate(
+            "fixture.holdInstallVersions = true; location.hash = '#/install'",
+          )
+          await check('!!document.querySelector(".host-bar")')
+          assert.equal(
+            await evaluate(hasText('正在读取这台机器的版本', installed)),
+            false,
+          )
+          await check(hasText('读不到这台机器的已安装版本', installed))
+          assert.equal(await evaluate('fixture.remoteVersionReads'), reads)
+
+          await click(`${installed} button`, '重试')
+          await check('!!fixture.finishInstallVersions')
+          await check(hasText('正在重试', installed))
+          await check(hasText('读不到这台机器的已安装版本', installed))
+          assert.equal(await evaluate('fixture.remoteVersionReads'), reads + 1)
+          await evaluate('fixture.finishInstallVersions()')
+          await check(hasText('0.1.0-rc.6', installed))
+        },
+      )
+
+      await runScenario(
+        'remote pages wait for the machine connection test before retrying',
+        async () => {
+          await goto('host-recovery', '#/install')
+          await click('.host-bar button', '阿里云服务器')
+          await check(hasText('读不到这台机器的已安装版本'))
+          await evaluate("location.hash = '#/data'")
+          await check(hasText('服务器默认', '.dir-list'))
+          await evaluate("location.hash = '#/instances/i-remote'")
+          await check(hasText('主机不可达', '.detail-page'))
+          await settings()
+          assert.deepEqual(await evaluate('fixture.hostReads'), [])
+
+          await evaluate("location.hash = '#/machines/host-aliyun'")
+          await click('button', '测试连接')
+          await check('!!fixture.finishHostTest')
+          assert.deepEqual(await evaluate('fixture.hostReads'), [])
+          await evaluate('fixture.finishHostTest(false)')
+          await check(hasText('测试连接仍然失败'))
+          assert.deepEqual(await evaluate('fixture.hostReads'), [])
+
+          await click('button', '测试连接')
+          await check('!!fixture.finishHostTest')
+          await evaluate("location.hash = '#/install'")
+          await check(hasText('读不到这台机器的已安装版本'))
+          await evaluate('fixture.finishHostTest(true)')
+          const installed = '.section:has([title="刷新已安装版本"])'
+          await check(hasText('0.1.0-rc.6', installed))
+          await check("fixture.hostReads.includes('fetchAvailableVersions')")
+          assert.equal(
+            await evaluate("fixture.hostReads.includes('listHomes')"),
+            false,
+          )
+          await evaluate("location.hash = '#/data'")
+          await check("fixture.hostReads.includes('listProfiles')")
+          assert.equal(
+            await evaluate("fixture.hostReads.includes('listHomes')"),
+            true,
+          )
+        },
+      )
+
+      await runScenario(
+        'disabled machines stay in Machines and disappear from the resource pages',
+        async () => {
+          await goto('host-toggle', '#/machines/host-aliyun')
+          await click('button', '停用机器')
+          await check(hasText('已停用', '.status-badge'))
+          await evaluate("location.hash = '#/install'")
+          await check('!!document.querySelector(".host-bar")')
+          assert.equal(
+            await evaluate(hasText('阿里云服务器', '.host-bar')),
+            false,
+          )
+          await evaluate("location.hash = '#/data'")
+          await check('!!document.querySelector(".machine-bar")')
+          assert.equal(
+            await evaluate(hasText('阿里云服务器', '.machine-bar')),
+            false,
+          )
+          await evaluate("location.hash = '#/instances'")
+          await check('!!document.querySelector(".instance-row")')
+          assert.equal(await evaluate(hasText('服务器实例')), false)
+          await evaluate("location.hash = '#/machines/host-aliyun'")
+          await click('button', '启用机器')
+          await check(hasText('可达', '.status-badge.is-run'))
+          await evaluate("location.hash = '#/instances'")
+          await check(hasText('服务器实例'))
         },
       )
 
@@ -1716,7 +1897,7 @@ test(
           await showAddresses('http://192.0.2.10:3080/dsh', null)
           await expectAddress('远端位置', 'http://192.0.2.10:3080/dsh')
           await evaluate("location.hash = '#/instances'")
-          await check(hasText('服务器实例', '.instance-row'))
+          await check(hasText('服务器实例', '.instance-row.is-live'))
           assert.equal(
             await evaluate(hasText('192.0.2.10:3080', '.app-shell')),
             false,

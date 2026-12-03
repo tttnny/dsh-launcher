@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { api } from '@/api'
 import type { HostWithStatus } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
 import PageHeader from '@/components/PageHeader.vue'
@@ -20,18 +19,8 @@ const editingHost = ref<HostWithStatus | null>(null)
 async function loadHosts() {
   if (!store.loaded) loading.value = true
   try {
-    const list = await api.listHosts()
+    await store.refreshHosts()
     loadError.value = ''
-    store.setHosts(list)
-    for (const host of list) {
-      const missingVersions =
-        !store.versionsByHost[host.id] && !store.versionErrors[host.id]
-      const missingHomes =
-        !store.homesByHost[host.id] && !store.homeErrors[host.id]
-      if (missingVersions || missingHomes) {
-        void store.loadHostResources(host.id)
-      }
-    }
   } catch (e) {
     loadError.value = String(e)
   } finally {
@@ -42,6 +31,7 @@ async function loadHosts() {
 onMounted(loadHosts)
 
 function badgeState(host: HostWithStatus): string {
+  if (host.auto_connect === false) return 'idle'
   if (host.builtin) return 'ok'
   const state = host.status?.state
   if (state === 'reachable') return 'ok'
@@ -119,8 +109,11 @@ function openDetail(host: HostWithStatus) {
             <span class="tag tag--muted">{{
               host.builtin ? '本地' : '远程'
             }}</span>
+            <span v-if="host.auto_connect === false" class="tag tag--muted"
+              >已停用</span
+            >
             <span
-              v-if="!host.builtin && host.status?.state === 'unreachable'"
+              v-else-if="!host.builtin && host.status?.state === 'unreachable'"
               class="tag tag--warn"
               >不可达</span
             >

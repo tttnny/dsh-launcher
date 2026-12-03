@@ -148,19 +148,22 @@ async fn running_snapshot<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<RunningI
 fn running_items(cfg: &Config, running: &HashMap<String, RunningInstance>) -> Vec<RunningItem> {
     let mut items: Vec<RunningItem> = running
         .iter()
-        .map(|(id, entry)| {
+        .filter_map(|(id, entry)| {
             let inst = cfg.instances.iter().find(|i| i.id == *id);
             let host_id = inst
                 .map(|i| i.host_id.trim().to_string())
                 .filter(|host| !host.is_empty())
                 .or_else(|| entry.remote.as_ref().map(|run| run.host_id.clone()))
                 .unwrap_or_else(|| LOCAL_HOST_ID.to_string());
-            RunningItem {
+            if cfg.paused_host_checks.contains(&host_id) {
+                return None;
+            }
+            Some(RunningItem {
                 id: id.clone(),
                 name: inst.map(|i| i.name.clone()).unwrap_or_else(|| id.clone()),
                 host: host_label(cfg, &host_id),
                 profile: entry.profile.clone(),
-            }
+            })
         })
         .collect();
     items.sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.name.cmp(&b.name)));
@@ -727,6 +730,7 @@ mod tests {
 
     fn config(instances: Vec<DshInstance>) -> Config {
         Config {
+            paused_host_checks: Default::default(),
             homes: Vec::new(),
             versions: Vec::new(),
             instances,
@@ -813,7 +817,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: Default::default(),
             host_transport: transport.clone(),
-            host_statuses: Default::default(),
+            connections: Default::default(),
             remote_scan: Default::default(),
             forwards: Default::default(),
         });
@@ -869,7 +873,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: Default::default(),
             host_transport: transport.clone(),
-            host_statuses: Default::default(),
+            connections: Default::default(),
             remote_scan: Default::default(),
             forwards: Default::default(),
         });

@@ -61,6 +61,7 @@ const MOCK_KEY = 'dsh-launcher.mock.v1'
 type SavedSettings = Omit<LauncherSettings, 'proxy_status'>
 
 interface MockDb {
+  pausedHostChecks?: string[]
   hosts: Host[]
   homes: DshHome[]
   versions: DshVersion[]
@@ -715,7 +716,11 @@ function hostIdArg(cmd: string, args?: Record<string, unknown>): string {
 }
 
 function hostViews(db: MockDb): HostWithStatus[] {
-  return db.hosts.map((h) => ({ ...h, status: mockHostStatuses[h.id] ?? null }))
+  return db.hosts.map((h) => ({
+    ...h,
+    status: mockHostStatuses[h.id] ?? null,
+    auto_connect: !db.pausedHostChecks?.includes(h.id),
+  }))
 }
 
 function hostOf(db: MockDb, hostId: string): Host {
@@ -880,6 +885,19 @@ export async function mockCall<T>(
       }
       return test as T
     }
+    case 'set_host_auto_connect': {
+      const id = String(args?.id)
+      const host = db.hosts.find((h) => h.id === id)
+      if (!host) fail(`主机不存在: ${id}`)
+      if (host.builtin) fail('本机不需要自动检测')
+      const paused = new Set(db.pausedHostChecks)
+      if (args?.enabled) paused.delete(id)
+      else paused.add(id)
+      db.pausedHostChecks = [...paused]
+      saveDb(db)
+      if (args?.enabled) await mockCall('test_host_connection', { id })
+      return undefined as T
+    }
     case 'list_ssh_aliases':
       return [
         {
@@ -895,7 +913,7 @@ export async function mockCall<T>(
       const host = hostOf(db, hostIdArg(cmd, args))
       const answers =
         (mockHostStatuses[host.id]?.state ?? 'reachable') !== 'unreachable'
-      if (!host.builtin && answers) {
+      if (!args?.registeredOnly && !host.builtin && answers) {
         const dsh = `${mockHostHomes[host.id] ?? '/home/demo'}/.dsh`
         const known = db.homes.some(
           (h) => (h.host_id ?? LOCAL_HOST_ID) === host.id && h.path === dsh,
@@ -1273,11 +1291,20 @@ export async function mockCall<T>(
       return undefined as T
     }
     case 'list_instances': {
-      if (args?.allHosts) return db.instances as T
-      const hostId = hostIdArg(cmd, args)
-      return db.instances.filter(
-        (i) => (i.host_id ?? LOCAL_HOST_ID) === hostId,
-      ) as T
+      const hostId = args?.allHosts ? null : hostIdArg(cmd, args)
+      return db.instances
+        .filter(
+          (i) => hostId === null || (i.host_id ?? LOCAL_HOST_ID) === hostId,
+        )
+        .map((i) => ({
+          ...i,
+          version_name:
+            db.versions.find(
+              (v) =>
+                v.id === i.version_id &&
+                (v.host_id ?? LOCAL_HOST_ID) === (i.host_id ?? LOCAL_HOST_ID),
+            )?.version ?? null,
+        })) as T
     }
     case 'create_instance': {
       const name = String(args?.name ?? '').trim()

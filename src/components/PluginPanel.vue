@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
+import { LOCAL_HOST_ID } from '@/api/types'
 import type {
   BundleItem,
   ChangeOutcome,
@@ -27,6 +28,9 @@ const profilesLoaded = ref(false)
 const profileError = ref('')
 
 const status = computed(() => store.statusOf(props.instance.id))
+const connectionError = computed(() =>
+  store.hostUnavailable(props.instance.host_id ?? LOCAL_HOST_ID),
+)
 const starting = computed(() => status.value.state === 'starting')
 const mode = computed(() => view.value?.mode ?? '')
 const managed = computed(() => mode.value === 'managed')
@@ -47,13 +51,18 @@ const currentProfile = computed(() => {
 
 let loadRequest = 0
 
-async function load() {
+async function load(force = false) {
   const request = ++loadRequest
   loadError.value = ''
   profileError.value = ''
   view.value = null
   if (starting.value) {
     loading.value = false
+    return
+  }
+  if (!force && connectionError.value) {
+    loading.value = false
+    loadError.value = connectionError.value
     return
   }
   loading.value = true
@@ -94,7 +103,7 @@ const statusKey = computed(() =>
     })
     .join('|'),
 )
-watch(statusKey, () => void load())
+watch([statusKey, connectionError], () => void load())
 
 const restartForManagement = computed(
   () => mode.value === 'adopted' && status.value.state === 'running',
@@ -125,7 +134,7 @@ const fixAction = useAction(async () => {
 async function fix() {
   const ok = await fixAction.run()
   if (ok !== true) return
-  await load()
+  await load(true)
 }
 
 const fixLabel = computed(() => {
@@ -349,7 +358,7 @@ async function removeBundle(b: BundleItem) {
         <div class="notice-title">读不到这个数据目录的配置</div>
         <div>{{ profileError }}</div>
       </div>
-      <button class="btn btn--quiet btn--sm" @click="load">重试</button>
+      <button class="btn btn--quiet btn--sm" @click="load(true)">重试</button>
     </div>
 
     <div v-else-if="loadError" class="notice notice--danger">
@@ -358,7 +367,7 @@ async function removeBundle(b: BundleItem) {
         <div class="notice-title">读不到插件列表</div>
         <div>{{ loadError }}</div>
       </div>
-      <button class="btn btn--quiet btn--sm" @click="load">重试</button>
+      <button class="btn btn--quiet btn--sm" @click="load(true)">重试</button>
     </div>
 
     <div v-else-if="noProfile" class="notice notice--info">

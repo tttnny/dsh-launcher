@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Message, Modal } from '@arco-design/web-vue'
 import { api } from '@/api'
 import { useAction } from '@/composables/useAction'
@@ -27,15 +27,20 @@ const hostLabel = computed(() => {
   return host?.builtin ? '本机' : (host?.display_name ?? store.currentHostId)
 })
 const remote = computed(() => store.currentHost?.builtin === false)
-const hostUnreachable = computed(
-  () => store.currentHost?.status?.state === 'unreachable',
+const connectionError = computed(() =>
+  store.hostUnavailable(store.currentHostId),
+)
+const homeError = computed(
+  () =>
+    store.homeError ||
+    (!store.homesByHost[store.currentHostId] ? connectionError.value : ''),
 )
 
 const homes = computed(() => store.homes)
 const homesLoading = computed(
   () =>
     !store.loaded ||
-    (!store.homeError && store.homesByHost[store.currentHostId] === undefined),
+    (!homeError.value && store.homesByHost[store.currentHostId] === undefined),
 )
 
 const selectedHomeId = ref<string | undefined>(undefined)
@@ -76,8 +81,18 @@ function onHomeCreated(id: string) {
 
 function onSelectHost(id: string) {
   if (id === store.currentHostId) return
-  void store.selectHost(id)
+  void store.selectHost(id, 'homes')
 }
+
+onMounted(() => {
+  const id = store.currentHostId
+  if (
+    !store.homesByHost[id] &&
+    !store.homeErrors[id] &&
+    !store.homeReadsByHost[id]
+  )
+    void store.loadHostResources(id, false, 'homes')
+})
 
 const dirAction = useAction((id: string) => api.openHomeDirectory(id), {
   key: (id) => id,
@@ -115,10 +130,11 @@ const profiles = computed(
   () => profilesByHome[selectedHomeId.value ?? ''] ?? [],
 )
 const profilesLoading = computed(
-  () => !!loadingByHome[selectedHomeId.value ?? ''],
+  () => !connectionError.value && !!loadingByHome[selectedHomeId.value ?? ''],
 )
 const profilesErrorMsg = computed(
-  () => profilesError[selectedHomeId.value ?? ''] ?? '',
+  () =>
+    connectionError.value || profilesError[selectedHomeId.value ?? ''] || '',
 )
 const adding = ref(false)
 const newName = ref('')
@@ -141,11 +157,12 @@ async function loadProfiles(fresh = false) {
   if (homeId) await loadForHome(homeId, fresh)
 }
 
+watch(selectedHomeId, resetEditors)
+
 watch(
-  selectedHomeId,
-  () => {
-    resetEditors()
-    void loadProfiles(true)
+  [selectedHomeId, connectionError],
+  ([, error]) => {
+    if (!error) void loadProfiles(true)
   },
   { immediate: true },
 )
@@ -365,7 +382,7 @@ function busyProfile(name: string): boolean {
 
     <div class="machine-bar">
       <button
-        v-for="h in store.hosts"
+        v-for="h in store.enabledHosts"
         :key="h.id"
         class="chip"
         :class="{ 'is-active': h.id === store.currentHostId }"
@@ -376,7 +393,7 @@ function busyProfile(name: string): boolean {
     </div>
 
     <div
-      v-if="hostUnreachable && !store.homeError"
+      v-if="connectionError && !homeError"
       class="notice notice--warn host-note"
     >
       <div class="notice-body">
@@ -385,10 +402,10 @@ function busyProfile(name: string): boolean {
       </div>
     </div>
 
-    <div v-if="store.homeError" class="notice notice--danger">
+    <div v-if="homeError" class="notice notice--danger">
       <div class="notice-body">
         <div class="notice-title">读不到这台机器的数据目录</div>
-        <div>{{ store.homeError }}</div>
+        <div>{{ homeError }}</div>
         <div class="notice-retry">
           <button
             class="btn btn--quiet btn--sm"

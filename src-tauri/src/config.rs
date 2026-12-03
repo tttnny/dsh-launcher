@@ -155,8 +155,6 @@ pub struct HostStatus {
     pub state: HostState,
     #[serde(default)]
     pub message: Option<String>,
-    #[serde(skip)]
-    pub(crate) probe_id: Option<uuid::Uuid>,
 }
 
 impl HostStatus {
@@ -164,7 +162,6 @@ impl HostStatus {
         Self {
             state: HostState::Connecting,
             message: None,
-            probe_id: Some(uuid::Uuid::new_v4()),
         }
     }
 
@@ -172,7 +169,6 @@ impl HostStatus {
         Self {
             state: HostState::Reachable,
             message: None,
-            probe_id: None,
         }
     }
 
@@ -180,7 +176,6 @@ impl HostStatus {
         Self {
             state: HostState::Unreachable,
             message: Some(message.into()),
-            probe_id: None,
         }
     }
 }
@@ -311,6 +306,8 @@ pub(crate) struct PendingIconCleanup {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub paused_host_checks: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub homes: Vec<DshHome>,
     #[serde(default)]
@@ -328,6 +325,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            paused_host_checks: Default::default(),
             homes: Vec::new(),
             versions: Vec::new(),
             instances: Vec::new(),

@@ -353,6 +353,7 @@ mod tests {
 
     fn config_with_proxy() -> crate::config::Config {
         crate::config::Config {
+            paused_host_checks: Default::default(),
             homes: vec![
                 crate::config::DshHome {
                     id: "h1".into(),

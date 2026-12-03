@@ -4,6 +4,7 @@ import type {
   DoctorReport,
   DshHome,
   DshInstance,
+  DshInstanceView,
   DshVersion,
   FullDiskAccessStatus,
   Host,
@@ -30,6 +31,7 @@ import type { Listener } from './mock'
 import {
   call,
   isTauri,
+  subscribeTauriHostStatus,
   subscribeTauriInstanceStatus,
   subscribeTauriTaskProgress,
   subscribeTauriTaskLog,
@@ -70,9 +72,14 @@ export const api = {
   deleteHost: (id: string) => call<void>('delete_host', { id }),
   testHostConnection: (id: string) =>
     call<ConnectionTest>('test_host_connection', { id }),
+  setHostAutoConnect: (id: string, enabled: boolean) =>
+    call<void>('set_host_auto_connect', { id, enabled }),
+  onHostStatus: (cb: () => void) =>
+    isTauri ? subscribeTauriHostStatus(cb) : Promise.resolve(() => {}),
   listSshAliases: () => call<SshAlias[]>('list_ssh_aliases'),
 
-  listHomes: (hostId?: string) => call<DshHome[]>('list_homes', { hostId }),
+  listHomes: (hostId?: string, registeredOnly = false) =>
+    call<DshHome[]>('list_homes', { hostId, registeredOnly }),
   createHome: (name: string, path: string, hostId?: string) =>
     call<DshHome>('create_home', { name, path, hostId }),
   removeHome: (id: string, hostId?: string) =>
@@ -107,7 +114,10 @@ export const api = {
   cancelTask: (id: string) => call<void>('cancel_task', { id }),
 
   listInstances: (hostId?: string | null, allHosts = false) =>
-    call<DshInstance[]>('list_instances', { hostId: hostId ?? null, allHosts }),
+    call<DshInstanceView[]>('list_instances', {
+      hostId: hostId ?? null,
+      allHosts,
+    }),
   createInstance: (
     name: string,
     versionId: string,

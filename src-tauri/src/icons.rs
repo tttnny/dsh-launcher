@@ -515,6 +515,15 @@ fn pending_icon_cleanup(state: &AppState) -> Vec<PendingIconCleanup> {
 
 async fn retry_pending_icon_cleanup(state: &AppState) {
     for item in pending_icon_cleanup(state) {
+        if state
+            .config
+            .lock()
+            .unwrap()
+            .paused_host_checks
+            .contains(&item.host_id)
+        {
+            continue;
+        }
         let _icon_files = state.lifecycle.icon_files.lock().await;
         if let Some(warning) = cleanup_warning_locked(state, Some(&item)).await {
             if item.last_error.is_none() {
@@ -675,7 +684,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(Default::default()),
             host_transport: transport,
-            host_statuses: std::sync::Mutex::new(Default::default()),
+            connections: Default::default(),
             remote_scan: std::sync::Mutex::new(Default::default()),
             forwards: Default::default(),
         }

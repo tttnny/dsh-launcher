@@ -20,19 +20,22 @@ const currentHostLabel = computed(() => {
   return host?.builtin ? '本机' : (host?.display_name ?? store.currentHostId)
 })
 
-const pendingInstalled = ref(true)
+const pendingInstalled = ref(false)
 const refreshingInstalled = ref(false)
 const switchingHost = ref(false)
 
 const installedLoading = computed(
   () =>
-    pendingInstalled.value || switchingHost.value || refreshingInstalled.value,
+    pendingInstalled.value ||
+    switchingHost.value ||
+    refreshingInstalled.value ||
+    !!store.versionReadsByHost[store.currentHostId],
 )
 
 async function refreshInstalled() {
   refreshingInstalled.value = true
   try {
-    await store.loadHostResources(store.currentHostId)
+    await store.loadHostResources(store.currentHostId, true, 'versions')
   } finally {
     refreshingInstalled.value = false
   }
@@ -42,7 +45,7 @@ async function pickHost(id: string) {
   if (id === store.currentHostId) return
   switchingHost.value = true
   try {
-    await store.selectHost(id)
+    await store.selectHost(id, 'versions')
   } finally {
     switchingHost.value = false
   }
@@ -55,8 +58,11 @@ watch(
 )
 
 onMounted(async () => {
+  if (store.versionError || store.versionReadsByHost[store.currentHostId])
+    return
+  pendingInstalled.value = true
   try {
-    await store.loadHostResources(store.currentHostId)
+    await store.loadHostResources(store.currentHostId, false, 'versions')
   } finally {
     pendingInstalled.value = false
   }
@@ -274,7 +280,7 @@ function onTogglePathLink(v: DshVersion) {
 
     <div class="host-bar">
       <button
-        v-for="host in store.hosts"
+        v-for="host in store.enabledHosts"
         :key="host.id"
         class="chip"
         :class="{ 'is-active': host.id === store.currentHostId }"
@@ -296,23 +302,28 @@ function onTogglePathLink(v: DshVersion) {
             class="icon-btn"
             title="刷新已安装版本"
             :action="refreshInstalled"
+            :disabled="refreshingInstalled"
           />
         </div>
       </div>
 
-      <div v-if="installedLoading" class="surface loading-state">
-        <span class="spinner" />
-        <span>正在读取这台机器的版本…</span>
-      </div>
-
-      <div v-else-if="store.versionError" class="notice notice--danger">
+      <div v-if="store.versionError" class="notice notice--danger">
         <div class="notice-body">
           <div class="notice-title">读不到这台机器的已安装版本</div>
           <div>{{ store.versionError }}</div>
         </div>
-        <button class="btn btn--quiet btn--sm" @click="refreshInstalled">
-          重试
+        <button
+          class="btn btn--quiet btn--sm"
+          :disabled="refreshingInstalled"
+          @click="refreshInstalled"
+        >
+          {{ refreshingInstalled ? '正在重试…' : '重试' }}
         </button>
+      </div>
+
+      <div v-else-if="installedLoading" class="surface loading-state">
+        <span class="spinner" />
+        <span>正在读取这台机器的版本…</span>
       </div>
 
       <div v-else-if="!installedRows.length" class="surface">

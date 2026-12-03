@@ -24,21 +24,20 @@ const { loadForHome, profilesByHome, profilesError, loadingByHome } =
   useProfiles()
 
 const id = computed(() => String(route.params.id ?? ''))
-const inst = computed(() => store.instanceById(id.value))
+const inst = computed(() =>
+  store.enabledInstances.find((item) => item.id === id.value),
+)
 const status = computed(() => store.statusOf(id.value))
 
 const host = computed(() =>
   store.hostById(inst.value?.host_id ?? LOCAL_HOST_ID),
-)
-const version = computed(() =>
-  inst.value ? store.versionById(inst.value.version_id) : undefined,
 )
 const home = computed(() =>
   inst.value ? store.homeById(inst.value.home_id) : undefined,
 )
 
 const hostName = computed(() => host.value?.display_name ?? '本机')
-const versionName = computed(() => version.value?.version ?? '未知版本')
+const versionName = computed(() => inst.value?.version_name ?? '未知版本')
 const homeName = computed(() => home.value?.name ?? '未知数据目录')
 const homePath = computed(() => home.value?.path ?? '')
 const isRemote = computed(() => !!host.value && !host.value.builtin)
@@ -63,14 +62,14 @@ const statusTitle = computed(() =>
     : '',
 )
 
-const homeProfilesError = computed(
-  () => profilesError[inst.value?.home_id ?? ''] ?? '',
+const connectionError = computed(() =>
+  store.hostUnavailable(inst.value?.host_id ?? LOCAL_HOST_ID),
 )
 
 watch(
-  () => inst.value?.home_id,
-  (homeId) => {
-    if (homeId) void loadForHome(homeId, true)
+  [() => inst.value?.home_id, connectionError],
+  ([homeId, error]) => {
+    if (homeId && !error) void loadForHome(homeId, true)
   },
   { immediate: true },
 )
@@ -108,7 +107,7 @@ const restartAction = useAction(() => api.restartInstance(id.value), {
 })
 const retryAction = useAction(async () => {
   await api.refreshInstanceStatus(id.value)
-  store.hosts = await api.listHosts()
+  await store.refreshHosts()
   return true
 }, {})
 
@@ -221,6 +220,9 @@ const form = reactive<{
 
 const baseline = ref('')
 const formProfiles = computed(() => profilesByHome[form.homeId] ?? [])
+const homeProfilesError = computed(
+  () => connectionError.value || profilesError[form.homeId] || '',
+)
 const formProfilesError = computed(() => profilesError[form.homeId] ?? '')
 const formProfilesLoading = computed(() => !!loadingByHome[form.homeId])
 
@@ -300,12 +302,9 @@ watch(
   { immediate: true },
 )
 
-watch(
-  () => form.homeId,
-  (h) => {
-    if (h) void loadForHome(h)
-  },
-)
+watch([() => form.homeId, connectionError], ([homeId, error]) => {
+  if (homeId && !error) void loadForHome(homeId)
+})
 
 function parsePort(text: string): number | null | 'invalid' {
   const t = text.trim()
@@ -324,8 +323,9 @@ const saveAction = useAction(async () => {
   const port = parsePort(form.portText)
   if (port === 'invalid')
     throw new Error('端口需在 1–65535 之间，留空表示自动分配')
+  const { version_name: _versionName, ...binding } = i
   const input: DshInstance = {
-    ...i,
+    ...binding,
     name,
     version_id: form.versionId,
     home_id: form.homeId,

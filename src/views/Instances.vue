@@ -6,6 +6,7 @@ import { api } from '@/api'
 import {
   LOCAL_HOST_ID,
   type DshInstance,
+  type DshInstanceView,
   type PendingIconCleanup,
 } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
@@ -41,7 +42,15 @@ const focusId = computed(() =>
   typeof route.query.focus === 'string' ? route.query.focus : '',
 )
 
-const hosts = computed(() => store.hosts)
+const hosts = computed(() => store.enabledHosts)
+watch(hosts, (list) => {
+  if (
+    hostFilter.value !== 'all' &&
+    !list.some((host) => host.id === hostFilter.value)
+  ) {
+    pickHost('all')
+  }
+})
 const showMachineFilter = computed(() => hosts.value.length > 1)
 const pendingIcons = ref<PendingIconCleanup[]>([])
 let pendingIconTimer: ReturnType<typeof setInterval> | undefined
@@ -85,48 +94,54 @@ function discardCleanup(item: PendingIconCleanup) {
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return store.instances
+  return store.enabledInstances
     .filter((inst) => {
       if (
         hostFilter.value !== 'all' &&
-        (inst.host_id ?? 'host-local') !== hostFilter.value
+        (inst.host_id ?? LOCAL_HOST_ID) !== hostFilter.value
       )
         return false
       if (!q) return true
       return (
         inst.name.toLowerCase().includes(q) ||
         inst.id.toLowerCase().includes(q) ||
-        (store.versionById(inst.version_id)?.version ?? '')
-          .toLowerCase()
-          .includes(q)
+        inst.version_name?.toLowerCase().includes(q)
       )
     })
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
 })
 
 const groups = computed(() => {
-  const running: DshInstance[] = []
-  const stopped: DshInstance[] = []
-  const unreachable: DshInstance[] = []
-  for (const inst of filtered.value) {
-    const state = store.statusOf(inst.id).state
-    if (state === 'running' || state === 'starting') running.push(inst)
-    else if (state === 'unreachable') unreachable.push(inst)
-    else stopped.push(inst)
+  if (hostFilter.value !== 'all') {
+    return [{ key: hostFilter.value, label: null, items: filtered.value }]
   }
-  return [
-    { key: 'running', label: '运行中', items: running },
-    { key: 'stopped', label: '已停止', items: stopped },
-    { key: 'unreachable', label: '主机不可达', items: unreachable },
-  ].filter((g) => g.items.length > 0)
+
+  const byHost = new Map(
+    hosts.value.map((host) => [
+      host.id,
+      {
+        key: host.id,
+        label: host.display_name,
+        items: [] as DshInstanceView[],
+      },
+    ]),
+  )
+  for (const inst of filtered.value) {
+    const key = inst.host_id ?? LOCAL_HOST_ID
+    const group = byHost.get(key)
+    if (group) group.items.push(inst)
+    else
+      byHost.set(key, {
+        key,
+        label: key === LOCAL_HOST_ID ? '本机' : key,
+        items: [inst],
+      })
+  }
+  return [...byHost.values()].filter((group) => group.items.length > 0)
 })
 
 const envOk = computed(
   () => !!store.runtime?.node?.installed && !!store.runtime?.pnpm?.installed,
-)
-
-const showMachine = computed(
-  () => hostFilter.value === 'all' && hosts.value.length > 1,
 )
 
 function pickHost(id: string) {
@@ -253,7 +268,7 @@ async function onCreated(id: string) {
     </div>
 
     <div
-      v-if="!envOk && store.instances.length > 0"
+      v-if="!envOk && store.enabledInstances.length > 0"
       class="notice notice--warn env-notice"
     >
       <span class="notice-title">本机环境未就绪</span>
@@ -262,7 +277,7 @@ async function onCreated(id: string) {
       </button>
     </div>
 
-    <div v-if="store.instances.length === 0" class="surface">
+    <div v-if="store.enabledInstances.length === 0" class="surface">
       <div v-if="!envOk" class="startup-note">
         <span class="notice-title">本机环境未就绪</span>
         <button class="btn btn--quiet btn--sm" @click="goLocalMachine">
@@ -330,8 +345,7 @@ async function onCreated(id: string) {
           :key="group.key"
           class="instance-group"
         >
-          <div class="group-head">
-            <span class="group-dot" :class="'is-' + group.key" />
+          <div v-if="group.label" class="group-head">
             <span class="group-title">{{ group.label }}</span>
             <span class="group-count">{{ group.items.length }}</span>
           </div>
@@ -340,7 +354,6 @@ async function onCreated(id: string) {
               v-for="inst in group.items"
               :key="inst.id"
               :inst="inst"
-              :show-machine="showMachine"
               :focus="inst.id === focusId"
               @start="startInstance"
               @duplicate="duplicate"
@@ -484,21 +497,6 @@ async function onCreated(id: string) {
   align-items: center;
   gap: 8px;
   margin: 0 2px 8px;
-}
-
-.group-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--dl-ink-4);
-
-  &.is-running {
-    background: var(--dl-run);
-  }
-
-  &.is-unreachable {
-    background: var(--dl-warn);
-  }
 }
 
 .group-title {

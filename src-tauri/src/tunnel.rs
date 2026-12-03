@@ -309,7 +309,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(HashMap::new()),
             host_transport: transport,
-            host_statuses: Default::default(),
+            connections: Default::default(),
             remote_scan: Default::default(),
             forwards: Default::default(),
         }

@@ -19,6 +19,7 @@ export interface HostStatus {
 
 export interface HostWithStatus extends Host {
   status: HostStatus | null
+  auto_connect: boolean
 }
 
 export interface HostInput {
@@ -86,6 +87,10 @@ export interface DshInstance {
   last_profile: string | null
   icon?: string | null
   port?: number | null
+}
+
+export interface DshInstanceView extends DshInstance {
+  version_name: string | null
 }
 
 export interface PendingIconCleanup {

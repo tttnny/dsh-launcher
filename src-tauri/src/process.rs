@@ -2713,6 +2713,9 @@ fn watch_remote_process<R: tauri::Runtime>(
             if !remote_entry_matches(&state, &id, &run).await {
                 return;
             }
+            let Some(_checking) = state.monitor_host(&run.host_id) else {
+                continue;
+            };
             let alive = crate::remote::alive(&*state.host_transport, &run.host, run.pid).await;
             if matches!(alive, Ok(false)) {
                 if !reconcile_remote_exit(&app, &state, &id, &run).await {
@@ -2737,9 +2740,9 @@ fn watch_remote_process<R: tauri::Runtime>(
             };
             match alive {
                 Ok(_) => {
+                    state.set_host_status(&run.host_id, HostStatus::reachable());
                     if reported_lost {
                         reported_lost = false;
-                        state.set_host_status(&run.host_id, HostStatus::reachable());
                         emit_address_found(&app, &state, &id, current).await;
                     }
                     interval = REMOTE_WATCH_INTERVAL;
@@ -2762,7 +2765,7 @@ fn watch_remote_process<R: tauri::Runtime>(
                             exit_code: None,
                         },
                     );
-                    interval = REMOTE_WATCH_BACKOFF;
+                    interval = REMOTE_WATCH_INTERVAL;
                 }
             }
         }
@@ -3231,32 +3234,51 @@ pub async fn watch_remote_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
 async fn scan_remote_instances<R: tauri::Runtime>(app: &AppHandle<R>) {
     let _scan = REMOTE_SCAN_LOCK.lock().await;
     let state = app.state::<AppState>();
-    let (hosts, instances) = {
+    let hosts = {
         let cfg = state.config.lock().unwrap();
-        (cfg.hosts.clone(), cfg.instances.clone())
+        cfg.hosts.clone()
     };
     let mut tasks = Vec::new();
     for host in hosts.into_iter().filter(|host| !host.builtin) {
-        let mine: Vec<DshInstance> = instances
-            .iter()
-            .filter(|inst| inst.host_id == host.id)
-            .cloned()
-            .collect();
         let app = app.clone();
         tasks.push(tauri::async_runtime::spawn(async move {
-            let state = app.state::<AppState>();
-            for inst in &mine {
-                if state.running.lock().await.contains_key(&inst.id) {
-                    continue;
-                }
-                settle_remote_instance(&app, &state, inst, &host).await;
-            }
-            finish_remote_scan(&state, &host.id);
+            scan_remote_host(&app, &host.id).await;
         }));
     }
     for task in tasks {
         let _ = task.await;
     }
+}
+
+pub(crate) async fn scan_remote_host<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
+    let state = app.state::<AppState>();
+    let Some(_checking) = state.monitor_host(id) else {
+        finish_remote_scan(&state, id);
+        return;
+    };
+    let (host, instances) = {
+        let cfg = state.config.lock().unwrap();
+        let Ok(host) = crate::config::resolve_host(&cfg, Some(id)) else {
+            return;
+        };
+        (
+            host.clone(),
+            cfg.instances
+                .iter()
+                .filter(|inst| inst.host_id == id)
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
+    for inst in &instances {
+        if state.running.lock().await.contains_key(&inst.id) {
+            continue;
+        }
+        if settle_remote_instance(app, &state, inst, &host).await == InstanceState::Unreachable {
+            break;
+        }
+    }
+    finish_remote_scan(&state, id);
 }
 
 pub fn npm() -> &'static str {
@@ -4795,6 +4817,7 @@ mod tests {
             config_path: std::path::PathBuf::new(),
             data_dir: std::path::PathBuf::new(),
             config: std::sync::Mutex::new(crate::config::Config {
+                paused_host_checks: Default::default(),
                 homes,
                 versions: Vec::new(),
                 instances,
@@ -4806,7 +4829,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: crate::remote::testing::idle(),
-            host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
+            connections: Default::default(),
             remote_scan: std::sync::Mutex::new(std::collections::HashSet::new()),
             forwards: Default::default(),
         }
@@ -4889,6 +4912,7 @@ mod tests {
                 .join("config.json"),
             data_dir: PathBuf::from("/launcher"),
             config: std::sync::Mutex::new(crate::config::Config {
+                paused_host_checks: Default::default(),
                 homes: vec![remote_home(&host.id)],
                 versions: vec![remote_version(&host.id)],
                 instances: vec![instance],
@@ -4906,7 +4930,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: fake,
-            host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
+            connections: Default::default(),
             remote_scan: std::sync::Mutex::new(std::collections::HashSet::new()),
             forwards: Default::default(),
         }

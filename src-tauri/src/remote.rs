@@ -148,6 +148,34 @@ pub async fn connection_test(
     }
 }
 
+pub(crate) async fn probe_connection(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+) -> ConnectionTest {
+    let check = transport
+        .run(
+            host,
+            RemoteCall::within("true", std::time::Duration::from_secs(12)),
+        )
+        .await;
+    match check {
+        Ok(out) if out.status == 0 => ConnectionTest {
+            ok: true,
+            kind: None,
+            message: None,
+            system: None,
+            home: None,
+            data_dir: None,
+            data_dir_problem: None,
+            data_dir_exists: false,
+            node: None,
+            pnpm: None,
+        },
+        Ok(_) => ConnectionTest::refused(HostError::remote_command("SSH 连接检测命令未成功")),
+        Err(error) => ConnectionTest::refused(error),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteInstalledVersion {
     pub name: String,

@@ -5,7 +5,7 @@ use crate::config::{
 use crate::{process, AppState};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub(crate) use crate::config::dedicated_home_path;
 
@@ -14,6 +14,7 @@ pub struct HostView {
     #[serde(flatten)]
     pub host: Host,
     pub status: Option<HostStatus>,
+    pub auto_connect: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -35,12 +36,14 @@ pub fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostView>, String> {
 }
 
 pub(crate) fn list_hosts_with_status(state: &AppState) -> Result<Vec<HostView>, String> {
-    let hosts = state.config.lock().unwrap().hosts.clone();
-    Ok(hosts
-        .into_iter()
+    let cfg = state.config.lock().unwrap();
+    Ok(cfg
+        .hosts
+        .iter()
         .map(|host| HostView {
             status: state.host_status(&host.id),
-            host,
+            auto_connect: !cfg.paused_host_checks.contains(&host.id),
+            host: host.clone(),
         })
         .collect())
 }
@@ -209,6 +212,7 @@ pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(),
             );
         }
         cfg.hosts.remove(pos);
+        cfg.paused_host_checks.remove(id);
         let last_belongs_to_host = cfg.settings.last_instance_id.as_ref().is_some_and(|last| {
             cfg.instances
                 .iter()
@@ -257,43 +261,85 @@ pub(crate) async fn test_host_connection_for(
     state: &AppState,
     id: &str,
 ) -> Result<crate::remote::ConnectionTest, String> {
-    let (host, target, probe_id) = {
+    probe_host(state, id, true)
+        .await?
+        .ok_or_else(|| "连接检测没有启动".to_string())
+}
+
+async fn probe_host(
+    state: &AppState,
+    id: &str,
+    manual: bool,
+) -> Result<Option<crate::remote::ConnectionTest>, String> {
+    let (host, target, probe) = {
         let cfg = state.config.lock().unwrap();
         let host = crate::config::resolve_host(&cfg, Some(id))?.clone();
         if host.builtin {
             return Err("本机就在这台 Mac 上，不需要测试连接".to_string());
         }
-        let target = crate::ssh::RemoteHost::of(&host, &state.data_dir).map_err(|e| e.message)?;
-        let status = HostStatus::connecting();
-        let probe_id = status.probe_id;
-        state.set_host_status(id, status);
-        (host, target, probe_id)
+        if !manual && cfg.paused_host_checks.contains(id) {
+            return Ok(None);
+        }
+        let target = match crate::ssh::RemoteHost::of(&host, &state.data_dir) {
+            Ok(target) => target,
+            Err(error) => {
+                if !manual {
+                    state.set_host_status(id, HostStatus::unreachable(error.message.clone()));
+                }
+                return Err(error.message);
+            }
+        };
+        let Some(probe) = state.connections.begin(id, manual) else {
+            return Ok(None);
+        };
+        (host, target, probe)
     };
-    let configured = host
-        .data_dir
-        .as_ref()
-        .map(|dir| dir.to_string_lossy().to_string());
-    let test =
-        crate::remote::connection_test(&*state.host_transport, &target, configured.as_deref())
-            .await;
-
-    let _lifecycle = process::lock_lifecycle(state).await?;
-    publish_connection_test(state, &host, probe_id, &test)?;
-    Ok(test)
+    let result = probe
+        .result
+        .get_or_init(|| async {
+            let _checking = probe.gate.lock().await;
+            if !state.connections.is_current(id, &probe) {
+                return Err("主机连接设置已更新，请重新测试。".to_string());
+            }
+            if state.host_status(id).is_none() {
+                state.set_host_status(id, HostStatus::connecting());
+            }
+            let configured = host.data_dir.as_ref().map(|dir| dir.to_string_lossy());
+            let test = if manual || configured.is_none() {
+                crate::remote::connection_test(
+                    &*state.host_transport,
+                    &target,
+                    configured.as_deref(),
+                )
+                .await
+            } else {
+                crate::remote::probe_connection(&*state.host_transport, &target).await
+            };
+            let _lifecycle = process::lock_lifecycle(state).await?;
+            if !state.connections.is_current(id, &probe) {
+                return Err("主机连接设置已更新，请重新测试。".to_string());
+            }
+            if !manual && state.config.lock().unwrap().paused_host_checks.contains(id) {
+                return Err("机器已停用".to_string());
+            }
+            publish_connection_test(state, &host, &test)?;
+            Ok(test)
+        })
+        .await
+        .clone();
+    state.connections.finish(id, &probe);
+    result.map(Some)
 }
 
 fn publish_connection_test(
     state: &AppState,
     snapshot: &Host,
-    probe_id: Option<uuid::Uuid>,
     test: &crate::remote::ConnectionTest,
 ) -> Result<(), String> {
     let mut cfg = state.config.lock().unwrap();
     let id = &snapshot.id;
     let current = crate::config::resolve_host(&cfg, Some(id))?;
-    if !snapshot.same_connection_settings(current)
-        || state.host_status(id).and_then(|status| status.probe_id) != probe_id
-    {
+    if !snapshot.same_connection_settings(current) {
         return Err("主机连接设置或状态已更新，请重新测试。".to_string());
     }
     state.set_host_status(
@@ -321,6 +367,76 @@ fn publish_connection_test(
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn set_host_auto_connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let _lifecycle = process::lock_lifecycle(&state).await?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if crate::config::resolve_host(&cfg, Some(&id))?.builtin {
+            return Err("本机不需要自动检测".to_string());
+        }
+        if enabled != cfg.paused_host_checks.contains(&id) {
+            return Ok(());
+        }
+        crate::config::commit(&state.config_path, &mut cfg, |next| {
+            if enabled {
+                next.paused_host_checks.remove(&id);
+            } else {
+                next.paused_host_checks.insert(id.clone());
+            }
+            Ok(())
+        })?;
+        if enabled {
+            state.connections.resume(&id);
+        }
+    }
+    drop(_lifecycle);
+    let _ = app.emit("host://status", ());
+    crate::tray::rebuild_tray_menu(&app).await;
+    if enabled {
+        tauri::async_runtime::spawn(run_automatic_probe(app, id));
+    }
+    Ok(())
+}
+
+async fn run_automatic_probe<R: tauri::Runtime>(app: AppHandle<R>, id: String) {
+    let state = app.state::<AppState>();
+    let was_reachable = state
+        .host_status(&id)
+        .is_some_and(|status| status.state == crate::config::HostState::Reachable);
+    let result = probe_host(&state, &id, false).await;
+    if !matches!(result, Ok(None)) {
+        let _ = app.emit("host://status", ());
+    }
+    if !was_reachable && matches!(result, Ok(Some(test)) if test.ok) {
+        process::scan_remote_host(&app, &id).await;
+    }
+}
+
+pub(crate) async fn watch_host_connections<R: tauri::Runtime>(app: &AppHandle<R>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let state = app.state::<AppState>();
+        let due: Vec<_> = {
+            let cfg = state.config.lock().unwrap();
+            cfg.hosts
+                .iter()
+                .filter(|host| !host.builtin && !cfg.paused_host_checks.contains(&host.id))
+                .filter(|host| state.connections.due(&host.id))
+                .map(|host| host.id.clone())
+                .collect()
+        };
+        for id in due {
+            tauri::async_runtime::spawn(run_automatic_probe(app.clone(), id));
+        }
+    }
 }
 
 #[tauri::command]
@@ -356,7 +472,11 @@ fn cleaned_path(value: Option<String>) -> Option<std::path::PathBuf> {
 pub async fn list_homes(
     state: State<'_, AppState>,
     host_id: Option<String>,
+    registered_only: Option<bool>,
 ) -> Result<Vec<DshHome>, String> {
+    if registered_only.unwrap_or(false) {
+        return list_registered_homes(&state, host_id.as_deref());
+    }
     list_homes_for(&state, host_id.as_deref()).await
 }
 
@@ -368,7 +488,12 @@ pub(crate) async fn list_homes_for(
     if let crate::runtime::EnvHost::Remote(target) = &target {
         let _ = adopt_user_dsh_home(state, &host, target).await;
     }
+    list_registered_homes(state, Some(&host.id))
+}
+
+fn list_registered_homes(state: &AppState, host_id: Option<&str>) -> Result<Vec<DshHome>, String> {
     let cfg = state.config.lock().unwrap();
+    let host = crate::config::resolve_host(&cfg, host_id)?;
     Ok(cfg
         .homes
         .iter()
@@ -1161,12 +1286,19 @@ fn check_remote_version_dirs(data_dir: &Path, paths: &[&Path]) -> Result<(), Str
     Ok(())
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct DshInstanceView {
+    #[serde(flatten)]
+    instance: DshInstance,
+    version_name: Option<String>,
+}
+
 #[tauri::command]
 pub fn list_instances(
     state: State<'_, AppState>,
     host_id: Option<String>,
     all_hosts: Option<bool>,
-) -> Result<Vec<DshInstance>, String> {
+) -> Result<Vec<DshInstanceView>, String> {
     list_instances_for(&state, host_id.as_deref(), all_hosts.unwrap_or(false))
 }
 
@@ -1174,17 +1306,25 @@ pub(crate) fn list_instances_for(
     state: &AppState,
     host_id: Option<&str>,
     all_hosts: bool,
-) -> Result<Vec<DshInstance>, String> {
+) -> Result<Vec<DshInstanceView>, String> {
     let cfg = state.config.lock().unwrap();
-    if all_hosts {
-        return Ok(cfg.instances.clone());
-    }
-    let host = crate::config::resolve_host(&cfg, host_id)?;
+    let host = if all_hosts {
+        None
+    } else {
+        Some(crate::config::resolve_host(&cfg, host_id)?)
+    };
     Ok(cfg
         .instances
         .iter()
-        .filter(|i| i.host_id == host.id)
-        .cloned()
+        .filter(|instance| host.is_none_or(|host| instance.host_id == host.id))
+        .map(|instance| DshInstanceView {
+            instance: instance.clone(),
+            version_name: cfg
+                .versions
+                .iter()
+                .find(|v| v.id == instance.version_id && v.host_id == instance.host_id)
+                .map(|v| v.version.clone()),
+        })
         .collect())
 }
 
@@ -1983,6 +2123,14 @@ pub async fn refresh_instance_status(
         Some(Err(e)) => Err(e),
         Some(Ok((_inst, host))) if host.builtin => Ok(()),
         Some(Ok((inst, host))) => {
+            if state.host_unreachable_reason(&host.id).is_some()
+                && !test_host_connection_for(&state, &host.id).await?.ok
+            {
+                return Ok(());
+            }
+            let Some(_checking) = state.monitor_host(&host.id) else {
+                return Ok(());
+            };
             process::settle_remote_instance(&app, &state, &inst, &host).await;
             Ok(())
         }
@@ -2977,6 +3125,10 @@ mod tests {
                 dir: "/home/demo/.local/share/dsh-launcher/versions/0.1.0-rc.6".into(),
                 host_id: host.id.clone(),
             }],
+            instances: vec![DshInstance {
+                version_id: "v-rc6".into(),
+                ..instance_record("i-remote", "服务器实例", &host.id)
+            }],
             ..Default::default()
         };
         let fake = crate::remote::testing::FakeTransport::new().answering(
@@ -2991,6 +3143,9 @@ mod tests {
 
         assert!(err.contains("连不上"), "{err}");
         assert!(err.contains("Connection refused"), "{err}");
+
+        let instances = list_instances_for(&state, Some(&host.id), false).unwrap();
+        assert_eq!(instances[0].version_name.as_deref(), Some("0.1.0-rc.6"));
     }
 
     #[test]
@@ -3145,7 +3300,10 @@ mod tests {
 
         let local = list_instances_for(&state, None, false).unwrap();
         assert_eq!(
-            local.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            local
+                .iter()
+                .map(|i| i.instance.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["i-local-web"],
             "没说主机就是本机"
         );
@@ -3155,9 +3313,13 @@ mod tests {
 
         let every = list_instances_for(&state, None, true).unwrap();
         assert_eq!(every.len(), 3, "显式要全部时才把所有主机的实例合在一起");
-        let webs = every.iter().filter(|i| i.name == "web").collect::<Vec<_>>();
+        let webs = every
+            .iter()
+            .filter(|i| i.instance.name == "web")
+            .collect::<Vec<_>>();
         assert_eq!(webs.len(), 2);
-        assert_ne!(webs[0].host_id, webs[1].host_id);
+        assert_ne!(webs[0].instance.host_id, webs[1].instance.host_id);
+        assert!(webs.iter().all(|i| i.version_name.is_none()));
     }
 
     fn instance_record(id: &str, name: &str, host_id: &str) -> crate::config::DshInstance {
@@ -4096,6 +4258,10 @@ mod tests {
             .answering(crate::remote::testing::FakeAnswer::stdout(answer));
         let state = host_state(&data, cfg, fake.clone());
 
+        assert!(list_registered_homes(&state, Some("host-lab"))
+            .unwrap()
+            .is_empty());
+        assert!(fake.calls().is_empty());
         let first = block_on(list_homes_for(&state, Some("host-lab"))).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].path.to_string_lossy(), "/home/demo/.dsh");
@@ -4105,6 +4271,9 @@ mod tests {
         let second = block_on(list_homes_for(&state, Some("host-lab"))).unwrap();
         assert_eq!(second.len(), 1, "第二次问不添第二条记录");
         assert_eq!(second[0].id, first[0].id);
+        let registered = list_registered_homes(&state, Some("host-lab")).unwrap();
+        assert_eq!(registered[0].id, first[0].id);
+        assert_eq!(fake.calls().len(), 2);
     }
 
     #[test]
@@ -4290,7 +4459,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: transport,
-            host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
+            connections: Default::default(),
             remote_scan: std::sync::Mutex::new(std::collections::HashSet::new()),
             forwards: Default::default(),
         }

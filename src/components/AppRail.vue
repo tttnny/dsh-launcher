@@ -26,8 +26,9 @@ const navItems = computed<
 
 const runningCount = computed(
   () =>
-    store.instances.filter((i) => store.statusOf(i.id).state === 'running')
-      .length,
+    store.enabledInstances.filter(
+      (i) => store.statusOf(i.id).state === 'running',
+    ).length,
 )
 
 function activeKey(): NavKey {

@@ -7,6 +7,7 @@ const props = defineProps<{
   state: string
   label?: string
   title?: string
+  dotOnly?: boolean
 }>()
 
 const PRESET: Record<string, { label: string; tone: Tone; pulse?: boolean }> = {
@@ -28,9 +29,15 @@ const label = computed(() => props.label ?? preset.value.label)
 </script>
 
 <template>
-  <span class="status-badge" :class="'is-' + preset.tone" :title="title">
+  <span
+    class="status-badge"
+    :class="'is-' + preset.tone"
+    :title="title ?? (dotOnly ? label : undefined)"
+    :role="dotOnly ? 'img' : undefined"
+    :aria-label="dotOnly ? label : undefined"
+  >
     <span class="status-dot" :class="{ 'is-pulse': preset.pulse }" />
-    {{ label }}
+    <template v-if="!dotOnly">{{ label }}</template>
   </span>
 </template>
 

@@ -1083,6 +1083,7 @@ mod tests {
             config_path: std::path::PathBuf::new(),
             data_dir: std::path::PathBuf::new(),
             config: std::sync::Mutex::new(crate::config::Config {
+                paused_host_checks: Default::default(),
                 homes,
                 versions: Vec::new(),
                 instances,
@@ -1094,7 +1095,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             host_transport: transport,
-            host_statuses: std::sync::Mutex::new(std::collections::HashMap::new()),
+            connections: Default::default(),
             remote_scan: std::sync::Mutex::new(std::collections::HashSet::new()),
             forwards: Default::default(),
         }

@@ -3,7 +3,7 @@ import { api } from '@/api'
 import { LOCAL_HOST_ID } from '@/api/types'
 import type {
   DshHome,
-  DshInstance,
+  DshInstanceView,
   DshVersion,
   HostWithStatus,
   InstanceStatus,
@@ -25,6 +25,15 @@ let disposers: (() => void)[] = []
 let initRun: Promise<void> | null = null
 let taskRead = 0
 let hostRead = 0
+let hostStatusRead = 0
+
+function unavailableReason(host?: HostWithStatus): string {
+  if (host?.auto_connect === false) return '机器已停用'
+  if (host?.status?.state === 'unreachable')
+    return host.status.message?.trim() || '主机不可达'
+  if (host?.status?.state === 'connecting') return '正在测试机器连接'
+  return ''
+}
 
 function registrySource(host?: HostWithStatus): string {
   const registry = host?.registry?.trim() ?? ''
@@ -36,13 +45,15 @@ function registrySource(host?: HostWithStatus): string {
 interface LauncherState {
   hosts: HostWithStatus[]
   currentHostId: string
+  resourcePage: 'versions' | 'homes' | null
   allHosts: boolean
   homesByHost: Record<string, DshHome[]>
   homeErrors: Record<string, string>
   versionsByHost: Record<string, DshVersion[]>
   versionErrors: Record<string, string>
-  resourceReadsByHost: Record<string, number>
-  instances: DshInstance[]
+  homeReadsByHost: Record<string, number>
+  versionReadsByHost: Record<string, number>
+  instances: DshInstanceView[]
   settings: LauncherSettings
   statusById: Record<string, InstanceStatus>
   installingVersions: Record<string, TaskInfo>
@@ -60,12 +71,14 @@ export const useLauncherStore = defineStore('launcher', {
   state: (): LauncherState => ({
     hosts: [],
     currentHostId: LOCAL_HOST_ID,
+    resourcePage: null,
     allHosts: true,
     homesByHost: {},
     homeErrors: {},
     versionsByHost: {},
     versionErrors: {},
-    resourceReadsByHost: {},
+    homeReadsByHost: {},
+    versionReadsByHost: {},
     instances: [],
     settings: {
       minimize_to_tray: true,
@@ -96,13 +109,37 @@ export const useLauncherStore = defineStore('launcher', {
   getters: {
     currentHost: (s): HostWithStatus | null =>
       s.hosts.find((h) => h.id === s.currentHostId) ?? s.hosts[0] ?? null,
+    enabledHosts: (s) => s.hosts.filter((host) => host.auto_connect !== false),
+    enabledInstances(): DshInstanceView[] {
+      const disabled = new Set(
+        this.hosts
+          .filter((host) => host.auto_connect === false)
+          .map((host) => host.id),
+      )
+      return this.instances.filter(
+        (i) => !disabled.has(i.host_id ?? LOCAL_HOST_ID),
+      )
+    },
     hostById: (s) => (id?: string | null) =>
       s.hosts.find((h) => h.id === id) ?? null,
+    hostUnavailable: (s) => (id: string) =>
+      unavailableReason(s.hosts.find((h) => h.id === id)),
     instanceById: (s) => (id: string) => s.instances.find((i) => i.id === id),
     versions: (s) => s.versionsByHost[s.currentHostId] ?? [],
     homes: (s) => s.homesByHost[s.currentHostId] ?? [],
+    resourceReadsByHost: (s) => ({
+      ...s.homeReadsByHost,
+      ...s.versionReadsByHost,
+    }),
     homeError: (s) => s.homeErrors[s.currentHostId] ?? '',
-    versionError: (s) => s.versionErrors[s.currentHostId] ?? '',
+    versionError(): string {
+      return (
+        this.versionErrors[this.currentHostId] ??
+        (this.versionsByHost[this.currentHostId]
+          ? ''
+          : this.hostUnavailable(this.currentHostId))
+      )
+    },
     currentRegistrySource: (s) =>
       registrySource(s.hosts.find((host) => host.id === s.currentHostId)),
     remoteVersions(): RemoteVersion[] {
@@ -122,12 +159,14 @@ export const useLauncherStore = defineStore('launcher', {
       )
     },
     remoteError(): string {
-      return this.remoteErrors[this.currentRegistrySource] ?? ''
+      const source = this.currentRegistrySource
+      return (
+        this.remoteErrors[source] ??
+        (source.startsWith('remote:') && !this.registryVersions[source]
+          ? this.hostUnavailable(this.currentHostId)
+          : '')
+      )
     },
-    versionById: (s) => (id: string) =>
-      Object.values(s.versionsByHost)
-        .flat()
-        .find((v) => v.id === id),
     homeById: (s) => (id: string) =>
       Object.values(s.homesByHost)
         .flat()
@@ -172,6 +211,7 @@ export const useLauncherStore = defineStore('launcher', {
 
     dispose() {
       taskRead += 1
+      hostStatusRead += 1
       for (const un of disposers) un()
       disposers = []
       initRun = null
@@ -181,7 +221,14 @@ export const useLauncherStore = defineStore('launcher', {
       const pending: InstanceStatus[] = []
       let live = false
       const applyStatus = (st: InstanceStatus) => {
+        const before = this.statusById[st.id]?.state
         this.statusById[st.id] = st
+        if (
+          before !== st.state &&
+          (before === 'unreachable' || st.state === 'unreachable')
+        ) {
+          void this.refreshHosts().catch(() => undefined)
+        }
         if (st.profile && (st.state === 'starting' || st.state === 'running')) {
           const instance = this.instanceById(st.id)
           if (instance) instance.last_profile = st.profile
@@ -192,6 +239,10 @@ export const useLauncherStore = defineStore('launcher', {
         else pending.push(st)
       })
       disposers.push(unInstanceStatus)
+      const unHostStatus = await api.onHostStatus(() => {
+        if (live) void this.refreshHosts().catch(() => undefined)
+      })
+      disposers.push(unHostStatus)
 
       const unTaskProgress = await api.onTaskProgress((progress) => {
         void this.applyTaskProgress(progress)
@@ -222,10 +273,10 @@ export const useLauncherStore = defineStore('launcher', {
       const initErrors: string[] = []
       if (hosts.status === 'fulfilled') {
         this.hosts = hosts.value
-        if (!hosts.value.some((h) => h.id === this.currentHostId)) {
+        if (!this.enabledHosts.some((h) => h.id === this.currentHostId)) {
           this.currentHostId =
-            hosts.value.find((h) => h.builtin)?.id ??
-            hosts.value[0]?.id ??
+            this.enabledHosts.find((h) => h.builtin)?.id ??
+            this.enabledHosts[0]?.id ??
             LOCAL_HOST_ID
         }
       } else {
@@ -262,7 +313,7 @@ export const useLauncherStore = defineStore('launcher', {
       pending.forEach(applyStatus)
 
       await this.loadHostResources(this.currentHostId)
-      for (const host of this.hosts) {
+      for (const host of this.enabledHosts) {
         if (host.id !== this.currentHostId) void this.loadHostResources(host.id)
       }
     },
@@ -295,23 +346,39 @@ export const useLauncherStore = defineStore('launcher', {
       if (hostId) await this.loadHostResources(hostId)
     },
 
-    async loadHostResources(hostId: string) {
+    async loadHostResources(
+      hostId: string,
+      force = false,
+      only?: 'homes' | 'versions',
+    ) {
+      const registeredOnly = !force && !!this.hostUnavailable(hostId)
+      const readHomes =
+        only !== 'versions' &&
+        (!registeredOnly ||
+          (!this.homesByHost[hostId] && !this.homeReadsByHost[hostId]))
+      const readVersions = only !== 'homes' && !registeredOnly
+      if (!readHomes && !readVersions) return
       const request = ++hostRead
-      this.resourceReadsByHost[hostId] = request
+      if (readHomes) this.homeReadsByHost[hostId] = request
+      if (readVersions) this.versionReadsByHost[hostId] = request
       const [homes, versions] = await Promise.allSettled([
-        api.listHomes(hostId),
-        api.listVersions(hostId),
+        readHomes ? api.listHomes(hostId, registeredOnly) : undefined,
+        readVersions ? api.listVersions(hostId) : undefined,
       ])
-      if (this.resourceReadsByHost[hostId] !== request) return
-      delete this.resourceReadsByHost[hostId]
-      if (homes.status === 'fulfilled') {
-        this.homesByHost[hostId] = homes.value
-        delete this.homeErrors[hostId]
-      } else {
-        delete this.homesByHost[hostId]
-        this.homeErrors[hostId] = String(homes.reason)
+      if (this.homeReadsByHost[hostId] === request) {
+        delete this.homeReadsByHost[hostId]
+        if (homes.status === 'fulfilled' && homes.value !== undefined) {
+          this.homesByHost[hostId] = homes.value
+          delete this.homeErrors[hostId]
+        } else if (homes.status === 'rejected') {
+          delete this.homesByHost[hostId]
+          this.homeErrors[hostId] = String(homes.reason)
+        }
       }
+      if (this.versionReadsByHost[hostId] !== request) return
+      delete this.versionReadsByHost[hostId]
       if (versions.status === 'fulfilled') {
+        if (versions.value === undefined) return
         this.versionsByHost[hostId] = versions.value
         delete this.versionErrors[hostId]
       } else {
@@ -320,11 +387,19 @@ export const useLauncherStore = defineStore('launcher', {
       }
     },
 
-    async selectHost(hostId: string) {
+    async selectHost(hostId: string, only?: 'homes' | 'versions') {
+      if (this.hostById(hostId)?.auto_connect === false) return
       this.currentHostId = hostId
-      void this.refreshRemoteVersions()
-      if (!this.versionsByHost[hostId] || !this.homesByHost[hostId]) {
-        await this.loadHostResources(hostId)
+      if (only !== 'homes') void this.refreshRemoteVersions()
+      if (
+        (only !== 'homes' &&
+          !this.versionReadsByHost[hostId] &&
+          !this.versionsByHost[hostId]) ||
+        (only !== 'versions' &&
+          !this.homeReadsByHost[hostId] &&
+          !this.homesByHost[hostId])
+      ) {
+        await this.loadHostResources(hostId, false, only)
       }
     },
 
@@ -333,7 +408,8 @@ export const useLauncherStore = defineStore('launcher', {
     },
 
     dropHostCache(hostId: string) {
-      delete this.resourceReadsByHost[hostId]
+      delete this.homeReadsByHost[hostId]
+      delete this.versionReadsByHost[hostId]
       delete this.homesByHost[hostId]
       delete this.versionsByHost[hostId]
       delete this.homeErrors[hostId]
@@ -347,10 +423,19 @@ export const useLauncherStore = defineStore('launcher', {
       delete this.remoteErrors[source]
     },
 
-    setHosts(hosts: HostWithStatus[]) {
+    async refreshHosts(verifiedHostId?: string) {
+      const request = ++hostStatusRead
+      const hosts = await api.listHosts()
+      if (request === hostStatusRead) this.setHosts(hosts, verifiedHostId)
+    },
+
+    setHosts(hosts: HostWithStatus[], verifiedHostId?: string) {
+      hostStatusRead += 1
       let currentWentStale = false
       let hostListChanged = hosts.length !== this.hosts.length
       const kept = new Set(hosts.map((h) => h.id))
+      const reload = new Set<string>()
+      const recovered = new Set<string>()
       for (const before of this.hosts) {
         if (kept.has(before.id)) continue
         this.dropHostCache(before.id)
@@ -367,6 +452,28 @@ export const useLauncherStore = defineStore('launcher', {
           hostListChanged = true
           continue
         }
+        if (host.auto_connect === false) {
+          if (before.auto_connect !== false) this.dropHostCache(host.id)
+          continue
+        }
+        if (
+          host.status?.state === 'unreachable' &&
+          before.status?.state !== 'unreachable'
+        ) {
+          delete this.homeReadsByHost[host.id]
+          delete this.versionReadsByHost[host.id]
+          delete this.versionsByHost[host.id]
+          if (host.registry) this.dropRegistryCache(registrySource(host))
+          reload.add(host.id)
+        }
+        if (
+          host.status?.state === 'reachable' &&
+          (before.status?.state !== 'reachable' ||
+            before.auto_connect === false ||
+            host.id === verifiedHostId)
+        ) {
+          recovered.add(host.id)
+        }
         const changed =
           before.ssh_target !== host.ssh_target ||
           before.data_dir !== host.data_dir ||
@@ -380,12 +487,24 @@ export const useLauncherStore = defineStore('launcher', {
         if (host.id === this.currentHostId) currentWentStale = true
       }
       this.hosts = hosts
-      if (!hosts.some((h) => h.id === this.currentHostId)) {
+      if (!this.enabledHosts.some((h) => h.id === this.currentHostId)) {
         this.currentHostId =
-          hosts.find((h) => h.builtin)?.id ?? hosts[0]?.id ?? LOCAL_HOST_ID
+          this.enabledHosts.find((h) => h.builtin)?.id ??
+          this.enabledHosts[0]?.id ??
+          LOCAL_HOST_ID
         currentWentStale = true
       }
-      if (currentWentStale) void this.loadHostResources(this.currentHostId)
+      if (currentWentStale) reload.add(this.currentHostId)
+      for (const hostId of recovered) {
+        reload.delete(hostId)
+        this.dropHostCache(hostId)
+        if (hostId === this.currentHostId && this.resourcePage) {
+          void this.loadHostResources(hostId, false, this.resourcePage)
+          if (this.resourcePage === 'versions')
+            void this.refreshRemoteVersions()
+        }
+      }
+      for (const hostId of reload) void this.loadHostResources(hostId)
       if (hostListChanged) void this.refreshInstances()
     },
 
@@ -400,7 +519,7 @@ export const useLauncherStore = defineStore('launcher', {
       await this.loadHostResources(hostId ?? this.currentHostId)
     },
     async refreshHomes(hostId?: string) {
-      await this.loadHostResources(hostId ?? this.currentHostId)
+      await this.loadHostResources(hostId ?? this.currentHostId, true)
     },
     async refreshInstallTasks() {
       const request = ++taskRead
@@ -436,10 +555,16 @@ export const useLauncherStore = defineStore('launcher', {
       this.runtime = await api.getRuntimeStatus(force)
     },
 
-    async refreshRemoteVersions(force = false) {
-      const hostId = this.currentHostId
-      const source = this.currentRegistrySource
+    async refreshRemoteVersions(force = false, requestedHostId?: string) {
+      const hostId = requestedHostId ?? this.currentHostId
+      const source = registrySource(this.hostById(hostId) ?? undefined)
       void this.refreshGithubVersions(force)
+      if (
+        !force &&
+        source.startsWith('remote:') &&
+        this.hostUnavailable(hostId)
+      )
+        return
       if (!force && this.registryVersions[source]) return
       if (this.registryReads[source]) return
       const request = ++hostRead

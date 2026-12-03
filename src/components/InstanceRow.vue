@@ -3,16 +3,16 @@ import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import { api } from '@/api'
-import type { DshInstance } from '@/api/types'
+import type { DshInstance, DshInstanceView } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
 import { useAction } from '@/composables/useAction'
 import { useCopy } from '@/composables/useCopy'
 import DlIcon from '@/components/DlIcon.vue'
 import InstanceAvatar from '@/components/InstanceAvatar.vue'
+import StatusBadge from '@/components/StatusBadge.vue'
 
 const props = defineProps<{
-  inst: DshInstance
-  showMachine: boolean
+  inst: DshInstanceView
   focus?: boolean
 }>()
 
@@ -39,16 +39,10 @@ const running = computed(() => status.value.state === 'running')
 const starting = computed(() => status.value.state === 'starting')
 const unreachable = computed(() => status.value.state === 'unreachable')
 
-const versionName = computed(
-  () => store.versionById(props.inst.version_id)?.version ?? '未知版本',
-)
 const homeName = computed(
   () => store.homeById(props.inst.home_id)?.name ?? '未知数据目录',
 )
 const homePath = computed(() => store.homeById(props.inst.home_id)?.path ?? '')
-const hostName = computed(
-  () => store.hostById(props.inst.host_id)?.display_name ?? '本机',
-)
 
 const openAction = useAction((id: string) => api.openInstanceWindow(id), {
   key: (id) => id,
@@ -64,7 +58,7 @@ const restartAction = useAction((id: string) => api.restartInstance(id), {
 const retryAction = useAction(
   async (id: string) => {
     await api.refreshInstanceStatus(id)
-    store.hosts = await api.listHosts()
+    await store.refreshHosts()
     return true
   },
   { key: (id) => id },
@@ -172,16 +166,12 @@ function confirmDelete() {
 
     <div class="row-main">
       <div class="row-title">
-        <span class="state-dot" :class="'is-' + status.state" />
+        <StatusBadge :state="status.state" dot-only />
         <span class="inst-name" :title="inst.name">{{ inst.name }}</span>
       </div>
       <div class="row-meta">
-        <template v-if="showMachine">
-          <span class="meta-item">{{ hostName }}</span>
-          <span class="meta-dot" />
-        </template>
         <span class="meta-item mono" :title="inst.version_id">{{
-          versionName
+          inst.version_name ?? '未知版本'
         }}</span>
       </div>
     </div>
@@ -305,30 +295,6 @@ function confirmDelete() {
   }
 }
 
-.state-dot {
-  width: 6px;
-  height: 6px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  background: var(--dl-ink-4);
-
-  &.is-running {
-    background: var(--dl-run);
-  }
-
-  &.is-starting {
-    background: var(--dl-warn);
-  }
-
-  &.is-exited {
-    background: var(--dl-danger);
-  }
-
-  &.is-unreachable {
-    background: var(--dl-warn);
-  }
-}
-
 .inst-name {
   min-width: 0;
   overflow: hidden;
@@ -341,14 +307,6 @@ function confirmDelete() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.meta-dot {
-  width: 3px;
-  height: 3px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  background: var(--dl-ink-4);
 }
 
 .row-actions {

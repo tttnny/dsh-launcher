@@ -24,6 +24,14 @@ import launcherIcon from '../src-tauri/icons/128x128@2x.png'
 const route = useRoute()
 const router = useRouter()
 const store = useLauncherStore()
+watch(
+  () => route.name,
+  (name) => {
+    store.resourcePage =
+      name === 'install' ? 'versions' : name === 'data' ? 'homes' : null
+  },
+  { immediate: true },
+)
 const { loadForHome, profilesError, refreshLoadedProfiles } = useProfiles()
 const isTauri = api.isTauri
 const contentEl = ref<HTMLElement | null>(null)

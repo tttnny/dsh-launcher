@@ -1745,7 +1745,7 @@ mod tests {
             lifecycle: Default::default(),
             tasks: Default::default(),
             host_transport: transport,
-            host_statuses: Default::default(),
+            connections: Default::default(),
             remote_scan: std::sync::Mutex::new(std::collections::HashSet::new()),
             forwards: Default::default(),
         }

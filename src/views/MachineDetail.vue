@@ -49,6 +49,7 @@ watch(hostId, () => {
 })
 
 function badgeState(value: HostWithStatus): string {
+  if (value.auto_connect === false) return 'idle'
   if (value.builtin) return 'ok'
   const state = value.status?.state
   if (state === 'reachable') return 'ok'
@@ -58,6 +59,7 @@ function badgeState(value: HostWithStatus): string {
 }
 
 function badgeLabel(value: HostWithStatus): string {
+  if (value.auto_connect === false) return '已停用'
   if (value.builtin) return '正常'
   const state = value.status?.state
   if (state === 'reachable') return '可达'
@@ -95,7 +97,7 @@ function dataDirLine(test: ConnectionTest): string {
 
 const testFacts = computed(() => {
   const test = testResult.value
-  if (!test || !test.ok) return []
+  if (!test?.ok || !test.system) return []
   return [
     { label: '系统', value: systemLine(test) },
     { label: '家目录', value: test.home ?? '—' },
@@ -105,13 +107,14 @@ const testFacts = computed(() => {
   ]
 })
 
-async function refreshHosts() {
+async function refreshHosts(verifiedHostId?: string) {
   try {
-    const list = await api.listHosts()
-    store.setHosts(list)
+    await store.refreshHosts(verifiedHostId)
     const value = host.value
     if (
       value &&
+      value.auto_connect !== false &&
+      !store.resourceReadsByHost[value.id] &&
       ((!store.versionsByHost[value.id] && !store.versionErrors[value.id]) ||
         (!store.homesByHost[value.id] && !store.homeErrors[value.id]))
     ) {
@@ -128,17 +131,25 @@ onMounted(() => {
 
 async function testConnection() {
   if (!host.value || host.value.builtin) return
+  const id = host.value.id
   testing.value = true
   testError.value = ''
   try {
-    testResult.value = await api.testHostConnection(host.value.id)
-    await refreshHosts()
+    testResult.value = await api.testHostConnection(id)
+    await refreshHosts(testResult.value.ok ? id : undefined)
   } catch (e) {
     testError.value = String(e)
   } finally {
     testing.value = false
   }
 }
+
+const autoConnectAction = useAction(async (id: string, enabled: boolean) => {
+  await api.setHostAutoConnect(id, enabled)
+  testResult.value = null
+  testError.value = ''
+  await store.refreshHosts()
+})
 
 const instanceCount = computed(() => {
   if (!host.value) return 0
@@ -277,6 +288,14 @@ function askDelete() {
         <button
           v-if="!host.builtin"
           class="btn btn--quiet"
+          :disabled="!!autoConnectAction.busy['*']"
+          @click="autoConnectAction.run(host.id, host.auto_connect === false)"
+        >
+          {{ host.auto_connect === false ? '启用机器' : '停用机器' }}
+        </button>
+        <button
+          v-if="!host.builtin && host.auto_connect !== false"
+          class="btn btn--quiet"
           :disabled="testing"
           @click="testConnection"
         >
@@ -373,7 +392,11 @@ function askDelete() {
       </div>
 
       <div
-        v-else-if="!host.builtin && host.status?.state === 'unreachable'"
+        v-else-if="
+          !host.builtin &&
+          host.auto_connect !== false &&
+          host.status?.state === 'unreachable'
+        "
         class="notice notice--warn conn-result"
       >
         <div class="notice-body">
@@ -390,7 +413,10 @@ function askDelete() {
       </div>
     </section>
 
-    <EnvironmentPanel :host-id="hostId" />
+    <EnvironmentPanel
+      v-if="!store.hostUnavailable(host.id)"
+      :host-id="hostId"
+    />
 
     <section class="section">
       <div class="section-head">
@@ -398,15 +424,27 @@ function askDelete() {
         <span class="section-hint">点击进入对应的页面查看。</span>
       </div>
       <div class="surface resource-grid">
-        <button class="resource-card" @click="goInstances">
+        <button
+          class="resource-card"
+          :disabled="host.auto_connect === false"
+          @click="goInstances"
+        >
           <span class="resource-num tnum">{{ instanceCount }}</span>
           <span class="resource-label">实例</span>
         </button>
-        <button class="resource-card" @click="goInstall">
+        <button
+          class="resource-card"
+          :disabled="host.auto_connect === false"
+          @click="goInstall"
+        >
           <span class="resource-num tnum">{{ versionCount }}</span>
           <span class="resource-label">版本</span>
         </button>
-        <button class="resource-card" @click="goData">
+        <button
+          class="resource-card"
+          :disabled="host.auto_connect === false"
+          @click="goData"
+        >
           <span class="resource-num tnum">{{ homeCount }}</span>
           <span class="resource-label">数据目录</span>
         </button>

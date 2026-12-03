@@ -3406,7 +3406,7 @@ config:\n    host: '0.0.0.0'\n    port: 3080\n    compression: gzip\n\
             lifecycle: Default::default(),
             tasks: tokio::sync::Mutex::new(Default::default()),
             host_transport: transport,
-            host_statuses: Default::default(),
+            connections: Default::default(),
             remote_scan: std::sync::Mutex::new(std::collections::HashSet::new()),
             forwards: Default::default(),
         }
@@ -4344,7 +4344,7 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
             lifecycle: Default::default(),
             tasks: Default::default(),
             host_transport: transport,
-            host_statuses: Default::default(),
+            connections: Default::default(),
             remote_scan: Default::default(),
             forwards: Default::default(),
         };

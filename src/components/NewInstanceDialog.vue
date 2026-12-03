@@ -30,7 +30,13 @@ const homeId = ref<string | undefined>(undefined)
 const name = ref('')
 
 const loadingHost = ref<string | null>(null)
-const loading = computed(() => loadingHost.value === hostId.value)
+const connectionError = computed(() => store.hostUnavailable(hostId.value))
+const loading = computed(
+  () =>
+    !connectionError.value &&
+    (loadingHost.value === hostId.value ||
+      !!store.resourceReadsByHost[hostId.value]),
+)
 let resourceRequest = 0
 
 async function loadHost() {
@@ -47,7 +53,9 @@ const versions = computed(() => store.versionsByHost[hostId.value] ?? [])
 const homes = computed(() => store.homesByHost[hostId.value] ?? [])
 const hostError = computed(
   () =>
-    store.versionErrors[hostId.value] || store.homeErrors[hostId.value] || '',
+    store.versionErrors[hostId.value] ||
+    store.homeErrors[hostId.value] ||
+    connectionError.value,
 )
 const noVersions = computed(() => versions.value.length === 0)
 const noHomes = computed(() => homes.value.length === 0)
@@ -74,6 +82,7 @@ function chooseHost(id: string) {
 function loadIfNeeded() {
   if (
     !hostError.value &&
+    !loading.value &&
     (!store.versionsByHost[hostId.value] || !store.homesByHost[hostId.value])
   ) {
     void loadHost()
@@ -156,14 +165,14 @@ function goData() {
     title="新建实例"
     @update:visible="(v) => emit('update:visible', v)"
   >
-    <div v-if="store.hosts.length > 1" class="field">
+    <div v-if="store.enabledHosts.length > 1" class="field">
       <label class="field-label">机器</label>
       <a-select
         :model-value="hostId"
         style="width: 100%"
         @change="(value) => chooseHost(String(value))"
       >
-        <a-option v-for="h in store.hosts" :key="h.id" :value="h.id">
+        <a-option v-for="h in store.enabledHosts" :key="h.id" :value="h.id">
           {{ h.display_name }}
         </a-option>
       </a-select>

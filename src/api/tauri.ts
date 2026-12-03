@@ -26,6 +26,13 @@ export async function subscribeTauriInstanceStatus(
   return listen<InstanceStatus>('instance://status', (e) => cb(e.payload))
 }
 
+export async function subscribeTauriHostStatus(
+  cb: () => void,
+): Promise<() => void> {
+  const { listen } = await import('@tauri-apps/api/event')
+  return listen('host://status', () => cb())
+}
+
 export async function subscribeTauriTaskProgress(
   cb: Listener<TaskProgress>,
 ): Promise<() => void> {
