@@ -2110,17 +2110,29 @@ printf '<<<DSH-JSON>>>{"occupied":true,"pid":%s,"command":"%s","args":"%s"}<<<DS
   "$dsh_pid" "$dsh_name" "$dsh_args"
 "#;
 
+const PID_GONE: &str = r#"dsh_pid_gone() {
+  [ "$dsh_pid" -gt 0 ] && [ -r "$dsh_proc/$$/stat" ] && [ ! -d "$dsh_proc/$dsh_pid" ] || return 1
+  dsh_probe=$(LC_ALL=C kill -0 "$dsh_pid" 2>&1) && return 1
+  case "$dsh_probe" in
+    *'No such process'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}"#;
+
 const STOP_RUN: &str = r#"set -u
 dsh_pid=%%PID%%
+dsh_proc=/proc
 dsh_started=%%STARTED%%
 dsh_wait=%%WAIT%%
+
+%%PID_GONE%%
 
 dsh_alive() {
   kill -0 -- "-$dsh_pid" 2>/dev/null || kill -0 "$dsh_pid" 2>/dev/null
 }
 
 dsh_now() {
-  dsh_stat=$(cat "/proc/$dsh_pid/stat" 2>/dev/null || true)
+  dsh_stat=$(cat "$dsh_proc/$dsh_pid/stat" 2>/dev/null || true)
   dsh_rest=${dsh_stat##*') '}
   dsh_value=$(printf '%s' "$dsh_rest" | awk '{print $20}' 2>/dev/null || true)
   case "$dsh_value" in
@@ -2135,8 +2147,7 @@ dsh_answer() {
 
 dsh_current=$(dsh_now)
 if [ "$dsh_current" = null ]; then
-  # The pid has no /proc entry: either it is gone, or this user cannot read it.
-  if dsh_alive; then dsh_answer unreadable; else dsh_answer gone; fi
+  if dsh_pid_gone; then dsh_answer gone; else dsh_answer unreadable; fi
   exit 0
 fi
 if [ "$dsh_started" = null ]; then dsh_answer unprepared; exit 0; fi
@@ -2217,6 +2228,7 @@ pub fn stop_run_script(pid: i32, started_at: Option<u64>, wait_secs: u64) -> Str
     fill(
         STOP_RUN,
         &[
+            ("%%PID_GONE%%", PID_GONE.to_string()),
             ("%%PID%%", pid.to_string()),
             (
                 "%%STARTED%%",
@@ -2346,17 +2358,13 @@ pub async fn stdout_tail(
 const START_TIME: &str = r#"set -u
 dsh_pid=%%PID%%
 dsh_proc=%%PROC_ROOT%%
+%%PID_GONE%%
 dsh_stat=$(cat "$dsh_proc/$dsh_pid/stat" 2>/dev/null || true)
 dsh_rest=${dsh_stat##*') '}
 dsh_started=$(printf '%s' "$dsh_rest" | awk '{print $20}' 2>/dev/null || true)
 case "$dsh_started" in
   ''|*[!0-9]*)
-    dsh_gone=false
-    if [ "$dsh_pid" -gt 0 ] && [ -r "$dsh_proc/$$/stat" ] && [ ! -d "$dsh_proc/$dsh_pid" ]; then
-      dsh_probe=$(LC_ALL=C kill -0 "$dsh_pid" 2>&1) || case "$dsh_probe" in
-        *'No such process'*) dsh_gone=true ;;
-      esac
-    fi
+    if dsh_pid_gone; then dsh_gone=true; else dsh_gone=false; fi
     printf '<<<DSH-JSON>>>{"started_at":null,"gone":%s}<<<DSH-END>>>' "$dsh_gone"
     ;;
   *) printf '<<<DSH-JSON>>>{"started_at":%s}<<<DSH-END>>>' "$dsh_started" ;;
@@ -2772,6 +2780,7 @@ fn start_time_script_in(pid: i32, proc_root: &str) -> String {
     fill(
         START_TIME,
         &[
+            ("%%PID_GONE%%", PID_GONE.to_string()),
             ("%%PID%%", pid.to_string()),
             ("%%PROC_ROOT%%", quote(proc_root)),
         ],
@@ -5299,6 +5308,40 @@ const wait = setInterval(() => {
     fn stopping_something_already_gone_is_not_an_error() {
         let out = local_shell(&stop_group_script(999_999));
         decode_ack(&out).expect("本来就不在了也算停好了");
+    }
+
+    #[test]
+    fn stop_distinguishes_a_missing_leader_from_an_unreadable_one() {
+        let dir = scratch("dsh-stop-leader");
+        let script = stop_run_script(4242, Some(117384720), 0).replace(
+            "dsh_proc=/proc",
+            &format!("dsh_proc={}", quote(dir.to_str().unwrap())),
+        );
+        for (probe, expected) in [
+            ("No such process", "gone"),
+            ("Operation not permitted", "unreadable"),
+        ] {
+            let fixture = format!(
+                r#"
+mkdir -p -- {proc}/"$$"
+touch -- {proc}/"$$"/stat
+kill() {{
+  case "$*" in
+    '-0 -- -4242') return 0 ;;
+    '-0 4242') printf '%s\n' {probe} >&2; return 1 ;;
+    *) touch -- {proc}/unexpected-signal; return 1 ;;
+  esac
+}}
+{script}
+"#,
+                proc = quote(dir.to_str().unwrap()),
+                probe = quote(probe),
+            );
+            let answer: serde_json::Value = parse_marked(&local_shell(&fixture)).unwrap();
+            assert_eq!(answer["outcome"], expected);
+        }
+        assert!(!dir.join("unexpected-signal").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

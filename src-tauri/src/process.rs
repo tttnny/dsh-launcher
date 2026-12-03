@@ -7434,16 +7434,15 @@ require('node:net').createServer().listen(Number(process.argv[1]), process.argv[
     }
 
     #[tokio::test]
-    async fn remote_stop_checks_the_original_target_for_replacements() {
-        let stop = || FakeAnswer::stdout(marked(r#"{"outcome":"stopped","started_at":117384720}"#));
+    async fn remote_stop_checks_the_original_target_after_the_recorded_process_is_gone() {
         let no_record = || FakeAnswer::failed(2, "无运行记录");
         let fake = FakeTransport::new()
             .answering(no_record())
-            .answering(stop())
+            .answering(FakeAnswer::stdout(marked(r#"{"outcome":"gone"}"#)))
             .answering(occupied_answer_with_args(4343, "node", npm_dsh_args()))
             .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384721}"#)))
             .answering(no_record())
-            .answering(stop())
+            .answering(FakeAnswer::stdout(marked(r#"{"outcome":"stopped"}"#)))
             .answering(FakeAnswer::stdout(marked(
                 r#"{"occupied":false,"pid":null,"command":"","args":""}"#,
             )))
@@ -7473,6 +7472,12 @@ require('node:net').createServer().listen(Number(process.argv[1]), process.argv[
             .unwrap();
         assert_ne!(host.ssh_target, original.target);
         assert_eq!(fake.run_targets(), vec![original.target; 8]);
+        assert!(matches!(
+            &fake.calls()[5],
+            FakeCall::Run(script)
+                if script.contains("dsh_pid=4343") && script.contains("dsh_started=117384721")
+        ));
+        assert!(!state.running.lock().await.contains_key(&inst.id));
     }
 
     #[tokio::test]
