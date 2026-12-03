@@ -3093,14 +3093,21 @@ pub(crate) async fn settle_remote_instance<R: tauri::Runtime>(
     else {
         return InstanceState::Stopped;
     };
-    if let Some(existing) = running_snapshot(state, &inst.id).await {
-        drop(observe);
-        if let Some(run) = existing.remote {
-            if run.remote_url.is_none() {
-                repair_remote_address_and_emit(app, state, &inst.id, &existing.profile, &run).await;
+    {
+        let running = state.running.lock().await;
+        if let Some(entry) = running.get(&inst.id) {
+            if let Some(run) = entry.remote.as_ref().filter(|run| run.remote_url.is_none()) {
+                let run = run.clone();
+                let profile = entry.profile.clone();
+                drop(running);
+                drop(observe);
+                repair_remote_address_and_emit(app, state, &inst.id, &profile, &run).await;
+                return InstanceState::Running;
             }
+            let status = running_instance_status(state, &inst.id, entry);
+            emit_status(app, &status);
+            return status.state;
         }
-        return InstanceState::Running;
     }
 
     let observation = state.lifecycle.observe(&inst.id);
@@ -3271,7 +3278,18 @@ pub(crate) async fn scan_remote_host<R: tauri::Runtime>(app: &AppHandle<R>, id: 
         )
     };
     for inst in &instances {
-        if state.running.lock().await.contains_key(&inst.id) {
+        if state
+            .running
+            .lock()
+            .await
+            .get(&inst.id)
+            .is_some_and(|entry| {
+                entry
+                    .remote
+                    .as_ref()
+                    .is_none_or(|run| run.remote_url.is_none())
+            })
+        {
             continue;
         }
         if settle_remote_instance(app, &state, inst, &host).await == InstanceState::Unreachable {
@@ -4169,6 +4187,32 @@ fn profile_hint(inst: &DshInstance) -> Option<String> {
         .or_else(|| inst.default_profile.clone())
 }
 
+fn running_instance_status(state: &AppState, id: &str, entry: &RunningInstance) -> InstanceStatus {
+    let host_unreachable = entry
+        .remote
+        .as_ref()
+        .is_some_and(|run| state.host_unreachable_reason(&run.host_id).is_some());
+    let instance_state = if host_unreachable {
+        InstanceState::Unreachable
+    } else if entry.remote.is_none() && entry.fixed_port.is_some() && entry.url.is_none() {
+        InstanceState::Starting
+    } else {
+        InstanceState::Running
+    };
+    InstanceStatus {
+        id: id.to_string(),
+        state: instance_state,
+        url: if host_unreachable {
+            None
+        } else {
+            entry.url.clone()
+        },
+        remote_url: entry.remote.as_ref().and_then(|run| run.remote_url.clone()),
+        profile: Some(entry.profile.clone()),
+        exit_code: None,
+    }
+}
+
 pub async fn list_statuses(state: &AppState) -> Vec<InstanceStatus> {
     let (instances, pending) = {
         let cfg = state.config.lock().unwrap();
@@ -4179,33 +4223,7 @@ pub async fn list_statuses(state: &AppState) -> Vec<InstanceStatus> {
     let mut out: Vec<InstanceStatus> = running
         .iter()
         .filter(|(id, _)| instances.iter().any(|inst| &inst.id == *id))
-        .map(|(id, entry)| {
-            let lost = entry
-                .remote
-                .as_ref()
-                .and_then(|run| state.host_unreachable_reason(&run.host_id));
-            InstanceStatus {
-                id: id.clone(),
-                state: if lost.is_some() {
-                    InstanceState::Unreachable
-                } else if entry.remote.is_none()
-                    && entry.fixed_port.is_some()
-                    && entry.url.is_none()
-                {
-                    InstanceState::Starting
-                } else {
-                    InstanceState::Running
-                },
-                url: if lost.is_some() {
-                    None
-                } else {
-                    entry.url.clone()
-                },
-                remote_url: entry.remote.as_ref().and_then(|run| run.remote_url.clone()),
-                profile: Some(entry.profile.clone()),
-                exit_code: None,
-            }
-        })
+        .map(|(id, entry)| running_instance_status(state, id, entry))
         .collect();
     for inst in instances {
         if inst.host_id == crate::config::LOCAL_HOST_ID
@@ -7988,6 +8006,49 @@ require('node:net').createServer().listen(Number(process.argv[1]), process.argv[
         let statuses = list_statuses(&state).await;
         assert_eq!(statuses[0].state, InstanceState::Running, "{statuses:?}");
         assert_eq!(statuses[0].url.as_deref(), Some(READY_URL));
+    }
+
+    #[tokio::test]
+    async fn a_ready_remote_instance_republishes_its_status_after_reconnection() {
+        use tauri::Listener;
+
+        let fake = FakeTransport::new();
+        let (state, inst, host) = remote_case(&fake, "host-server", Some(3080));
+        let mut entry = running_entry(&inst.home_id, "web", Some(READY_URL));
+        entry.remote = Some(RemoteRun {
+            remote_url: Some(READY_URL.into()),
+            ..remote_run()
+        });
+        state.running.lock().await.insert(inst.id.clone(), entry);
+        state.set_host_status(&host.id, HostStatus::unreachable("SSH timed out"));
+        assert_eq!(
+            list_statuses(&state).await[0].state,
+            InstanceState::Unreachable
+        );
+
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        app.listen(STATUS_EVENT, move |event| {
+            let status: InstanceStatus = serde_json::from_str(event.payload()).unwrap();
+            send.send(status).unwrap();
+        });
+
+        state.set_host_status(&host.id, HostStatus::reachable());
+        scan_remote_host(app.handle(), &host.id).await;
+        let after_scan = events.try_recv();
+        settle_remote_instance(app.handle(), &state, &inst, &host).await;
+        let after_retry = events.try_recv();
+
+        for (path, event) in [("自动恢复", after_scan), ("手动重试", after_retry)] {
+            let status = event.expect(path);
+            assert_eq!(status.id, inst.id);
+            assert_eq!(status.state, InstanceState::Running);
+            assert_eq!(status.url.as_deref(), Some(READY_URL));
+            assert_eq!(status.remote_url.as_deref(), Some(READY_URL));
+        }
+        assert!(fake.calls().is_empty());
     }
 
     #[tokio::test]
