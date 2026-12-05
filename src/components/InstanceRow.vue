@@ -178,6 +178,9 @@ function confirmDelete() {
 
     <div class="row-actions" @click.stop>
       <template v-if="running">
+        <button class="btn btn--quiet" :disabled="busy" @click="onRestart">
+          重启
+        </button>
         <button class="btn btn--run" :disabled="busy" @click="onOpen">
           打开
         </button>
@@ -211,10 +214,6 @@ function confirmDelete() {
           <a-doption v-if="running || starting" @click="onStop">
             <DlIcon name="stop" :size="13" />
             停止
-          </a-doption>
-          <a-doption v-if="running" @click="onRestart">
-            <DlIcon name="restart" :size="13" />
-            重启
           </a-doption>
           <a-doption @click="terminalAction.run()">
             <DlIcon name="terminal" :size="13" />
