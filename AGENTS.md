@@ -1,13 +1,3 @@
-## Agent skills
+# dsh-launcher
 
-### Issue tracker
-
-Issues live in this repo's GitHub Issues, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Five canonical triage roles mapped to this repo's Chinese label strings. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+交付代码改动前，在本地运行 `pnpm verify`。

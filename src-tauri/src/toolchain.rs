@@ -155,7 +155,7 @@ async fn resolve_pnpm_from(
 pub(crate) fn pnpm_missing_error() -> String {
     format!(
         "未找到可用的 pnpm（需要 {MIN_PNPM_MAJOR} 或更高版本）。\n\
-         请在终端执行以下命令后，回到「设置 → 环境」点重新检测：\n\n  {PNPM_INSTALL_HINT}"
+         请在终端执行以下命令后，回到「机器 → 运行环境」点重新检测：\n\n  {PNPM_INSTALL_HINT}"
     )
 }
 

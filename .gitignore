@@ -31,4 +31,4 @@ Thumbs.db
 worktrees/
 
 # Scratch space for intermediate results
-tmp/
+/tmp/

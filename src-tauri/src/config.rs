@@ -96,10 +96,10 @@ impl Host {
         let dir = self
             .data_dir
             .clone()
-            .ok_or_else(|| format!("主机「{}」还没有远端数据目录", self.display_name))?;
+            .ok_or_else(|| format!("主机「{}」还没有远端启动器数据目录", self.display_name))?;
         if !dir.is_absolute() {
             return Err(format!(
-                "主机「{}」的远端数据目录还没在那台机器上确定（现在记的是 {}）：在设置里对它点一次「测试连接」，或填一个绝对路径",
+                "主机「{}」的远端启动器数据目录还没在那台机器上确定（现在记的是 {}）：在「机器」页对它点一次「测试连接」，或填一个绝对路径",
                 self.display_name,
                 dir.display()
             ));
@@ -1384,5 +1384,36 @@ mod tests {
         );
 
         assert!(!adopt_legacy_toolchain(&document, &mut cfg));
+    }
+
+    #[test]
+    fn settings_patch_never_contains_toolchain_fields() {
+        let patch: SettingsPatch = serde_json::from_str(
+            r#"{"theme":"dark","toolchain_overrides":{"node":"/evil/node"},"toolchain":{"node":{"path":"/evil","version":"v1"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(patch.theme.as_deref(), Some("dark"));
+        assert!(patch.minimize_to_tray.is_none());
+        let debug = format!("{patch:?}");
+        assert!(!debug.contains("toolchain"));
+    }
+
+    #[test]
+    fn load_config_fails_without_backup_when_config_path_is_unreadable() {
+        let dir = crate::test_scratch_path("unreadable-config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        std::fs::create_dir_all(&config_path).unwrap();
+
+        let err = load_config(&config_path).unwrap_err();
+        assert!(!err.is_empty());
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert!(backups.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

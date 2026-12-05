@@ -588,4 +588,53 @@ mod tests {
         assert_eq!(argv[2], "web");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn instance_argv_never_passes_host() {
+        let argv = instance_argv(
+            Path::new("/opt/node"),
+            Path::new("/srv/dsh/versions/0.1.0/node_modules/@deepseek-ai/dsh/lib/bin.js"),
+            "web",
+            Some(4000),
+            true,
+        );
+        assert!(!argv.iter().any(|arg| arg == "--host"));
+        assert!(argv.iter().any(|arg| arg == "--port"));
+        assert!(argv.iter().any(|arg| arg == "--no-open"));
+    }
+
+    #[test]
+    fn ensure_terminal_dsh_wrapper_creates_executable_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!("dsh-launch-wrap-{}", uuid::Uuid::new_v4()));
+        let bin = version_bin(&dir);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "console.log('dsh')\n").unwrap();
+
+        let bin_dir = ensure_terminal_dsh_wrapper(&dir).unwrap();
+        let wrapper = bin_dir.join("dsh");
+        let first = std::fs::read_to_string(&wrapper).unwrap();
+        assert!(first.starts_with("#!/bin/sh\nexec node "));
+
+        let custom = "#!/bin/sh\nexec custom \"$@\"\n";
+        std::fs::write(&wrapper, custom).unwrap();
+        ensure_terminal_dsh_wrapper(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&wrapper).unwrap(), custom);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn terminal_env_pairs_reserves_dsh_home_and_path() {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("DSH_HOME".to_string(), "/evil/home".to_string());
+        overrides.insert("PATH".to_string(), "/evil/bin".to_string());
+        overrides.insert("FOO".to_string(), "bar".to_string());
+
+        let pairs = terminal_env_pairs(Path::new("/real/home"), "main", &overrides);
+        assert!(pairs.contains(&("DSH_HOME".to_string(), "/real/home".to_string())));
+        assert!(pairs.contains(&("DSH_LAUNCHER_INSTANCE".to_string(), "main".to_string())));
+        assert!(pairs.contains(&("FOO".to_string(), "bar".to_string())));
+        assert!(!pairs.iter().any(|(k, _)| k == "PATH"));
+        assert_eq!(pairs.iter().filter(|(k, _)| k == "DSH_HOME").count(), 1);
+    }
 }

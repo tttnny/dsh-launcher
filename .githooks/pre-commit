@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+
+tree=$(git write-tree)
+base=$(git rev-parse --verify -q HEAD || git hash-object -t tree -w /dev/null)
+if git diff --quiet --no-renames --diff-filter=AMT "$base" "$tree"; then
+  exit 0
+fi
+
+mkdir -p tmp
+scratch=$(mktemp -d "$repo/tmp/pre-commit.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+
+git diff --name-only -z --no-renames --diff-filter=AMT "$base" "$tree" > "$scratch/paths"
+mkdir "$scratch/snapshot"
+git archive --format=tar "$tree" | tar -xf - -C "$scratch/snapshot"
+mkdir "$scratch/snapshot/.git"
+
+cd "$scratch/snapshot"
+node "$repo/scripts/check-staged.mjs" "$scratch/paths" "$repo/node_modules/prettier/bin/prettier.cjs"

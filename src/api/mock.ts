@@ -483,7 +483,7 @@ function mockRefusal(
   const reasons: Record<string, string> = {
     'management-required': '该条目由 DSH 自身管理，不能在这里改动',
     unaddressable: '该条目由 DSH 自身管理，不能在这里改动',
-    'not-removable': '该 Bundle 随 DSH 发布，只能停用不能删除',
+    'not-removable': '该补丁层随 DSH 发布，只能停用不能移除',
     'unknown-plugin': '实例里找不到这个插件',
   }
   return {

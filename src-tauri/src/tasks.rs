@@ -494,7 +494,7 @@ async fn do_create_instance<R: tauri::Runtime>(
     }
 
     let path = reserved_home_path
-        .ok_or_else(|| "缺少专属 DSH_HOME 路径".to_string())?
+        .ok_or_else(|| "缺少专属数据目录路径".to_string())?
         .to_string_lossy();
     let path = if host.builtin {
         let path = crate::config::normalize_dir_path(&path)?;
@@ -606,7 +606,7 @@ async fn commit_installed_instance(
         let home_id = match &previous {
             Some(instance) => instance.home_id.clone(),
             None => {
-                let home = dedicated_home.ok_or_else(|| "缺少专属 DSH_HOME".to_string())?;
+                let home = dedicated_home.ok_or_else(|| "缺少专属数据目录".to_string())?;
                 if let Some(existing) = cfg
                     .homes
                     .iter()

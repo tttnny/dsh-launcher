@@ -178,6 +178,7 @@ impl ReqwestTransport {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("dsh-launcher")
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
     }
 
@@ -1047,5 +1048,42 @@ mod tests {
         assert_eq!(outcome.application, "failed");
         assert_eq!(outcome.stage, "remove");
         assert_eq!(outcome.error.as_ref().unwrap().code, "not-removable");
+    }
+
+    #[test]
+    fn reqwest_transport_mints_cookie_from_303_without_following_redirect() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let name = cookie_name(&format!("127.0.0.1:{port}"));
+            let resp = format!(
+                "HTTP/1.1 303 See Other\r\nLocation: /\r\nSet-Cookie: {name}=session-ok; HttpOnly; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let transport = ReqwestTransport::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/?token=secret");
+        let cookie = block_on(transport.mint(&url)).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cookie,
+            format!("{}=session-ok", cookie_name(&format!("127.0.0.1:{port}")))
+        );
     }
 }
