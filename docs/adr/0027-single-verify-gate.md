@@ -8,7 +8,7 @@
 
 **scripts/verify.sh 是合并前质量门禁的唯一入口，scripts/*.test.mjs 按通配符发现。**
 
-1. 本地与 CI 都只跑它：pnpm verify 调 scripts/verify.sh，发版工作流的 Verify 一步也是 pnpm verify，没有第二份清单可抄。
+1. 本地、CI 与发布构建都只跑它：pnpm verify 调 scripts/verify.sh，CI（.github/workflows/ci.yml）和本机发布脚本（scripts/build-release-dmg.sh）都直接运行 pnpm verify，没有第二份清单可抄。
 2. 测试套件用通配符发现（SUITES=(scripts/*.test.mjs)），不写死名单：新增一个测试文件不该还要有人记得往清单里补一行——那种遗漏不会报错，只会让测试不再被跑到。
 3. 任何一步失败立即以非零退出码结束，并说出是哪一步失败。--quick 只跑 clippy 与 Rust 测试，是「合并之间」的快速档，不代替完整门禁。
 
