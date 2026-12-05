@@ -644,7 +644,6 @@ async fn commit_installed_instance(
             env_overrides: Default::default(),
             default_profile: previous.as_ref().and_then(|i| i.default_profile.clone()),
             last_profile: previous.as_ref().and_then(|i| i.last_profile.clone()),
-            icon: None,
             port: previous.and_then(|i| i.port),
         };
         let id = inst.id.clone();
@@ -4983,7 +4982,6 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                 env_overrides: Default::default(),
                 default_profile: None,
                 last_profile: None,
-                icon: None,
                 port: None,
             });
         }
@@ -5084,7 +5082,6 @@ protobufjs@7.6.6 postinstall: `node scripts/postinstall` exited with exit status
                     env_overrides: [("EXAMPLE".into(), "value".into())].into(),
                     default_profile: Some(format!("{id}-default")),
                     last_profile: Some(format!("{id}-last")),
-                    icon: None,
                     port: Some(port),
                 });
             }

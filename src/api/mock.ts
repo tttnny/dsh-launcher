@@ -69,7 +69,6 @@ interface MockDb {
   settings: SavedSettings
   running: Record<string, InstanceStatus>
   path_link: Record<string, string | null>
-  iconSources?: Record<string, string>
 }
 
 function proxyStatus(
@@ -275,15 +274,6 @@ function loadDb(): MockDb {
 
 function saveDb(db: MockDb) {
   localStorage.setItem(MOCK_KEY, JSON.stringify(db))
-}
-
-const mockIconImages = [
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQiZ0GAAHYASCYQfSoAAAAAElFTkSuQmCC',
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOodJgKAAKEAU84sH/RAAAAAElFTkSuQmCC',
-]
-
-function newMockFileIcon(): string {
-  return 'local:' + uuid()
 }
 
 function dedicatedHomesOf(db: MockDb, host: Host, version: DshVersion) {
@@ -1349,11 +1339,10 @@ export async function mockCall<T>(
         fail('实例不存在')
       db.instances = db.instances.filter((i) => i.id !== id)
       delete db.running[id]
-      if (db.iconSources) delete db.iconSources[id]
       if (db.settings.last_instance_id === id)
         db.settings.last_instance_id = null
       saveDb(db)
-      return null as T
+      return undefined as T
     }
     case 'update_instance': {
       const input = args?.input as DshInstance
@@ -1387,15 +1376,10 @@ export async function mockCall<T>(
         ...input,
         port,
         host_id: existing.host_id,
-        icon:
-          homeChanged &&
-          (existing.icon === 'local' || existing.icon?.startsWith('local:'))
-            ? newMockFileIcon()
-            : existing.icon,
       }
       db.instances = db.instances.map((i) => (i.id === input.id ? updated : i))
       saveDb(db)
-      return { instance: updated, icon_cleanup_warning: null } as T
+      return updated as T
     }
     case 'list_profiles': {
       const homeId = String(args?.home_id)
@@ -1700,38 +1684,6 @@ export async function mockCall<T>(
       return null as T
     case 'acknowledge_window_action':
       return undefined as T
-    case 'list_pending_icon_cleanup':
-      return [] as T
-    case 'discard_pending_icon_cleanup':
-      return undefined as T
-    case 'set_instance_icon':
-    case 'clear_instance_icon':
-    case 'read_instance_icon': {
-      const instanceId = String(args?.instanceId)
-      const instance = db.instances.find((entry) => entry.id === instanceId)
-      if (!instance) fail('实例不存在')
-      const sources = (db.iconSources ??= {})
-      if (cmd === 'read_instance_icon') {
-        const source = sources[instanceId]
-        if (!instance.icon || !source) return null as T
-        const index = [...source].reduce(
-          (sum, char) => sum + char.charCodeAt(0),
-          0,
-        )
-        return mockIconImages[index % mockIconImages.length] as T
-      }
-      if (cmd === 'clear_instance_icon') {
-        instance.icon = null
-        delete sources[instanceId]
-      } else {
-        const source = String(args?.source ?? '').trim()
-        if (!source) fail('图标来源不能为空')
-        instance.icon = /^https?:\/\//.test(source) ? source : newMockFileIcon()
-        sources[instanceId] = source
-      }
-      saveDb(db)
-      return null as T
-    }
     case 'open_instance_terminal':
       return `DSH ${String(argOf(args, cmd, 'instanceId') ?? '')}` as T
     case 'list_instance_status': {

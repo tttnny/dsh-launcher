@@ -197,33 +197,6 @@ if (scenario === 'address' || scenario === 'remote-address') {
     return address.url
   }
 }
-if (scenario === 'avatar') {
-  fixture.iconReads = 0
-  api.readInstanceIcon = async (id) => {
-    fixture.iconReads++
-    const hold = fixture.holdNextIconRead
-    fixture.holdNextIconRead = false
-    const image = await regular.readInstanceIcon(id)
-    if (!hold) return image
-    return new Promise((resolve) => {
-      fixture.delayedIcon = image
-      fixture.finishOldIcon = () => resolve(image)
-    })
-  }
-}
-if (scenario === 'icon-cleanup') {
-  fixture.pendingIcons = []
-  api.listPendingIconCleanup = async () => fixture.pendingIcons
-  api.discardPendingIconCleanup = async (id) => {
-    fixture.pendingIcons = fixture.pendingIcons.filter((item) => item.id !== id)
-  }
-  api.deleteInstance = async (...args) => {
-    await regular.deleteInstance(...args)
-    fixture.pendingIcons = [{ id: 'cleanup-demo', host_id: 'host-local', host_name: '本机',
-      path: '/fixture/icons/i-main.png', last_error: '权限不足' }]
-    return '「本机」上的图标文件清理待重试：权限不足'
-  }
-}
 if (scenario === 'plugins' || scenario === 'plugins-starting') {
   const response = { id: 'i-responder', state: 'running', profile: 'demo', url: null, exit_code: null }
   api.listInstances = async (...args) => [
@@ -816,7 +789,7 @@ test(
           await check(hasText('读不到这台机器的已安装版本', installed))
           const reads = await evaluate('fixture.remoteVersionReads')
 
-          await evaluate("location.hash = '#/instances'")
+          await evaluate("location.hash = '#/'")
           await check('!!document.querySelector(".host-chips")')
           await evaluate(
             "fixture.holdInstallVersions = true; location.hash = '#/install'",
@@ -899,13 +872,13 @@ test(
             await evaluate(hasText('阿里云服务器', '.machine-bar')),
             false,
           )
-          await evaluate("location.hash = '#/instances'")
+          await evaluate("location.hash = '#/'")
           await check('!!document.querySelector(".instance-row")')
           assert.equal(await evaluate(hasText('服务器实例')), false)
           await evaluate("location.hash = '#/machines/host-aliyun'")
           await click('button', '启用机器')
           await check(hasText('可达', '.status-badge.is-run'))
-          await evaluate("location.hash = '#/instances'")
+          await evaluate("location.hash = '#/'")
           await check(hasText('服务器实例'))
         },
       )
@@ -1692,81 +1665,15 @@ test(
       )
 
       await runScenario(
-        '61 retain the file avatar on HOME change and refresh it on replacement',
+        'deleting an instance returns to the list',
         async () => {
-          await goto('avatar', '#/instances/i-main')
-          await settings()
-          const readInstance = `(await (await import('/api/index.ts')).api.listInstances(null, true))
-          .find(instance => instance.id === 'i-main')`
-          const avatars = `[...document.querySelectorAll('.detail-page .dl-avatar img')]`
-          const images = () => evaluate(`${avatars}.map(img => img.src)`)
-          async function allAvatars(src) {
-            await check(`${avatars}.length === 2 && ${avatars}.every(
-            img => img.src === ${JSON.stringify(src)} && img.naturalWidth > 0
-          )`)
-          }
-
-          await fill('.icon-input', '/fixture/avatar-a.png')
-          await click('.icon-field button', '应用')
-          await check(`${avatars}.length === 2 && ${avatars}.every(
-          img => img.src.startsWith('data:image/png') && img.naturalWidth > 0
-        )`)
-          const [original] = await images()
-          const before = await evaluate(readInstance)
-          await click('button.tab', '概览')
-          await check('!document.querySelector(".icon-field")')
-          await evaluate('fixture.holdNextIconRead = true')
-          await settings()
-          await check('typeof fixture.finishOldIcon === "function"')
-          assert.equal(await evaluate('fixture.delayedIcon'), original)
-          const reads = await evaluate('fixture.iconReads')
-          await chooseHome('实验室环境 — /Users/demo/dsh-homes/lab')
-          await click('.save-bar button', '保存')
-          await check(hasText('没有改动', '.save-bar'))
-          await check(`fixture.iconReads >= ${reads + 2}`)
-          await allAvatars(original)
-          const after = await evaluate(readInstance)
-          assert.equal(after.home_id, 'h-lab')
-          assert.match(after.icon, /^local:/)
-          assert.notEqual(after.icon, before.icon)
-
-          await fill('.icon-input', '/fixture/avatar-b.png')
-          await click('.icon-field button', '应用')
-          await check(`${avatars}.length === 2 && ${avatars}.every(
-          img => img.src.startsWith('data:image/png') && img.naturalWidth > 0 &&
-            img.src !== ${JSON.stringify(original)}
-        )`)
-          const [replacement] = await images()
-          await evaluate('fixture.finishOldIcon()')
-          await evaluate(
-            'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
-          )
-          assert.deepEqual(await images(), [replacement, replacement])
-          assert.notEqual((await evaluate(readInstance)).icon, after.icon)
-        },
-      )
-
-      await runScenario(
-        '35 show icon cleanup warnings after deleting an instance and allow discarding the record',
-        async () => {
-          await goto('icon-cleanup', '#/instances/i-main')
+          await goto('delete-instance', '#/instances/i-main')
           await settings()
           await click('.danger-card button', '删除实例')
           await click(`${modal} button`, '删除')
-          await check(hasText('图标文件清理待重试', '.arco-message-warning'))
-          await check(
-            hasText('/fixture/icons/i-main.png', '.icon-cleanup-notice'),
-          )
-          await check(hasText('权限不足', '.icon-cleanup-notice'))
           await check('location.hash === "#/"')
-
-          await click('.icon-cleanup-notice button', '移除记录')
-          await check(`[...document.querySelectorAll('${modal}')].some(
-            (dialog) => dialog.getBoundingClientRect().width && dialog.innerText.includes('如果文件仍在')
-          )`)
-          await click(`${modal} button`, '移除记录')
-          await check('!document.querySelector(".icon-cleanup-notice")')
-          assert.equal(await evaluate('fixture.pendingIcons.length'), 0)
+          await check(`!(await (await import('/api/index.ts')).api.listInstances(null, true))
+          .some(instance => instance.id === 'i-main')`)
         },
       )
 
@@ -1793,7 +1700,7 @@ test(
           await evaluate('delete fixture.reachableAddress')
           const remoteMenu =
             '.instance-row:has(.inst-name[title="服务器实例"]) [title="更多操作"]'
-          await evaluate(`location.hash = '#/instances'`)
+          await evaluate(`location.hash = '#/'`)
           await status(45103, false)
           await click(remoteMenu)
           await click(dropdown, '复制地址')
@@ -1896,7 +1803,7 @@ test(
 
           await showAddresses('http://192.0.2.10:3080/dsh', null)
           await expectAddress('远端位置', 'http://192.0.2.10:3080/dsh')
-          await evaluate("location.hash = '#/instances'")
+          await evaluate("location.hash = '#/'")
           await check(hasText('服务器实例', '.instance-row.is-live'))
           assert.equal(
             await evaluate(hasText('192.0.2.10:3080', '.app-shell')),

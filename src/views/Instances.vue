@@ -1,13 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Message, Modal } from '@arco-design/web-vue'
+import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
 import {
   LOCAL_HOST_ID,
   type DshInstance,
   type DshInstanceView,
-  type PendingIconCleanup,
 } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
 import { preferredProfile, useProfiles } from '@/composables/useProfiles'
@@ -52,46 +51,6 @@ watch(hosts, (list) => {
   }
 })
 const showMachineFilter = computed(() => hosts.value.length > 1)
-const pendingIcons = ref<PendingIconCleanup[]>([])
-let pendingIconTimer: ReturnType<typeof setInterval> | undefined
-let pendingIconRequest = 0
-
-async function refreshPendingIcons() {
-  const request = ++pendingIconRequest
-  const pending = await api.listPendingIconCleanup().catch(() => null)
-  if (pending && request === pendingIconRequest) pendingIcons.value = pending
-}
-
-watch(
-  () => store.instances,
-  () => void refreshPendingIcons(),
-)
-onMounted(() => {
-  void refreshPendingIcons()
-  pendingIconTimer = setInterval(refreshPendingIcons, 10_000)
-})
-onUnmounted(() => {
-  pendingIconRequest++
-  if (pendingIconTimer !== undefined) clearInterval(pendingIconTimer)
-})
-
-function discardCleanup(item: PendingIconCleanup) {
-  Modal.confirm({
-    title: '移除图标清理记录？',
-    content: `启动器会停止重试。如果文件仍在，需要到「${item.host_name}」手动删除。`,
-    okText: '移除记录',
-    cancelText: '取消',
-    onOk: async () => {
-      try {
-        await api.discardPendingIconCleanup(item.id)
-        await refreshPendingIcons()
-      } catch (error) {
-        Message.error(String(error))
-      }
-    },
-  })
-}
-
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
   return store.enabledInstances
@@ -248,26 +207,6 @@ async function onCreated(id: string) {
     </PageHeader>
 
     <div
-      v-if="pendingIcons.length > 0"
-      class="notice notice--warn icon-cleanup-notice"
-      role="status"
-    >
-      <span class="notice-title">
-        {{ pendingIcons.length }} 个图标文件待清理，启动器会自动重试
-      </span>
-      <ul>
-        <li v-for="item in pendingIcons" :key="item.id">
-          {{ store.hostById(item.host_id)?.display_name ?? item.host_name }} ·
-          {{ item.path }}
-          <span v-if="item.last_error">（{{ item.last_error }}）</span>
-          <button class="btn btn--quiet btn--sm" @click="discardCleanup(item)">
-            移除记录
-          </button>
-        </li>
-      </ul>
-    </div>
-
-    <div
       v-if="!envOk && store.enabledInstances.length > 0"
       class="notice notice--warn env-notice"
     >
@@ -382,17 +321,6 @@ async function onCreated(id: string) {
 .env-notice {
   margin-bottom: 14px;
   align-items: center;
-}
-
-.icon-cleanup-notice {
-  display: block;
-  margin-bottom: 14px;
-  overflow-wrap: anywhere;
-
-  ul {
-    margin: 4px 0 0;
-    padding-left: 20px;
-  }
 }
 
 .startup-note {

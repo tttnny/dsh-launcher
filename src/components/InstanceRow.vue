@@ -127,24 +127,21 @@ async function copyAddress() {
 }
 
 const deleteAction = useAction(async () => {
-  const warning = await api.deleteInstance(props.inst.id, props.inst.host_id)
+  await api.deleteInstance(props.inst.id, props.inst.host_id)
   await store.refreshInstances()
-  return warning
+  return true
 })
 
 function confirmDelete() {
   Modal.confirm({
     title: `删除实例「${props.inst.name}」？`,
-    content: `启动器会删除实例记录并清理自定义图标。DSH 版本和数据目录「${homeName.value}」都会保留。`,
+    content: `启动器会删除实例记录。DSH 版本和数据目录「${homeName.value}」都会保留。`,
     okText: '删除',
     cancelText: '取消',
     okButtonProps: { status: 'danger' },
     onOk: async () => {
-      const warning = await deleteAction.run()
-      if (warning === undefined) return
-      const deleted = `已删除实例「${props.inst.name}」`
-      if (warning) Message.warning(`${deleted}。${warning}`)
-      else Message.success(deleted)
+      if (!(await deleteAction.run())) return
+      Message.success(`已删除实例「${props.inst.name}」`)
       emit('changed')
     },
   })
@@ -157,12 +154,7 @@ function confirmDelete() {
     :class="{ 'is-live': running, 'is-focus': highlighted }"
     @click="onRowClick"
   >
-    <InstanceAvatar
-      :id="inst.id"
-      :home-id="inst.home_id"
-      :icon="inst.icon"
-      :size="32"
-    />
+    <InstanceAvatar :size="32" />
 
     <div class="row-main">
       <div class="row-title">

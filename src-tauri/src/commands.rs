@@ -105,18 +105,9 @@ async fn update_host_record(state: &AppState, id: &str, input: HostInput) -> Res
         updated.ssh_target = checked_target(&input.ssh_target)?;
         updated.data_dir = cleaned_path(input.data_dir);
     }
-    let old_target = old.ssh_target.trim().to_string();
     let target_repaired = updated.ssh_target != old.ssh_target
         && crate::ssh::is_multiplex_option_repair(&old.ssh_target, &updated.ssh_target);
     if updated.ssh_target != old.ssh_target {
-        if !target_repaired
-            && cfg
-                .pending_icon_cleanup
-                .iter()
-                .any(|item| item.host_id == id)
-        {
-            return Err("这台主机还有图标待清理。请等待清理完成，或在「实例」页移除清理记录后再修改 SSH 目标。".to_string());
-        }
         check_unique_target(&cfg, id, &updated.ssh_target)?;
         let has_resources = cfg.versions.iter().any(|v| v.host_id == id)
             || cfg.homes.iter().any(|h| h.host_id == id)
@@ -135,14 +126,6 @@ async fn update_host_record(state: &AppState, id: &str, input: HostInput) -> Res
     }
     check_instance_data_dir(&cfg, old, updated.data_dir.as_deref())?;
     crate::config::commit(&state.config_path, &mut cfg, |next| {
-        if target_repaired {
-            for item in &mut next.pending_icon_cleanup {
-                if item.host_id == id && item.ssh_target.as_deref() == Some(old_target.as_str()) {
-                    item.ssh_target = Some(updated.ssh_target.clone());
-                    item.last_error = None;
-                }
-            }
-        }
         next.hosts[pos] = updated.clone();
         Ok(())
     })?;
@@ -201,16 +184,6 @@ pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(),
         if cfg.hosts[pos].builtin {
             return Err("本机是内置的，不能删除".to_string());
         }
-        if cfg
-            .pending_icon_cleanup
-            .iter()
-            .any(|item| item.host_id == id)
-        {
-            return Err(
-                "这台主机还有图标待清理。请等待清理完成，或在「实例」页移除清理记录后再删除主机。"
-                    .to_string(),
-            );
-        }
         cfg.hosts.remove(pos);
         cfg.paused_host_checks.remove(id);
         let last_belongs_to_host = cfg.settings.last_instance_id.as_ref().is_some_and(|last| {
@@ -227,11 +200,8 @@ pub(crate) async fn delete_host_record(state: &AppState, id: &str) -> Result<(),
         Ok(())
     })?;
 
-    let released = crate::process::release_host_runs(state, id).await;
+    crate::process::release_host_runs(state, id).await;
     crate::tunnel::withdraw_host(state, id).await;
-    for instance_id in &released {
-        crate::icons::forget_icon(instance_id);
-    }
     crate::runtime::forget_host_env(id);
     state.forget_host_status(id);
 
@@ -1110,16 +1080,8 @@ async fn remove_version_in<R: tauri::Runtime>(
         .builtin
         .then(|| crate::pathlink::home_dir().ok())
         .flatten();
-    let pending_icons = removal.finish(state, local_home.as_deref()).await?;
+    removal.finish(state, local_home.as_deref()).await?;
     drop(_lifecycle);
-    if !pending_icons.is_empty() {
-        let _icon_files = state.lifecycle.icon_files.lock().await;
-        for icon in &pending_icons {
-            if let Some(warning) = crate::icons::cleanup_warning_locked(state, Some(icon)).await {
-                crate::log_warn!("{warning}");
-            }
-        }
-    }
     crate::tray::rebuild_tray_menu(app).await;
     Ok(())
 }
@@ -1191,11 +1153,7 @@ impl VersionRemoval {
         })
     }
 
-    async fn finish(
-        &self,
-        state: &AppState,
-        local_home: Option<&Path>,
-    ) -> Result<Vec<crate::config::PendingIconCleanup>, String> {
+    async fn finish(&self, state: &AppState, local_home: Option<&Path>) -> Result<(), String> {
         let home = self.home.as_deref().filter(|path| {
             let cfg = state.config.lock().unwrap();
             let unused = dedicated_home_users(&cfg, &self.host, &self.version.id, path)
@@ -1226,17 +1184,7 @@ impl VersionRemoval {
             remove_remote_version_dirs(state, &self.host, &paths).await
         };
         result.map_err(|e| format!("删除版本未完成，保留版本记录，可重试：{e}"))?;
-        let pending_icons = commit_config(state, |cfg| {
-            let pending_icons: Vec<_> = cfg
-                .instances
-                .iter()
-                .filter(|instance| self.instance_ids.contains(&instance.id))
-                .filter_map(|instance| crate::icons::instance_icon_path(cfg, instance))
-                .map(|path| crate::config::PendingIconCleanup::new(&self.host, path))
-                .collect();
-            for icon in &pending_icons {
-                icon.enqueue(cfg);
-            }
+        commit_config(state, |cfg| {
             cfg.instances.retain(|i| !self.instance_ids.contains(&i.id));
             if cfg
                 .settings
@@ -1252,13 +1200,9 @@ impl VersionRemoval {
                 cfg.homes
                     .retain(|h| h.host_id != self.host.id || !self.home_ids.contains(&h.id));
             }
-            Ok(pending_icons)
+            Ok(())
         })
-        .map_err(|e| format!("目录已清理，但保存版本删除结果失败，可重试：{e}"))?;
-        for id in &self.instance_ids {
-            crate::icons::forget_icon(id);
-        }
-        Ok(pending_icons)
+        .map_err(|e| format!("目录已清理，但保存版本删除结果失败，可重试：{e}"))
     }
 }
 
@@ -1394,7 +1338,6 @@ pub(crate) async fn create_instance_in(
         env_overrides: Default::default(),
         default_profile: None,
         last_profile: None,
-        icon: None,
         port: None,
     };
     commit_config(state, |cfg| {
@@ -1423,7 +1366,7 @@ pub async fn delete_instance(
     state: State<'_, AppState>,
     id: String,
     host_id: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     delete_instance_in(&app, &state, &id, host_id.as_deref()).await
 }
 
@@ -1432,8 +1375,7 @@ async fn delete_instance_in<R: tauri::Runtime>(
     state: &State<'_, AppState>,
     id: &str,
     host_id: Option<&str>,
-) -> Result<Option<String>, String> {
-    let _icon_files = state.lifecycle.icon_files.lock().await;
+) -> Result<(), String> {
     let _lifecycle = process::lock_lifecycle(state).await?;
     let host = {
         let cfg = state.config.lock().unwrap();
@@ -1450,7 +1392,7 @@ async fn delete_instance_in<R: tauri::Runtime>(
     process::stop_instance_for_removal(app, state, &host.id, id)
         .await
         .map_err(|e| format!("无法确认实例已停止，保留实例记录：{e}"))?;
-    let pending_icon = commit_config(state, |cfg| {
+    commit_config(state, |cfg| {
         let Some(pos) = cfg
             .instances
             .iter()
@@ -1458,29 +1400,15 @@ async fn delete_instance_in<R: tauri::Runtime>(
         else {
             return Err("实例不存在".to_string());
         };
-        let inst = cfg.instances.remove(pos);
+        cfg.instances.remove(pos);
         if cfg.settings.last_instance_id.as_deref() == Some(id) {
             cfg.settings.last_instance_id = None;
         }
-        let pending = crate::icons::instance_icon_path(cfg, &inst)
-            .map(|path| crate::config::PendingIconCleanup::new(&host, path));
-        if let Some(item) = &pending {
-            item.enqueue(cfg);
-        }
-        Ok(pending)
+        Ok(())
     })?;
-    crate::icons::forget_icon(id);
     drop(_lifecycle);
-    let warning = crate::icons::cleanup_warning_locked(state, pending_icon.as_ref()).await;
-    drop(_icon_files);
     crate::tray::rebuild_tray_menu(app).await;
-    Ok(warning)
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct InstanceUpdateOutcome {
-    instance: DshInstance,
-    icon_cleanup_warning: Option<String>,
+    Ok(())
 }
 
 #[tauri::command]
@@ -1488,7 +1416,7 @@ pub async fn update_instance(
     state: State<'_, AppState>,
     input: DshInstance,
     host_id: Option<String>,
-) -> Result<InstanceUpdateOutcome, String> {
+) -> Result<DshInstance, String> {
     update_instance_in(&state, input, host_id.as_deref()).await
 }
 
@@ -1496,77 +1424,29 @@ async fn update_instance_in(
     state: &AppState,
     mut updated: DshInstance,
     host_id: Option<&str>,
-) -> Result<InstanceUpdateOutcome, String> {
+) -> Result<DshInstance, String> {
     updated.name = updated.name.trim().to_string();
     if updated.name.is_empty() {
         return Err("实例名称不能为空".to_string());
     }
-    let _icon_files = state.lifecycle.icon_files.lock().await;
     let _lifecycle = process::lock_lifecycle(state).await?;
-    let (host, home_changed, old_icon) = {
+    let (host_id_for_update, home_changed) = {
         let cfg = state.config.lock().unwrap();
-        let (host, pos, new_home) = validate_instance_update(&cfg, &updated, host_id)?;
-        let before = &cfg.instances[pos];
-        let home_changed = before.home_id != updated.home_id;
-        updated.icon = before.icon.clone();
-        let old_icon = match updated.icon.as_deref() {
-            Some(marker) if home_changed && crate::icons::is_file_icon(marker) => {
-                let old_home = cfg
-                    .homes
-                    .iter()
-                    .find(|h| h.id == before.home_id && h.host_id == host.id)
-                    .ok_or_else(|| {
-                        "找不到原 DSH_HOME 中的头像，请重新选择或移除当前头像后再改绑。".to_string()
-                    })?;
-                crate::icons::local_icon_path(&old_home.path, &updated.id, marker)
-                    .map(|source| (source, new_home.path.clone()))
-            }
-            _ => None,
-        };
-        (host.clone(), home_changed, old_icon)
+        let (host, pos) = validate_instance_update(&cfg, &updated, host_id)?;
+        (
+            host.id.clone(),
+            cfg.instances[pos].home_id != updated.home_id,
+        )
     };
-    updated.host_id = host.id.clone();
+    updated.host_id = host_id_for_update;
     updated.port = updated.port.filter(|p| *p > 0);
     if home_changed {
         process::ensure_instance_rebindable(state, &updated.id).await?;
     }
-    let copied = if let Some((source, new_home)) = &old_icon {
-        let (marker, prepared) =
-            crate::icons::copy_icon_to_home(state, &host, source, new_home, &updated.id)
-                .await
-                .map_err(|e| format!("无法迁移头像，实例仍使用原 DSH_HOME：{e}"))?;
-        updated.icon = Some(marker);
-        Some(prepared)
-    } else {
-        None
-    };
-    let pending_icon =
-        old_icon.map(|(path, _)| crate::config::PendingIconCleanup::new(&host, path));
-    let result = commit_config(state, |cfg| {
-        let (_, pos, _) = validate_instance_update(cfg, &updated, host_id)?;
+    commit_config(state, |cfg| {
+        let (_, pos) = validate_instance_update(cfg, &updated, host_id)?;
         cfg.instances[pos] = updated.clone();
-        if let Some(prepared) = &copied {
-            prepared.dequeue(cfg);
-        }
-        if let Some(old) = &pending_icon {
-            old.enqueue(cfg);
-        }
-        Ok(())
-    });
-    if let Err(err) = result {
-        if let Some(prepared) = copied {
-            return Err(crate::icons::with_failed_rollback(state, &prepared, err).await);
-        }
-        return Err(err);
-    }
-    if home_changed {
-        crate::icons::forget_icon(&updated.id);
-    }
-    drop(_lifecycle);
-    Ok(InstanceUpdateOutcome {
-        instance: updated,
-        icon_cleanup_warning: crate::icons::cleanup_warning_locked(state, pending_icon.as_ref())
-            .await,
+        Ok(updated)
     })
 }
 
@@ -1574,7 +1454,7 @@ fn validate_instance_update<'a>(
     cfg: &'a Config,
     updated: &DshInstance,
     host_id: Option<&str>,
-) -> Result<(&'a Host, usize, &'a DshHome), String> {
+) -> Result<(&'a Host, usize), String> {
     let host = crate::config::resolve_host(cfg, host_id)?;
     let pos = cfg
         .instances
@@ -1595,12 +1475,14 @@ fn validate_instance_update<'a>(
     {
         return Err("该主机没有这个 DSH 版本".to_string());
     }
-    let home = cfg
+    if !cfg
         .homes
         .iter()
-        .find(|h| h.id == updated.home_id && h.host_id == host.id)
-        .ok_or_else(|| "该主机没有这个 DSH_HOME".to_string())?;
-    Ok((host, pos, home))
+        .any(|h| h.id == updated.home_id && h.host_id == host.id)
+    {
+        return Err("该主机没有这个 DSH_HOME".to_string());
+    }
+    Ok((host, pos))
 }
 
 struct HomeOn {
@@ -3336,7 +3218,6 @@ mod tests {
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }
     }
@@ -3856,244 +3737,6 @@ mod tests {
         assert!(state.config.lock().unwrap().instances[0]
             .default_profile
             .is_none());
-    }
-
-    #[test]
-    fn home_rebinding_keeps_identical_icon_bytes_and_preserves_the_old_binding_on_save_failure() {
-        let data = ScratchDir::new("icon-home-rebind");
-        let mut cfg = local_profile_config(&data);
-        cfg.instances[0].icon = Some("local".into());
-        let icon = crate::icons::local_icon_path(&cfg.homes[0].path, &cfg.instances[0].id, "local")
-            .unwrap();
-        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
-        image::RgbImage::from_pixel(2, 2, image::Rgb([0x20, 0x60, 0xa0]))
-            .save(&icon)
-            .unwrap();
-        let bytes = std::fs::read(&icon).unwrap();
-        cfg.homes.push(DshHome {
-            id: "h-new".into(),
-            name: "new".into(),
-            path: data.path().join("alternate-home"),
-            host_id: crate::config::LOCAL_HOST_ID.into(),
-        });
-        let updated = DshInstance {
-            home_id: "h-new".into(),
-            ..cfg.instances[0].clone()
-        };
-        let new_home = cfg.homes[1].path.clone();
-        let unrelated = crate::icons::local_icon_path(&new_home, &updated.id, "local").unwrap();
-        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
-        std::fs::write(&unrelated, b"existing destination file").unwrap();
-        let state = host_state(&data, cfg, crate::remote::testing::idle());
-        let avatar = block_on(crate::icons::read_instance_icon_for(&state, &updated.id)).unwrap();
-        let blocked = state.config_path.with_extension("json.tmp");
-        std::fs::create_dir(&blocked).unwrap();
-        assert!(block_on(update_instance_in(&state, updated.clone(), None)).is_err());
-        assert!(icon.is_file());
-        assert_eq!(std::fs::read(&icon).unwrap(), bytes);
-        assert_eq!(
-            std::fs::read_dir(unrelated.parent().unwrap())
-                .unwrap()
-                .count(),
-            1
-        );
-        assert_eq!(
-            std::fs::read(&unrelated).unwrap(),
-            b"existing destination file"
-        );
-        assert_eq!(state.config.lock().unwrap().instances[0].home_id, "h-lab");
-        std::fs::remove_dir(blocked).unwrap();
-        let result = block_on(update_instance_in(&state, updated, None)).unwrap();
-        assert!(result.icon_cleanup_warning.is_none());
-        let saved = result.instance;
-        let marker = saved.icon.as_deref().unwrap();
-        let new_path = crate::icons::local_icon_path(&new_home, &saved.id, marker).unwrap();
-        assert_eq!(std::fs::read(&new_path).unwrap(), bytes);
-        assert_eq!(
-            std::fs::read(&unrelated).unwrap(),
-            b"existing destination file"
-        );
-        assert!(!icon.exists());
-        let persisted = crate::config::load_config(&state.config_path).unwrap();
-        assert_eq!(persisted.instances[0].home_id, "h-new");
-        assert_eq!(persisted.instances[0].icon.as_deref(), Some(marker));
-        let reopened = host_state(&data, persisted, crate::remote::testing::idle());
-        assert_eq!(
-            block_on(crate::icons::read_instance_icon_for(&reopened, &saved.id)).unwrap(),
-            avatar
-        );
-    }
-
-    #[test]
-    fn a_remote_icon_copy_failure_preserves_the_previous_binding_and_can_be_retried() {
-        use crate::remote::testing::{FakeAnswer, FakeCall, FakeTransport};
-
-        let data = ScratchDir::new("remote-icon-home-retry");
-        let host = server_host("host-rebind-icon", None);
-        let mut cfg = remote_home_cfg(&host, "/fixture/old");
-        cfg.instances[0].id = crate::config::new_id("remote-icon");
-        cfg.instances[0].icon = Some(format!("local:{}", uuid::Uuid::new_v4().simple()));
-        cfg.versions.push(DshVersion {
-            id: "v1".into(),
-            version: "1.0".into(),
-            dir: "/fixture/versions/1.0".into(),
-            host_id: host.id.clone(),
-        });
-        let new_home = PathBuf::from("/fixture/new");
-        cfg.homes.push(DshHome {
-            id: "h-new".into(),
-            name: "New".into(),
-            path: new_home.clone(),
-            host_id: host.id.clone(),
-        });
-        let before = cfg.instances[0].clone();
-        let old_path = crate::icons::local_icon_path(
-            &cfg.homes[0].path,
-            &before.id,
-            before.icon.as_deref().unwrap(),
-        )
-        .unwrap();
-        let update = DshInstance {
-            home_id: "h-new".into(),
-            ..before.clone()
-        };
-        let bytes = b"fixture image bytes".to_vec();
-        let fake = FakeTransport::new()
-            .answering(FakeAnswer::Bytes(bytes.clone()))
-            .answering(FakeAnswer::failed(2, "running.json absent"))
-            .answering(FakeAnswer::fail(
-                crate::ssh::HostErrorKind::Unreachable,
-                "fixture disconnected during copy",
-            ))
-            .answering(remote_ack())
-            .answering(FakeAnswer::failed(2, "running.json absent"))
-            .answering(remote_ack())
-            .answering(FakeAnswer::fail(
-                crate::ssh::HostErrorKind::Unreachable,
-                "fixture cleanup disconnected",
-            ))
-            .answering(FakeAnswer::Bytes(bytes));
-        let state = host_state(&data, cfg, fake.clone());
-        crate::config::save_config(&state.config_path, &state.config.lock().unwrap()).unwrap();
-        let avatar = block_on(crate::icons::read_instance_icon_for(&state, &before.id)).unwrap();
-
-        let error =
-            block_on(update_instance_in(&state, update.clone(), Some(&host.id))).unwrap_err();
-        assert!(
-            error.contains("fixture disconnected during copy"),
-            "{error}"
-        );
-        let persisted = crate::config::load_config(&state.config_path).unwrap();
-        assert_eq!(persisted.instances[0].home_id, before.home_id);
-        assert_eq!(persisted.instances[0].icon, before.icon);
-        assert_eq!(
-            block_on(crate::icons::read_instance_icon_for(&state, &before.id)).unwrap(),
-            avatar
-        );
-        assert_eq!(fake.calls().len(), 4);
-
-        let result = block_on(update_instance_in(&state, update, Some(&host.id))).unwrap();
-        assert!(result
-            .icon_cleanup_warning
-            .as_deref()
-            .unwrap()
-            .contains("fixture cleanup disconnected"));
-        let saved = result.instance;
-        let new_path =
-            crate::icons::local_icon_path(&new_home, &saved.id, saved.icon.as_deref().unwrap())
-                .unwrap();
-        assert_ne!(saved.icon, before.icon);
-        assert_eq!(
-            block_on(crate::icons::read_instance_icon_for(&state, &saved.id)).unwrap(),
-            avatar
-        );
-        let calls = fake.calls();
-        assert!(
-            matches!(&calls[5], FakeCall::Run(script) if script.contains(&as_text(&old_path)) && script.contains(&as_text(&new_path)))
-        );
-        assert!(
-            matches!(&calls[6], FakeCall::Run(script) if script.contains("rm -f") && script.contains(&as_text(&old_path)))
-        );
-        assert!(matches!(&calls[7], FakeCall::ReadFile(path) if Path::new(path) == new_path));
-    }
-
-    #[tokio::test]
-    async fn deletion_keeps_a_failed_icon_cleanup_without_restoring_the_instance() {
-        use tauri::Manager;
-
-        let data = ScratchDir::new("delete-instance-icon-retry");
-        let mut cfg = local_profile_config(&data);
-        cfg.instances[0].icon = Some("local".into());
-        cfg.settings.last_instance_id = Some("i-lab".into());
-        let icon_path = crate::icons::instance_icon_path(&cfg, &cfg.instances[0]).unwrap();
-        std::fs::create_dir_all(&icon_path).unwrap();
-        let app = tauri::test::mock_app();
-        app.manage(host_state(&data, cfg, crate::remote::testing::idle()));
-        let state = app.state::<AppState>();
-
-        let warning = delete_instance_in(app.handle(), &state, "i-lab", None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(warning.contains("待重试"), "{warning}");
-        let saved = crate::config::load_config(&state.config_path).unwrap();
-        assert!(saved.instances.is_empty());
-        assert!(saved.settings.last_instance_id.is_none());
-        assert_eq!(saved.pending_icon_cleanup.len(), 1);
-        assert_eq!(saved.pending_icon_cleanup[0].path, icon_path);
-        assert!(saved.pending_icon_cleanup[0].last_error.is_some());
-        assert!(saved.homes[0].path.is_dir());
-        assert!(icon_path.is_dir());
-    }
-
-    #[tokio::test]
-    async fn a_host_with_icon_cleanup_pending_can_be_retired_after_discard() {
-        use tauri::Manager;
-
-        let data = ScratchDir::new("pending-icon-host-retire");
-        let host = remote_host("host-cleanup", "original-machine -S none");
-        let mut cfg = Config {
-            hosts: vec![Host::local(), host.clone()],
-            ..Default::default()
-        };
-        let item = crate::config::PendingIconCleanup::new(&host, "/fixture/icons/demo.png".into());
-        item.enqueue(&mut cfg);
-        let app = tauri::test::mock_app();
-        app.manage(host_state(&data, cfg, crate::remote::testing::idle()));
-        let state = app.state::<AppState>();
-
-        assert!(
-            update_host_record(&state, &host.id, host_input("Host", "replacement-machine"))
-                .await
-                .unwrap_err()
-                .contains("移除清理记录")
-        );
-        assert!(delete_host_record(&state, &host.id)
-            .await
-            .unwrap_err()
-            .contains("移除清理记录"));
-        update_host_record(&state, &host.id, host_input("Host", "original-machine"))
-            .await
-            .unwrap();
-        let repaired = crate::config::load_config(&state.config_path).unwrap();
-        let pending = &repaired.pending_icon_cleanup[0];
-        assert_eq!(pending.ssh_target.as_deref(), Some("original-machine"));
-        assert_eq!(pending.id, item.id);
-
-        crate::icons::discard_pending_icon_cleanup(app.state::<AppState>(), item.id)
-            .await
-            .unwrap();
-        assert_eq!(
-            update_host_record(&state, &host.id, host_input("Host", "replacement-machine"))
-                .await
-                .unwrap()
-                .ssh_target,
-            "replacement-machine"
-        );
-        delete_host_record(&state, &host.id).await.unwrap();
-        let saved = crate::config::load_config(&state.config_path).unwrap();
-        assert_eq!(saved.hosts.len(), 1);
-        assert!(saved.pending_icon_cleanup.is_empty());
     }
 
     #[test]
@@ -5133,7 +4776,6 @@ mod tests {
                     env_overrides: Default::default(),
                     default_profile: None,
                     last_profile: None,
-                    icon: None,
                     port: None,
                 },
                 crate::config::DshInstance {
@@ -5145,7 +4787,6 @@ mod tests {
                     env_overrides: Default::default(),
                     default_profile: None,
                     last_profile: None,
-                    icon: None,
                     port: None,
                 },
             ],
@@ -5197,7 +4838,6 @@ mod tests {
                 env_overrides: Default::default(),
                 default_profile: None,
                 last_profile: None,
-                icon: None,
                 port: None,
             }],
             ..Default::default()
@@ -5493,10 +5133,6 @@ mod tests {
         std::fs::create_dir_all(dedicated.join("sessions")).unwrap();
         std::fs::write(dedicated.join("sessions/fixture"), "kept").unwrap();
         cfg.homes[0].path = dedicated.clone();
-        cfg.instances[0].icon = Some("local".into());
-        let removed_icon = crate::icons::instance_icon_path(&cfg, &cfg.instances[0]).unwrap();
-        std::fs::create_dir_all(removed_icon.parent().unwrap()).unwrap();
-        std::fs::write(&removed_icon, "fixture icon").unwrap();
         cfg.versions.push(DshVersion {
             id: "v-other".into(),
             version: "2.0".into(),
@@ -5518,10 +5154,6 @@ mod tests {
         assert_eq!(cfg.versions[0].id, "v-other");
         assert_eq!(cfg.instances[0].id, "i-other");
         assert_eq!(cfg.homes[0].id, "h-lab");
-        let [pending] = cfg.pending_icon_cleanup.as_slice() else {
-            panic!("实例随版本删除时应保存待清理图标");
-        };
-        assert_eq!(pending.path, removed_icon);
         assert_eq!(
             std::fs::read_to_string(dedicated.join("sessions/fixture")).unwrap(),
             "kept"
@@ -5873,7 +5505,6 @@ mod tests {
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         });
         cfg.settings.last_instance_id = Some("i1".into());
@@ -6471,7 +6102,7 @@ mod tests {
     }
 
     #[test]
-    fn update_instance_preserves_existing_icon_and_host_id() {
+    fn update_instance_preserves_host_id() {
         let data = ScratchDir::new("preserve-icon-host");
         let version = crate::config::DshVersion {
             id: "v-1".into(),
@@ -6494,7 +6125,6 @@ mod tests {
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: Some("inst-1.png".into()),
             port: None,
         };
         let cfg = crate::config::Config {
@@ -6507,13 +6137,11 @@ mod tests {
         let state = host_state(&data, cfg, crate::remote::testing::idle());
         let mut edited = instance;
         edited.name = "beta".into();
-        edited.icon = None;
         edited.host_id = "host-lab".into();
 
-        let outcome = block_on(update_instance_in(&state, edited, None)).unwrap();
-        assert_eq!(outcome.instance.name, "beta");
-        assert_eq!(outcome.instance.icon.as_deref(), Some("inst-1.png"));
-        assert_eq!(outcome.instance.host_id, crate::config::LOCAL_HOST_ID);
+        let updated = block_on(update_instance_in(&state, edited, None)).unwrap();
+        assert_eq!(updated.name, "beta");
+        assert_eq!(updated.host_id, crate::config::LOCAL_HOST_ID);
     }
 
     #[test]
@@ -6613,7 +6241,6 @@ mod tests {
                 env_overrides: Default::default(),
                 default_profile: None,
                 last_profile: None,
-                icon: None,
                 port: None,
             }],
             ..Default::default()

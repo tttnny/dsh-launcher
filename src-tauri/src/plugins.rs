@@ -1087,7 +1087,6 @@ mod tests {
                 homes,
                 versions: Vec::new(),
                 instances,
-                pending_icon_cleanup: Vec::new(),
                 settings: Default::default(),
                 hosts,
             }),
@@ -1130,7 +1129,6 @@ mod tests {
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }
     }
@@ -1331,7 +1329,6 @@ mod tests {
                 env_overrides: Default::default(),
                 default_profile: None,
                 last_profile: None,
-                icon: None,
                 port: None,
             }],
         );
@@ -1359,7 +1356,6 @@ mod tests {
                 env_overrides: Default::default(),
                 default_profile: None,
                 last_profile: None,
-                icon: None,
                 port: None,
             }],
         );
@@ -1408,7 +1404,6 @@ mod tests {
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }]
     }
@@ -1631,7 +1626,6 @@ mod tests {
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }
     }

@@ -34,33 +34,24 @@ export function resolveMenuRoute(payload: unknown): ShortcutRoute | null {
   }
   if (typeof raw !== 'string') return null
 
-  const [path, query] = raw.trim().split('?')
-  const key = path.replace(/^\/+/, '').replace(/\/+$/, '')
-  const tab = new URLSearchParams(query ?? '').get('tab')
-  if (key === 'library') {
-    return tab === 'versions' ? 'install' : 'data'
-  }
-
+  const key = raw
+    .trim()
+    .split('?')[0]
+    .replace(/^\/+|\/+$/g, '')
   switch (key) {
     case '':
     case 'instances':
-    case 'home':
       return 'instances'
     case 'install':
-    case 'versions':
-    case 'tasks':
       return 'install'
     case 'data':
-    case 'homes':
-    case 'profiles':
       return 'data'
     case 'machines':
-    case 'hosts':
       return 'machines'
     case 'settings':
       return 'settings'
     default:
-      return key.startsWith('instance') ? 'instances' : null
+      return /^instances\/[^/]+$/.test(key) ? 'instances' : null
   }
 }
 

@@ -333,14 +333,9 @@ const saveAction = useAction(async () => {
     port,
     env_overrides: envObject(form.envRows),
   }
-  const { instance, icon_cleanup_warning } = await api.updateInstance(
-    input,
-    i.host_id,
-  )
+  const instance = await api.updateInstance(input, i.host_id)
   await store.refreshInstances()
-  if (icon_cleanup_warning)
-    Message.warning(`设置已保存。${icon_cleanup_warning}`)
-  else Message.success('设置已保存')
+  Message.success('设置已保存')
   return instance
 })
 
@@ -363,47 +358,6 @@ function addEnvRow() {
 function removeEnvRow(index: number) {
   form.envRows.splice(index, 1)
 }
-
-const iconSource = ref('')
-const applyIconAction = useAction(async () => {
-  const source = iconSource.value.trim()
-  if (!source) throw new Error('请填写图片路径或网址')
-  const warning = await api.setInstanceIcon(id.value, source)
-  await store.refreshInstances()
-  if (warning) Message.warning(`图标已更新。${warning}`)
-  else Message.success('图标已更新')
-  return true
-})
-async function applyIcon() {
-  const ok = await applyIconAction.run()
-  if (ok) iconSource.value = ''
-}
-
-async function pickIconFile() {
-  if (!api.isTauri) {
-    Message.info('浏览器预览不支持系统文件选择，请填写图片路径')
-    return
-  }
-  const { open } = await import('@tauri-apps/plugin-dialog')
-  const file = await open({
-    multiple: false,
-    filters: [
-      {
-        name: '图片',
-        extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'],
-      },
-    ],
-  })
-  if (typeof file !== 'string') return
-  iconSource.value = file
-  await applyIcon()
-}
-const clearIconAction = useAction(async () => {
-  const warning = await api.clearInstanceIcon(id.value)
-  await store.refreshInstances()
-  if (warning) Message.warning(`已恢复默认图标。${warning}`)
-  else Message.success('已恢复默认图标')
-})
 
 const report = ref<DoctorReport | null>(null)
 const diagLoading = ref(false)
@@ -468,9 +422,9 @@ watch(tab, (t) => {
 })
 
 const deleteAction = useAction(async () => {
-  const warning = await api.deleteInstance(id.value, inst.value?.host_id)
+  await api.deleteInstance(id.value, inst.value?.host_id)
   await store.refreshInstances()
-  return warning
+  return true
 })
 
 function confirmDelete() {
@@ -478,16 +432,13 @@ function confirmDelete() {
   if (!i) return
   Modal.confirm({
     title: `删除实例「${i.name}」？`,
-    content: `启动器会删除实例记录并清理自定义图标。DSH 版本和数据目录「${homeName.value}」都会保留。`,
+    content: `启动器会删除实例记录。DSH 版本和数据目录「${homeName.value}」都会保留。`,
     okText: '删除',
     cancelText: '取消',
     okButtonProps: { status: 'danger' },
     onOk: async () => {
-      const warning = await deleteAction.run()
-      if (warning === undefined) return
-      const deleted = `已删除实例「${i.name}」`
-      if (warning) Message.warning(`${deleted}。${warning}`)
-      else Message.success(deleted)
+      if (!(await deleteAction.run())) return
+      Message.success(`已删除实例「${i.name}」`)
       goBack()
     },
   })
@@ -504,12 +455,7 @@ function confirmDelete() {
             返回实例列表
           </button>
           <div class="detail-id">
-            <InstanceAvatar
-              :id="inst.id"
-              :home-id="inst.home_id"
-              :icon="inst.icon"
-              :size="46"
-            />
+            <InstanceAvatar :size="46" />
             <div class="detail-id-text">
               <div class="detail-name-row">
                 <h1 class="page-title">{{ inst.name }}</h1>
@@ -833,43 +779,6 @@ function confirmDelete() {
 
           <div class="field-row">
             <div class="field-row-info">
-              <span class="field-label">图标</span>
-              <span class="field-hint">填图片文件路径或 https 网址</span>
-            </div>
-            <div class="field-value icon-field">
-              <InstanceAvatar
-                :id="inst.id"
-                :home-id="inst.home_id"
-                :icon="inst.icon"
-                :size="30"
-              />
-              <input
-                v-model="iconSource"
-                class="input input--mono icon-input"
-                placeholder="图片路径或网址"
-              />
-              <button class="btn btn--quiet btn--sm" @click="pickIconFile">
-                选择图片
-              </button>
-              <button
-                class="btn btn--quiet btn--sm"
-                :disabled="!iconSource.trim() || applyIconAction.busy['*']"
-                @click="applyIcon"
-              >
-                应用
-              </button>
-              <button
-                class="btn btn--ghost btn--sm"
-                :disabled="clearIconAction.busy['*']"
-                @click="clearIconAction.run()"
-              >
-                恢复默认
-              </button>
-            </div>
-          </div>
-
-          <div class="field-row">
-            <div class="field-row-info">
               <span class="field-label">版本</span>
               <span class="field-hint">这台机器上已安装的 DSH 版本</span>
             </div>
@@ -1013,8 +922,7 @@ function confirmDelete() {
             <div class="danger-text">
               <span class="field-label">删除这个实例</span>
               <span class="field-hint"
-                >启动器会删除实例记录并清理自定义图标。DSH
-                版本和数据目录都会保留。</span
+                >启动器会删除实例记录。DSH 版本和数据目录都会保留。</span
               >
             </div>
             <button class="btn btn--danger-solid" @click="confirmDelete">
@@ -1203,15 +1111,6 @@ function confirmDelete() {
 
 .port-input {
   width: 140px;
-}
-
-.icon-field {
-  flex-wrap: nowrap;
-  max-width: none;
-}
-
-.icon-input {
-  width: 260px;
 }
 
 .env-row {

@@ -1,41 +1,12 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { api } from '@/api'
 import launcherDefaultIcon from '@/assets/launcher-icon.png'
 
-const props = withDefaults(
-  defineProps<{
-    id: string
-    homeId: string
-    icon?: string | null
-    size?: number
-  }>(),
-  {
-    size: 34,
-  },
-)
-
-const src = ref<string | null>(null)
-
-watch(
-  () => [props.id, props.homeId, props.icon] as const,
-  async ([id, , icon], previous, onCleanup) => {
-    let current = true
-    onCleanup(() => {
-      current = false
-    })
-    if (!icon || previous?.[0] !== id) src.value = null
-    if (!icon) return
-    const image = await api.readInstanceIcon(id).catch(() => null)
-    if (current) src.value = image
-  },
-  { immediate: true },
-)
+withDefaults(defineProps<{ size?: number }>(), { size: 34 })
 </script>
 
 <template>
   <span class="dl-avatar" :style="{ width: `${size}px`, height: `${size}px` }">
-    <img :src="src ?? launcherDefaultIcon" alt="" />
+    <img :src="launcherDefaultIcon" alt="" />
   </span>
 </template>
 

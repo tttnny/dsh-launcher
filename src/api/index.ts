@@ -12,10 +12,8 @@ import type {
   HostWithStatus,
   InstanceLocation,
   InstanceStatus,
-  InstanceUpdateOutcome,
   LauncherSettings,
   LauncherUpdateInfo,
-  PendingIconCleanup,
   PluginView,
   RemoteVersion,
   RuntimeStatus,
@@ -126,9 +124,9 @@ export const api = {
   ) =>
     call<DshInstance>('create_instance', { name, versionId, homeId, hostId }),
   deleteInstance: (id: string, hostId?: string | null) =>
-    call<string | null>('delete_instance', { id, hostId: hostId ?? null }),
+    call<void>('delete_instance', { id, hostId: hostId ?? null }),
   updateInstance: (input: DshInstance, hostId?: string | null) =>
-    call<InstanceUpdateOutcome>('update_instance', {
+    call<DshInstance>('update_instance', {
       input,
       hostId: hostId ?? null,
     }),
@@ -147,16 +145,6 @@ export const api = {
     }),
   deleteProfile: (homeId: string, name: string) =>
     call<void>('delete_profile', { home_id: homeId, name }),
-  setInstanceIcon: (instanceId: string, source: string) =>
-    call<string | null>('set_instance_icon', { instanceId, source }),
-  clearInstanceIcon: (instanceId: string) =>
-    call<string | null>('clear_instance_icon', { instanceId }),
-  readInstanceIcon: (instanceId: string) =>
-    call<string | null>('read_instance_icon', { instanceId }),
-  listPendingIconCleanup: () =>
-    call<PendingIconCleanup[]>('list_pending_icon_cleanup'),
-  discardPendingIconCleanup: (id: string) =>
-    call<void>('discard_pending_icon_cleanup', { id }),
   peekWindowAction: () =>
     call<{ id: string; action: WindowAction } | null>('peek_window_action'),
   acknowledgeWindowAction: (id: string) =>

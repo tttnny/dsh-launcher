@@ -38,20 +38,6 @@ const router = createRouter({
       name: 'settings',
       component: () => import('@/views/Settings.vue'),
     },
-
-    {
-      path: '/library',
-      redirect: (to) => (to.query.tab === 'versions' ? '/install' : '/data'),
-    },
-    { path: '/versions', redirect: '/install' },
-    { path: '/tasks', redirect: '/install' },
-    { path: '/homes', redirect: '/data' },
-    { path: '/profiles', redirect: '/data' },
-    { path: '/hosts', redirect: '/machines' },
-    { path: '/setup', redirect: '/machines/host-local' },
-    { path: '/plugins', redirect: '/' },
-    { path: '/home', redirect: '/' },
-    { path: '/instances', redirect: '/' },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

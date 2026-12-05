@@ -35,8 +35,6 @@ pub struct DshInstance {
     pub default_profile: Option<String>,
     #[serde(default)]
     pub last_profile: Option<String>,
-    #[serde(default)]
-    pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
 }
@@ -295,16 +293,6 @@ impl Default for LauncherSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct PendingIconCleanup {
-    pub id: String,
-    pub host_id: String,
-    pub host_name: String,
-    pub ssh_target: Option<String>,
-    pub path: PathBuf,
-    pub last_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub paused_host_checks: std::collections::BTreeSet<String>,
@@ -314,8 +302,6 @@ pub struct Config {
     pub versions: Vec<DshVersion>,
     #[serde(default)]
     pub instances: Vec<DshInstance>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) pending_icon_cleanup: Vec<PendingIconCleanup>,
     #[serde(default)]
     pub settings: LauncherSettings,
     #[serde(default)]
@@ -329,7 +315,6 @@ impl Default for Config {
             homes: Vec::new(),
             versions: Vec::new(),
             instances: Vec::new(),
-            pending_icon_cleanup: Vec::new(),
             settings: LauncherSettings::default(),
             hosts: vec![Host::local()],
         }
@@ -874,7 +859,7 @@ mod tests {
         );
         assert_eq!(inst.default_profile.as_deref(), Some("web"));
         assert_eq!(inst.last_profile.as_deref(), Some("demo"));
-        assert_eq!(inst.icon.as_deref(), Some("https://example.com/icon.png"));
+        assert!(serde_json::to_value(inst).unwrap().get("icon").is_none());
         assert_eq!(inst.port, Some(34567));
         assert_eq!(cfg.settings.theme, "dark");
         assert_eq!(cfg.settings.log_level, "debug");
@@ -1027,7 +1012,6 @@ mod tests {
             env_overrides: BTreeMap::new(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         });
 
@@ -1061,7 +1045,6 @@ mod tests {
             env_overrides: BTreeMap::new(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         });
 
@@ -1131,7 +1114,6 @@ mod tests {
             .find(|home| home.path == dedicated)
             .unwrap();
         assert!(cfg.instances.iter().all(|inst| inst.home_id == repaired.id));
-        assert_eq!(cfg.instances[0].icon.as_deref(), Some("local"));
         assert!(!dedicated.exists());
         let saved: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(saved

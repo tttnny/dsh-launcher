@@ -13,24 +13,24 @@ function importTs(rel) {
   )
 }
 
-test('resolveMenuRoute maps five destinations and legacy routes', async () => {
+test('resolveMenuRoute maps current destinations and rejects legacy routes', async () => {
   const { resolveMenuRoute } = await importTs('src/shortcuts.ts')
   const cases = [
     ['/', 'instances'],
     ['instances', 'instances'],
-    ['/home', 'instances'],
+    ['/home', null],
     ['/instances/abc', 'instances'],
     ['install', 'install'],
-    ['/versions', 'install'],
-    ['/tasks', 'install'],
-    ['/library?tab=versions', 'install'],
+    ['/versions', null],
+    ['/tasks', null],
+    ['/library?tab=versions', null],
     ['data', 'data'],
-    ['/homes', 'data'],
-    ['/profiles', 'data'],
-    ['/library', 'data'],
-    ['/library?tab=homes', 'data'],
+    ['/homes', null],
+    ['/profiles', null],
+    ['/library', null],
+    ['/library?tab=homes', null],
     ['machines', 'machines'],
-    ['/hosts', 'machines'],
+    ['/hosts', null],
     ['settings', 'settings'],
     [{ route: 'machines' }, 'machines'],
     [{ name: '/install' }, 'install'],

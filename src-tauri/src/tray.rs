@@ -710,7 +710,6 @@ mod tests {
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }
     }
@@ -734,7 +733,6 @@ mod tests {
             homes: Vec::new(),
             versions: Vec::new(),
             instances,
-            pending_icon_cleanup: Vec::new(),
             settings: Default::default(),
             hosts: vec![Host::local(), server_host()],
         }

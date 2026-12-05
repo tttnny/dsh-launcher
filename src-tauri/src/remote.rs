@@ -571,40 +571,6 @@ pub async fn remove_dir(
     decode_ack(&out)
 }
 
-pub async fn remove_file(
-    transport: &dyn HostTransport,
-    host: &RemoteHost,
-    path: &str,
-) -> Result<(), HostError> {
-    let script = format!(
-        "rm -f -- {} && printf '%s' '{}' ",
-        quote(path),
-        r#"<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>"#,
-    );
-    let out = transport.run(host, RemoteCall::new(script)).await?;
-    decode_ack(&out)
-}
-
-pub(crate) async fn copy_icon_file(
-    transport: &dyn HostTransport,
-    host: &RemoteHost,
-    from: &str,
-    to: &str,
-) -> Result<(), HostError> {
-    let out = transport
-        .run(host, RemoteCall::new(copy_icon_file_script(from, to)))
-        .await?;
-    decode_ack(&out)
-}
-
-fn copy_icon_file_script(from: &str, to: &str) -> String {
-    format!(
-        "dsh_from={}\ndsh_to={}\n{COPY_ICON_FILE}",
-        quote(from),
-        quote(to)
-    )
-}
-
 pub async fn npm_has_version(
     transport: &dyn HostTransport,
     host: &RemoteHost,
@@ -2042,25 +2008,6 @@ const WRITE_FILE: &str = r#"set -u
 dsh_path=%%PATH%%
 mkdir -p "$(dirname "$dsh_path")" || exit 2
 printf %s %%BASE64%% | base64 -d > "$dsh_path" || exit 3
-printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'
-"#;
-
-const COPY_ICON_FILE: &str = r#"set -u
-[ -f "$dsh_from" ] || { printf '无法读取原图标：%s\n' "$dsh_from" >&2; exit 2; }
-umask 077
-mkdir -p -- "$(dirname -- "$dsh_to")" || exit 3
-if [ -e "$dsh_to" ] || [ -L "$dsh_to" ]; then
-  printf '图标副本路径已存在：%s\n' "$dsh_to" >&2
-  exit 3
-fi
-set -C
-exec 9> "$dsh_to" || exit 3
-dsh_complete=false
-trap 'if [ "$dsh_complete" = false ]; then rm -f -- "$dsh_to"; fi' EXIT
-trap 'exit 4' HUP INT TERM
-cat < "$dsh_from" >&9 || exit 4
-exec 9>&-
-dsh_complete=true
 printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'
 "#;
 
@@ -6002,29 +5949,6 @@ kill() {{
         assert!(!info.is_user_default);
 
         std::fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn copying_an_icon_preserves_bytes_and_refuses_to_overwrite_a_file() {
-        let home = crate::test_scratch_path("remote-icon-copy");
-        std::fs::create_dir_all(&home).unwrap();
-        let original = home.join("old '%%TO%% icon.png");
-        let destination = home.join("new/icons/copy.png");
-        let bytes = b"\0\x89PNG\r\nfixture bytes";
-        std::fs::write(&original, bytes).unwrap();
-        let copy = || {
-            local_shell(&copy_icon_file_script(
-                &original.to_string_lossy(),
-                &destination.to_string_lossy(),
-            ))
-        };
-        decode_ack(&copy()).unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-        std::fs::write(&destination, b"unrelated file").unwrap();
-        assert!(decode_ack(&copy()).is_err());
-        assert_eq!(std::fs::read(&destination).unwrap(), b"unrelated file");
-        assert_eq!(std::fs::read(&original).unwrap(), bytes);
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

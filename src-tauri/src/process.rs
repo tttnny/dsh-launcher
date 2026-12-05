@@ -19,7 +19,6 @@ pub const STATUS_EVENT: &str = "instance://status";
 #[derive(Default)]
 pub(crate) struct Lifecycle {
     gate: Mutex<()>,
-    pub(crate) icon_files: Mutex<()>,
     observations: std::sync::Mutex<HashMap<String, Weak<()>>>,
     local_adoptions: std::sync::Mutex<HashMap<String, u64>>,
     shutdown_started: AtomicBool,
@@ -4583,7 +4582,7 @@ async fn forget_running_entry(state: &AppState, instance_id: &str, pid: i32) {
     }
 }
 
-pub(crate) async fn release_host_runs(state: &AppState, host_id: &str) -> Vec<String> {
+pub(crate) async fn release_host_runs(state: &AppState, host_id: &str) {
     let entries: Vec<(String, i32)> = {
         let running = state.running.lock().await;
         running
@@ -4597,10 +4596,9 @@ pub(crate) async fn release_host_runs(state: &AppState, host_id: &str) -> Vec<St
             })
             .collect()
     };
-    for (id, pid) in &entries {
-        forget_running_entry(state, id, *pid).await;
+    for (id, pid) in entries {
+        forget_running_entry(state, &id, pid).await;
     }
-    entries.into_iter().map(|(id, _)| id).collect()
 }
 
 async fn publish_local_ready<R: tauri::Runtime>(
@@ -4840,7 +4838,6 @@ mod tests {
                 homes,
                 versions: Vec::new(),
                 instances,
-                pending_icon_cleanup: Vec::new(),
                 settings: Default::default(),
                 hosts: vec![crate::config::Host::local()],
             }),
@@ -4915,7 +4912,6 @@ mod tests {
                 .collect(),
             default_profile: Some("web".into()),
             last_profile: None,
-            icon: None,
             port,
         }
     }
@@ -4935,7 +4931,6 @@ mod tests {
                 homes: vec![remote_home(&host.id)],
                 versions: vec![remote_version(&host.id)],
                 instances: vec![instance],
-                pending_icon_cleanup: Vec::new(),
                 settings: crate::config::LauncherSettings {
                     proxy_enabled: true,
                     proxy_apply_dsh: true,
@@ -8080,7 +8075,6 @@ require('node:net').createServer().listen(Number(process.argv[1]), process.argv[
             env_overrides: Default::default(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }
     }

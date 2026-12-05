@@ -85,25 +85,11 @@ export interface DshInstance {
   env_overrides: Record<string, string>
   default_profile: string | null
   last_profile: string | null
-  icon?: string | null
   port?: number | null
 }
 
 export interface DshInstanceView extends DshInstance {
   version_name: string | null
-}
-
-export interface PendingIconCleanup {
-  id: string
-  host_id: string
-  host_name: string
-  path: string
-  last_error: string | null
-}
-
-export interface InstanceUpdateOutcome {
-  instance: DshInstance
-  icon_cleanup_warning: string | null
 }
 
 export interface InstanceLocation {

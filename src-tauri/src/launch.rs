@@ -310,7 +310,6 @@ mod tests {
                 .collect(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }
     }
@@ -327,7 +326,6 @@ mod tests {
                 .collect(),
             default_profile: None,
             last_profile: None,
-            icon: None,
             port: None,
         }
     }
@@ -370,7 +368,6 @@ mod tests {
             ],
             versions: Vec::new(),
             instances: vec![local_instance(), remote_instance()],
-            pending_icon_cleanup: Vec::new(),
             hosts: vec![crate::config::Host::local(), remote_host()],
             settings: crate::config::LauncherSettings {
                 proxy_enabled: true,
