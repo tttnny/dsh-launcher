@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "code-review": {
+      "commit": "db72d72ff080a8be04f316961986ec2caa1191de",
+      "computedHash": "4daff14bfd69b34ac10eb71657e8ee5a3bbd8f498c48f3fdd6f5b473af93defe",
+      "skillPath": "skills/engineering/code-review/SKILL.md",
+      "source": "tttnny/matt-skills-lynn",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
