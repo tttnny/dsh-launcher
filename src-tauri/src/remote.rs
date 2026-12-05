@@ -1389,7 +1389,25 @@ for dsh_entry in "$dsh_dir"/*/ "$dsh_dir"/.[!.]*/ "$dsh_dir"/..?*/; do
   dsh_names="$dsh_names$dsh_sep\"$(dsh_esc "$dsh_name")\""
   dsh_sep=,
 done
-printf '<<<DSH-JSON>>>{"profiles":[%s]}<<<DSH-END>>>' "$dsh_names"
+dsh_user_default=false
+if [ "$dsh_dir" = "~/.dsh/profiles" ]; then
+  dsh_user_default=true
+elif [ -n "${HOME:-}" ]; then
+  dsh_default_profiles="${HOME%/}/.dsh/profiles"
+  if [ "$dsh_dir" = "$dsh_default_profiles" ]; then
+    dsh_user_default=true
+  elif [ -d "${HOME%/}/.dsh" ]; then
+    dsh_home_parent=$(dirname "$dsh_dir")
+    if [ -d "$dsh_home_parent" ]; then
+      dsh_real_home=$(cd "$dsh_home_parent" 2>/dev/null && pwd -P)
+      dsh_real_default=$(cd "${HOME%/}/.dsh" 2>/dev/null && pwd -P)
+      if [ -n "$dsh_real_home" ] && [ "$dsh_real_home" = "$dsh_real_default" ]; then
+        dsh_user_default=true
+      fi
+    fi
+  fi
+fi
+printf '<<<DSH-JSON>>>{"profiles":[%s],"user_default":%s}<<<DSH-END>>>' "$dsh_names" "$dsh_user_default"
 "#;
 
 const COPY_PROFILE: &str = r#"set -u
@@ -1811,15 +1829,25 @@ pub async fn user_home(
     .await
 }
 
+pub(crate) async fn list_profiles_info(
+    transport: &dyn HostTransport,
+    host: &RemoteHost,
+    profiles_dir: &str,
+) -> Result<RemoteProfiles, HostError> {
+    let out = transport
+        .run(host, RemoteCall::new(profiles_script(profiles_dir)))
+        .await?;
+    decode_profiles_info(&out)
+}
+
 pub async fn list_profiles(
     transport: &dyn HostTransport,
     host: &RemoteHost,
     profiles_dir: &str,
 ) -> Result<Vec<String>, HostError> {
-    let out = transport
-        .run(host, RemoteCall::new(profiles_script(profiles_dir)))
-        .await?;
-    decode_profiles(&out)
+    Ok(list_profiles_info(transport, host, profiles_dir)
+        .await?
+        .profiles)
 }
 
 pub async fn copy_profile(
@@ -2986,9 +3014,11 @@ struct HomePath {
     path: String,
 }
 
-#[derive(Deserialize)]
-struct ProfileNames {
-    profiles: Vec<String>,
+#[derive(Debug, Deserialize)]
+pub(crate) struct RemoteProfiles {
+    pub profiles: Vec<String>,
+    #[serde(default, rename = "user_default")]
+    pub is_user_default: bool,
 }
 
 pub fn decode_blob(out: &RemoteOutput) -> Result<Vec<u8>, HostError> {
@@ -3027,10 +3057,10 @@ pub fn decode_ack(out: &RemoteOutput) -> Result<(), HostError> {
     ))
 }
 
-pub fn decode_profiles(out: &RemoteOutput) -> Result<Vec<String>, HostError> {
-    let mut names = parse_marked::<ProfileNames>(out)?.profiles;
-    names.sort();
-    Ok(names)
+fn decode_profiles_info(out: &RemoteOutput) -> Result<RemoteProfiles, HostError> {
+    let mut parsed = parse_marked::<RemoteProfiles>(out)?;
+    parsed.profiles.sort();
+    Ok(parsed)
 }
 
 #[derive(Deserialize)]
@@ -5910,23 +5940,66 @@ kill() {{
 
         let out = local_shell(&profiles_script(&profiles.to_string_lossy()));
         assert_eq!(
-            decode_profiles(&out).unwrap(),
+            decode_profiles_info(&out).unwrap().profiles,
             vec!["demo".to_string(), "web".to_string()]
         );
 
         let empty = home.join("nothing-here");
         let out = local_shell(&profiles_script(&empty.join("profiles").to_string_lossy()));
-        assert!(decode_profiles(&out).unwrap().is_empty());
+        assert!(decode_profiles_info(&out).unwrap().profiles.is_empty());
 
         let blocked = home.join("not-a-directory");
         std::fs::write(&blocked, "").unwrap();
         let out = local_shell(&profiles_script(
             &blocked.join("profiles").to_string_lossy(),
         ));
-        assert!(decode_profiles(&out)
+        assert!(decode_profiles_info(&out)
             .unwrap_err()
             .message
             .contains("无法读取远端 Profile 目录"));
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn the_profiles_script_marks_the_users_default_dsh_directory() {
+        let home = scratch("dsh-remote-default-profiles");
+        let default_dsh = home.join(".dsh");
+        let default_profiles = default_dsh.join("profiles");
+
+        let out = local_shell_as(&profiles_script(&default_profiles.to_string_lossy()), &home);
+        let info = decode_profiles_info(&out).unwrap();
+        assert!(info.profiles.is_empty());
+        assert!(info.is_user_default);
+
+        std::fs::create_dir_all(&default_dsh).unwrap();
+        let out = local_shell_as(&profiles_script(&default_profiles.to_string_lossy()), &home);
+        let info = decode_profiles_info(&out).unwrap();
+        assert!(info.profiles.is_empty());
+        assert!(info.is_user_default);
+
+        #[cfg(unix)]
+        {
+            let alias = home.join("dsh-alias");
+            std::os::unix::fs::symlink(&default_dsh, &alias).unwrap();
+            let out = local_shell_as(
+                &profiles_script(&alias.join("profiles").to_string_lossy()),
+                &home,
+            );
+            let info = decode_profiles_info(&out).unwrap();
+            assert!(info.profiles.is_empty());
+            assert!(info.is_user_default);
+        }
+
+        let other = home.join("dsh-lab");
+        std::fs::create_dir_all(&other).unwrap();
+        let out = local_shell_as(
+            &profiles_script(&other.join("profiles").to_string_lossy()),
+            &home,
+        );
+        let info = decode_profiles_info(&out).unwrap();
+        assert!(info.profiles.is_empty());
+        assert!(!info.is_user_default);
 
         std::fs::remove_dir_all(&home).ok();
     }

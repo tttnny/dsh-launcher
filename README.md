@@ -66,14 +66,14 @@ gh release create "$tag" \
 ## 合并前检查
 
 ```bash
-pnpm verify          # 全部检查：rustfmt、clippy、Rust 测试、版本同步、注释基线、源码级测试、prettier、前端构建
+pnpm verify          # 运行完整检查
 pnpm verify:quick    # 只跑 clippy 与 Rust 测试
 pnpm format          # 用 prettier 格式化代码
 ```
 
 推送到 `main` 或更新目标为 `main` 的拉取请求时，GitHub Actions 会在 macOS 上运行同一套 `pnpm verify`。同一分支或拉取请求有更新时，CI 会取消正在检查旧提交的运行。
 
-注释基线（`scripts/comment-baseline.json`）按文件记录允许保留的注释行数，只降不升；当前基线已清零，等同于硬禁止注释：任何新增注释都会让 `pnpm verify` 失败。要放宽只能在 PR 里显式运行 `node scripts/check-comments.mjs --update --allow-increase` 并说明理由。一轮清理的做法写在 `/delete-comment` 技能（`.agents/skills/delete-comment`）里，决策记录在 `docs/adr/`。
+注释基线（`scripts/comment-baseline.json`）按文件记录允许保留的注释行数，只降不升；当前基线已清零，等同于硬禁止注释：任何新增注释都会让 `pnpm verify` 失败。要放宽只能在 PR 里显式运行 `node scripts/check-comments.mjs --update --allow-increase` 并说明理由。
 
 ## 目录结构
 
@@ -82,6 +82,4 @@ src/          Vue 前端（页面、组件、状态、接口）
 src-tauri/    Tauri 桌面端（Rust 后端与打包配置）
 shared/       前后端共享配置
 scripts/      构建、校验等辅助脚本
-docs/         架构决策记录（docs/adr/）、调研与协作文档
-GLOSSARY.md   项目术语表
 ```

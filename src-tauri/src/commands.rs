@@ -1380,7 +1380,7 @@ pub(crate) async fn create_instance_in(
         (host, version, home)
     };
 
-    if !host.builtin {
+    if !host.builtin && home.id != crate::config::user_dsh_home_id(&host) {
         crate::process::ensure_remote_web_profile_template(state, &host, &version, &home.path)
             .await?;
     }
@@ -4448,6 +4448,75 @@ mod tests {
             spawn.contains("'DSH_HOME=/home/demo/dsh-lab'"),
             "跑在用户选的那个 HOME 上才有 Profile：{spawn}"
         );
+    }
+
+    #[test]
+    fn creating_an_instance_on_the_remote_default_home_never_primes_it() {
+        use crate::remote::testing::{FakeAnswer, FakeCall, FakeTransport};
+
+        let host = server_host("host-lab", None);
+        for (home_id, path, probe) in [
+            (
+                crate::config::user_dsh_home_id(&host),
+                "/home/demo/.dsh",
+                false,
+            ),
+            ("h-lab".to_string(), "/home/demo/.dsh", true),
+            ("h-lab".to_string(), "~/.dsh", true),
+        ] {
+            let data = ScratchDir::new("remote-default-home");
+            let mut cfg = remote_home_cfg(&host, path);
+            cfg.homes[0].id = home_id.clone();
+            cfg.versions.push(crate::config::DshVersion {
+                id: "v-lab".into(),
+                version: "0.2.0-rc.2".into(),
+                dir: "/home/demo/.local/share/dsh-launcher/versions/0.2.0-rc.2".into(),
+                host_id: host.id.clone(),
+            });
+            let remote_home = data.path().canonicalize().unwrap();
+            let remote_path = if path.starts_with('~') {
+                path.to_string()
+            } else {
+                remote_home.join(".dsh").to_string_lossy().into_owned()
+            };
+            cfg.homes[0].path = remote_path.into();
+            let fake = FakeTransport::new();
+            if probe {
+                let profile_dir = cfg.homes[0].path.join("profiles");
+                let reply = std::process::Command::new("/bin/bash")
+                    .args([
+                        "-c",
+                        &crate::remote::profiles_script(&profile_dir.to_string_lossy()),
+                    ])
+                    .env("HOME", &remote_home)
+                    .current_dir(&remote_home)
+                    .output()
+                    .unwrap();
+                assert!(
+                    reply.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&reply.stderr)
+                );
+                fake.answering(FakeAnswer::stdout(String::from_utf8(reply.stdout).unwrap()));
+            }
+            let state = host_state(&data, cfg, fake.clone());
+
+            let instance = block_on(create_instance_in(
+                &state,
+                "默认目录实例",
+                "v-lab",
+                &home_id,
+                Some(&host.id),
+            ))
+            .unwrap();
+            assert_eq!(instance.home_id, home_id);
+            if probe {
+                assert!(matches!(fake.calls().as_slice(), [FakeCall::Run(_)]));
+            } else {
+                assert!(fake.calls().is_empty());
+            }
+            assert!(!remote_home.join(".dsh/profiles/__temp__").exists());
+        }
     }
 
     fn host_state(

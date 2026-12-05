@@ -1653,10 +1653,11 @@ pub(crate) async fn ensure_remote_web_profile_template(
     let data_dir = host.data_dir(&state.data_dir)?;
     let profiles = crate::profile::profiles_dir(home_path);
 
-    let listed = crate::remote::list_profiles(transport, &run_host, &profiles.to_string_lossy())
-        .await
-        .map_err(|e| format!("无法读取「{}」上的 Profile 列表：{e}", host.display_name))?;
-    if !listed.is_empty() {
+    let listed =
+        crate::remote::list_profiles_info(transport, &run_host, &profiles.to_string_lossy())
+            .await
+            .map_err(|e| format!("无法读取「{}」上的 Profile 列表：{e}", host.display_name))?;
+    if listed.is_user_default || !listed.profiles.is_empty() {
         return Ok(());
     }
 
