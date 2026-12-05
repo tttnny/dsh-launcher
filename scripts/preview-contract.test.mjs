@@ -90,51 +90,84 @@ test('browser preview follows desktop command casing rules', () => {
   )
 })
 
-test('toolchain and file-opening calls send the keys declared by Rust', () => {
-  const relevant = [
-    'get_runtime_status',
-    'set_toolchain_override',
-    'open_launcher_directory',
-    'open_launcher_log',
-    'open_instance_log',
-    'open_instance_directory',
-    'instance_remote_location',
-    'get_instance_address',
-    'peek_window_action',
-    'acknowledge_window_action',
+test('every frontend API call sends the parameter keys declared by Rust', () => {
+  const serverInjected = [
+    'State',
+    'AppHandle',
+    'tauri::AppHandle',
+    'tauri::WebviewWindow',
   ]
-  for (const name of relevant) {
-    const [, module] = registered.find((entry) => entry[2] === name)
+  for (const [, module, name] of registered) {
     const signature = rustModules
       .get(module)
       .match(
         new RegExp(
-          `(#\\[tauri::command[^\\]]*\\])\\s*pub (?:async )?fn ${name}\\(([^)]*)\\)`,
+          `(#\\[tauri::command[^\\]]*\\])\\s*pub(?:\\([^)]*\\))?\\s+(?:async\\s+)?fn\\s+${name}\\s*\\(([^)]*)\\)`,
         ),
       )
-    assert.ok(signature, `Missing Rust signature for ${name}`)
+    assert.ok(signature, `Missing Rust signature for ${module}::${name}`)
     const [, attribute, params] = signature
-    const rustKeys = [...params.matchAll(/(\w+):\s*(\w+(?:::\w+)?)/g)]
+    const rustParams = [...params.matchAll(/(\w+)\s*:\s*([^,\n]+)/g)]
       .filter(
         ([, , type]) =>
-          ![
-            'State',
-            'AppHandle',
-            'tauri::AppHandle',
-            'tauri::WebviewWindow',
-          ].includes(type),
+          !serverInjected.some((prefix) => type.trim().startsWith(prefix)),
       )
-      .map(([, key]) =>
-        attribute.includes('"snake_case"')
+      .map(([, key, type]) => ({
+        key: attribute.includes('"snake_case"')
           ? key
           : key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()),
-      )
-    for (const { args } of calls.filter((call) => call.name === name)) {
+        optional: type.trim().startsWith('Option<'),
+      }))
+    const allRustKeys = rustParams.map((param) => param.key)
+    const requiredRustKeys = rustParams
+      .filter((param) => !param.optional)
+      .map((param) => param.key)
+
+    const matchingCalls = calls.filter((call) => call.name === name)
+    assert.ok(matchingCalls.length > 0, `Missing frontend call for ${name}`)
+    for (const { args } of matchingCalls) {
       if (args) assert.ok(ts.isObjectLiteralExpression(args), name)
       const frontendKeys =
         args?.properties.map((property) => property.name.getText()) ?? []
-      assert.deepEqual(frontendKeys.sort(), rustKeys.sort(), name)
+      const unknownKeys = frontendKeys.filter(
+        (key) => !allRustKeys.includes(key),
+      )
+      const missingKeys = requiredRustKeys.filter(
+        (key) => !frontendKeys.includes(key),
+      )
+      assert.deepEqual(unknownKeys, [], `${name}: unknown keys`)
+      assert.deepEqual(missingKeys, [], `${name}: missing required keys`)
     }
+  }
+})
+
+test('launcher update commands never accept URL, hash, or path parameters from the UI', () => {
+  const updateRust = read('src-tauri/src/update.rs')
+  const expected = {
+    download_launcher_update: ['on_progress', 'version'],
+    restart_launcher_update: [],
+  }
+  const serverInjected = [
+    'State',
+    'AppHandle',
+    'tauri::AppHandle',
+    'tauri::WebviewWindow',
+  ]
+  for (const [name, allowed] of Object.entries(expected)) {
+    const signature = updateRust.match(
+      new RegExp(
+        `#\\[tauri::command[^\\]]*\\]\\s*pub(?:\\([^)]*\\))?\\s+(?:async\\s+)?fn\\s+${name}\\s*\\(([^)]*)\\)`,
+      ),
+    )
+    assert.ok(signature, `Missing Rust signature for ${name}`)
+    const keys = [...signature[1].matchAll(/(\w+)\s*:\s*([^,\n]+)/g)]
+      .filter(
+        ([, , type]) =>
+          !serverInjected.some((prefix) => type.trim().startsWith(prefix)),
+      )
+      .map(([, key]) => key)
+      .sort()
+    assert.deepEqual(keys, allowed, name)
   }
 })
 

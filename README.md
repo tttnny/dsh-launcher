@@ -16,7 +16,7 @@ DeepSeek Harness（DSH）的桌面启动器。它把多份 DSH 版本、多个�
 
 - **实例**：所有机器上的实例按机器分组显示，支持按机器筛选与搜索；启动、打开、停止、重启和进入详情都在这一页完成。
 - **安装**：按机器查看已安装与可安装的 DSH 版本，安装、删除版本，或把某个版本设为终端里的 `dsh` 命令。
-- **数据**：管理每台机器的 DSH_HOME（数据目录）与其中的 Profile（配置）。
+- **数据**：管理每台机器的 DSH_HOME（数据目录）与其中的 Profile。
 - **机器**：添加、编辑、测试和删除本机与远程主机，查看每台机器的运行环境。
 - **设置**：主题、窗口与启动、完全磁盘访问权限、日志、代理、更新和数据目录等启动器选项。
 
@@ -66,7 +66,7 @@ gh release create "$tag" \
 ## 合并前检查
 
 ```bash
-pnpm verify          # 全部检查：格式化、clippy、Rust 测试、版本同步、单元测试、注释基线、prettier、前端构建
+pnpm verify          # 全部检查：rustfmt、clippy、Rust 测试、版本同步、注释基线、源码级测试、prettier、前端构建
 pnpm verify:quick    # 只跑 clippy 与 Rust 测试
 pnpm format          # 用 prettier 格式化代码
 ```

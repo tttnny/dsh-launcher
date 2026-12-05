@@ -982,12 +982,10 @@ pub async fn fetch_github_versions() -> Result<Vec<RemoteVersion>, String> {
 
 pub(crate) const DSH_REPO: &str = "deepseek-ai/deepseek-harness";
 
-async fn fetch_github_tag_versions() -> Result<Vec<RemoteVersion>, String> {
-    let url = crate::plugins::github_api_url(&format!("/repos/{DSH_REPO}/releases?per_page=100"));
-    let doc = crate::plugins::fetch_json(&url, 8 * 1024 * 1024).await?;
+fn parse_github_releases(doc: &serde_json::Value) -> Vec<RemoteVersion> {
     let mut out = Vec::new();
     let Some(arr) = doc.as_array() else {
-        return Ok(out);
+        return out;
     };
     for rel in arr {
         if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1012,7 +1010,13 @@ async fn fetch_github_tag_versions() -> Result<Vec<RemoteVersion>, String> {
             source: Some("github".to_string()),
         });
     }
-    Ok(out)
+    out
+}
+
+async fn fetch_github_tag_versions() -> Result<Vec<RemoteVersion>, String> {
+    let url = crate::plugins::github_api_url(&format!("/repos/{DSH_REPO}/releases?per_page=100"));
+    let doc = crate::plugins::fetch_json(&url, 8 * 1024 * 1024).await?;
+    Ok(parse_github_releases(&doc))
 }
 
 pub(crate) async fn run_npm_view(
@@ -1149,7 +1153,7 @@ impl VersionRemoval {
             .ok_or_else(|| "版本不存在".to_string())?;
         let dedicated = dedicated_home_path(&data_dir, &version.version);
         if expected_home.is_some_and(|expected| Path::new(expected) != dedicated) {
-            return Err("版本的专属 DSH_HOME 路径已改变，请刷新列表后重新确认删除。".to_string());
+            return Err("版本的专属数据目录路径已改变，请刷新列表后重新确认删除。".to_string());
         }
         let home = (!keep_home
             && dedicated_home_users(cfg, &host, id, &dedicated)
@@ -1278,7 +1282,7 @@ fn check_remote_version_dirs(data_dir: &Path, paths: &[&Path]) -> Result<(), Str
         .find(|path| !crate::tasks::inside(data_dir, path))
     {
         return Err(format!(
-            "拒绝删除远端数据目录 {} 之外的路径 {}",
+            "拒绝删除远端启动器数据目录 {} 之外的路径 {}",
             data_dir.display(),
             path.display()
         ));
@@ -3098,7 +3102,7 @@ mod tests {
         assert_eq!(
             listed[0].dedicated_home,
             format!("{remote_data}/homes/0.1.0-rc.6"),
-            "专属 DSH_HOME 按那台主机的数据目录算"
+            "专属数据目录按那台主机的数据目录算"
         );
         assert!(
             fake.last_script()
@@ -5251,7 +5255,7 @@ mod tests {
 
         remove_local_version_dir(&home).unwrap();
 
-        assert!(!home.exists(), "专属 DSH_HOME 应被删除");
+        assert!(!home.exists(), "专属数据目录应被删除");
     }
 
     #[test]
@@ -5277,7 +5281,7 @@ mod tests {
         remove_local_version_dir(&target).unwrap();
 
         assert!(!target.exists());
-        assert!(sibling.exists(), "别的版本专属 DSH_HOME 不受影响");
+        assert!(sibling.exists(), "别的版本专属数据目录不受影响");
         assert!(user_dsh.join("sessions").is_dir(), "~/.dsh 不受影响");
         assert!(
             user_home.join("sessions").is_dir(),
@@ -5408,8 +5412,8 @@ mod tests {
             vec!["h-remote-same-path", "h-sibling"],
             "记录与目录一起走，别的路径与别的主机的记录都留下"
         );
-        assert!(!dedicated.exists(), "专属 DSH_HOME 目录被删除");
-        assert!(sibling.exists(), "别的版本专属 DSH_HOME 不受影响");
+        assert!(!dedicated.exists(), "专属数据目录被删除");
+        assert!(sibling.exists(), "别的版本专属数据目录不受影响");
     }
 
     #[test]
@@ -5726,7 +5730,7 @@ mod tests {
         );
         assert!(
             removed[1].contains(&dedicated.to_string_lossy().to_string()),
-            "远端专属 DSH_HOME 目录：{}",
+            "远端专属数据目录：{}",
             removed[1]
         );
         assert!(
@@ -6369,5 +6373,184 @@ mod tests {
             &run_host,
             &remote_data.join("running.json").to_string_lossy(),
         ));
+    }
+
+    #[test]
+    fn parse_github_releases_filters_drafts_prefixes_and_invalid_versions() {
+        let doc = serde_json::json!([
+            {"tag_name": "dsh-v0.2.0-alpha.1", "draft": false, "published_at": "2026-01-02T00:00:00Z"},
+            {"tag_name": "dsh-v0.2.0-alpha.2", "draft": true, "published_at": "2026-01-03T00:00:00Z"},
+            {"tag_name": "v0.2.0", "draft": false},
+            {"tag_name": "dsh-v../escape", "draft": false},
+        ]);
+        let versions = parse_github_releases(&doc);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "0.2.0-alpha.1");
+        assert_eq!(versions[0].source.as_deref(), Some("github"));
+    }
+
+    #[test]
+    fn delete_host_record_rejects_builtin_local_host() {
+        let data = ScratchDir::new("reject-local-delete");
+        let state = host_state(
+            &data,
+            crate::config::Config::default(),
+            crate::remote::testing::idle(),
+        );
+        let err = block_on(delete_host_record(&state, crate::config::LOCAL_HOST_ID)).unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn update_instance_preserves_existing_icon_and_host_id() {
+        let data = ScratchDir::new("preserve-icon-host");
+        let version = crate::config::DshVersion {
+            id: "v-1".into(),
+            version: "0.1.0".into(),
+            dir: data.path().join("versions/0.1.0"),
+            host_id: crate::config::LOCAL_HOST_ID.into(),
+        };
+        let home = crate::config::DshHome {
+            id: "h-1".into(),
+            name: "main".into(),
+            path: data.path().join("homes/0.1.0"),
+            host_id: crate::config::LOCAL_HOST_ID.into(),
+        };
+        let instance = crate::config::DshInstance {
+            id: "inst-1".into(),
+            name: "alpha".into(),
+            version_id: "v-1".into(),
+            home_id: "h-1".into(),
+            host_id: crate::config::LOCAL_HOST_ID.into(),
+            env_overrides: Default::default(),
+            default_profile: None,
+            last_profile: None,
+            icon: Some("inst-1.png".into()),
+            port: None,
+        };
+        let cfg = crate::config::Config {
+            hosts: vec![Host::local(), server_host("host-lab", None)],
+            versions: vec![version],
+            homes: vec![home],
+            instances: vec![instance.clone()],
+            ..Default::default()
+        };
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        let mut edited = instance;
+        edited.name = "beta".into();
+        edited.icon = None;
+        edited.host_id = "host-lab".into();
+
+        let outcome = block_on(update_instance_in(&state, edited, None)).unwrap();
+        assert_eq!(outcome.instance.name, "beta");
+        assert_eq!(outcome.instance.icon.as_deref(), Some("inst-1.png"));
+        assert_eq!(outcome.instance.host_id, crate::config::LOCAL_HOST_ID);
+    }
+
+    #[test]
+    fn instance_names_are_unique_per_host_and_reusable_across_hosts() {
+        let data = ScratchDir::new("per-host-instance-names");
+        let remote = server_host("host-lab", None);
+        let cfg = crate::config::Config {
+            hosts: vec![Host::local(), remote.clone()],
+            versions: vec![
+                crate::config::DshVersion {
+                    id: "v-local".into(),
+                    version: "0.1.0".into(),
+                    dir: data.path().join("versions/0.1.0"),
+                    host_id: crate::config::LOCAL_HOST_ID.into(),
+                },
+                crate::config::DshVersion {
+                    id: "v-remote".into(),
+                    version: "0.1.0".into(),
+                    dir: "/srv/versions/0.1.0".into(),
+                    host_id: remote.id.clone(),
+                },
+            ],
+            homes: vec![
+                crate::config::DshHome {
+                    id: "h-local".into(),
+                    name: "local".into(),
+                    path: data.path().join("homes/0.1.0"),
+                    host_id: crate::config::LOCAL_HOST_ID.into(),
+                },
+                crate::config::DshHome {
+                    id: "h-remote".into(),
+                    name: "remote".into(),
+                    path: "/srv/homes/0.1.0".into(),
+                    host_id: remote.id.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        let fake = crate::remote::testing::FakeTransport::new().answering(
+            crate::remote::testing::FakeAnswer::stdout(crate::remote::testing::marked(
+                r#"{"profiles":["web"]}"#,
+            )),
+        );
+        let state = host_state(&data, cfg, fake);
+
+        block_on(create_instance_in(
+            &state,
+            "shared-name",
+            "v-local",
+            "h-local",
+            Some(crate::config::LOCAL_HOST_ID),
+        ))
+        .unwrap();
+        assert!(block_on(create_instance_in(
+            &state,
+            "shared-name",
+            "v-local",
+            "h-local",
+            Some(crate::config::LOCAL_HOST_ID),
+        ))
+        .is_err());
+        let remote_inst = block_on(create_instance_in(
+            &state,
+            "shared-name",
+            "v-remote",
+            "h-remote",
+            Some(&remote.id),
+        ))
+        .unwrap();
+        assert_eq!(remote_inst.host_id, remote.id);
+    }
+
+    #[test]
+    fn inspect_instance_health_skips_remote_instances() {
+        let data = ScratchDir::new("doctor-skip-remote");
+        let remote = server_host("host-lab", None);
+        let cfg = crate::config::Config {
+            hosts: vec![Host::local(), remote.clone()],
+            versions: vec![crate::config::DshVersion {
+                id: "v-remote".into(),
+                version: "0.1.0".into(),
+                dir: data.path().join("nonexistent-version"),
+                host_id: remote.id.clone(),
+            }],
+            homes: vec![crate::config::DshHome {
+                id: "h-remote".into(),
+                name: "remote".into(),
+                path: data.path().join("nonexistent-home"),
+                host_id: remote.id.clone(),
+            }],
+            instances: vec![crate::config::DshInstance {
+                id: "inst-remote".into(),
+                name: "r1".into(),
+                version_id: "v-remote".into(),
+                home_id: "h-remote".into(),
+                host_id: remote.id,
+                env_overrides: Default::default(),
+                default_profile: None,
+                last_profile: None,
+                icon: None,
+                port: None,
+            }],
+            ..Default::default()
+        };
+        let state = host_state(&data, cfg, crate::remote::testing::idle());
+        let report = inspect_instance_health(&state, "inst-remote", "web").unwrap();
+        assert!(report.findings.is_empty());
     }
 }

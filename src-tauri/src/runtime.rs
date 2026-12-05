@@ -566,7 +566,7 @@ pub(crate) fn remote_pnpm_missing_error(
 ) -> String {
     format!(
         "「{}」上没有可用的 pnpm（需要 {} 或更高版本），所以装不了版本。\n\
-         在那台机器上装好之后，回到「设置 → 环境」选中该主机点「重新检测」即可继续：\n\n  {}",
+         在那台机器上装好之后，回到「机器 → 运行环境」选中该主机点「重新检测」即可继续：\n\n  {}",
         host.display_name,
         crate::toolchain::MIN_PNPM_MAJOR,
         ToolchainRequirements::for_remote(target, managers).pnpm_install_command
@@ -664,7 +664,7 @@ fn node_for_spawn(cfg: &crate::config::Config) -> PathBuf {
 
 pub fn node_missing_error() -> String {
     "未找到可用的 Node.js（需要 20 或更高版本）。\n\
-     请在终端安装（如 nvm install --lts）后，回到「设置 → 环境」点重新检测。"
+     请在终端安装（如 nvm install --lts）后，回到「机器 → 运行环境」点重新检测。"
         .to_string()
 }
 

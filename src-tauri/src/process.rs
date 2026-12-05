@@ -7934,7 +7934,7 @@ require('node:net').createServer().listen(Number(process.argv[1]), process.argv[
                 );
                 assert!(reason.contains("测试连接"), "理由还要说怎么办：{reason}");
             }
-            other => panic!("远端数据目录没 settle 就没法问那台机器：{other:?}"),
+            other => panic!("远端启动器数据目录没 settle 就没法问那台机器：{other:?}"),
         }
         assert!(
             fake.calls().is_empty(),

@@ -4351,7 +4351,32 @@ mod tests {
         assert_eq!(out.status, 0, "{}", out.stderr);
         assert!(bare.join("borrowed").is_dir());
 
+        let user_default = root.join(".dsh/profiles");
+        std::fs::create_dir_all(user_default.join("web")).unwrap();
+        std::fs::write(user_default.join("web/marker.txt"), "user").unwrap();
+        let out = local_shell_as(
+            &create_profile_script(
+                &user_default.to_string_lossy(),
+                "from-launcher-temp",
+                &root.join("homes").to_string_lossy(),
+                true,
+            ),
+            &root,
+        );
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert!(!user_default.join("__temp__").exists());
+        assert!(!user_default.join("from-launcher-temp/marker.txt").exists());
+        assert!(user_default
+            .join("from-launcher-temp/package.json")
+            .is_file());
+
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn port_owner_script_requests_both_comm_and_args() {
+        let script = port_owner_script(12345);
+        assert!(script.contains("comm=") && script.contains("args="));
     }
 
     #[test]
@@ -5214,6 +5239,7 @@ const wait = setInterval(() => {
         for recipe in [
             node_install_recipe(&[]),
             node_install_recipe(&["nvm".to_string()]),
+            node_install_recipe(&["fnm".to_string()]),
             node_install_recipe(&["brew".to_string()]),
             pnpm_install_recipe(),
         ] {

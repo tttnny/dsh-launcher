@@ -221,8 +221,8 @@ function removeContent(v: DshVersion): string {
     : ''
   const retained = v.dedicated_home_users ?? []
   const homeEffect = retained.length
-    ? `专属 DSH_HOME「${v.dedicated_home}」仍被实例「${retained.join('」「')}」使用，会保留该目录、会话历史和凭据。`
-    : `这个版本专属的 DSH_HOME「${v.dedicated_home}」也会一起删除，其中包含会话历史和凭据，删除后无法恢复。`
+    ? `专属数据目录「${v.dedicated_home}」仍被实例「${retained.join('」「')}」使用，会保留该目录、会话历史和凭据。`
+    : `这个版本的专属数据目录「${v.dedicated_home}」也会一起删除，其中包含会话历史和凭据，删除后无法恢复。`
   return `在「${currentHostLabel.value}」上删除版本 ${v.version}？${affected}${homeEffect}`
 }
 

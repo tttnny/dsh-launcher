@@ -365,3 +365,25 @@ pub fn run() {
             _ => {}
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_link_detection_identifies_silent_launch_urls() {
+        let args = vec![
+            "dsh-launcher".to_string(),
+            "--flag".to_string(),
+            "dsh-launcher://launch?id=inst-1".to_string(),
+        ];
+        assert_eq!(
+            deep_link_from_args(&args).as_deref(),
+            Some("dsh-launcher://launch?id=inst-1")
+        );
+        assert!(is_launch_deep_link("dsh-launcher://launch?id=inst-1"));
+        assert!(!is_launch_deep_link("dsh-launcher://open?id=inst-1"));
+        assert!(!is_launch_deep_link("https://example.com/launch"));
+        assert!(!is_launch_deep_link("not a url"));
+    }
+}

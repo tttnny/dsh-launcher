@@ -750,7 +750,7 @@ async fn write_client_via(
 pub(crate) fn refusal_reason(code: &str, diagnostic: Option<&str>) -> String {
     let base = match code {
         "management-required" | "unaddressable" => "该条目由 DSH 自身管理，不能在这里改动",
-        "not-removable" => "该 Bundle 随 DSH 发布，只能停用不能删除",
+        "not-removable" => "该补丁层随 DSH 发布，只能停用不能移除",
         "unknown-plugin" => "实例里找不到这个插件",
         "" => "实例未说明原因",
         other => other,
@@ -1425,7 +1425,7 @@ mod tests {
         );
         assert_eq!(
             refusal_reason("not-removable", None),
-            "该 Bundle 随 DSH 发布，只能停用不能删除"
+            "该补丁层随 DSH 发布，只能停用不能移除"
         );
         assert_eq!(
             refusal_reason("unknown-plugin", None),
@@ -1493,7 +1493,7 @@ mod tests {
         assert_eq!(removed.error_code.as_deref(), Some("not-removable"));
         assert_eq!(
             removed.diagnostic.as_deref(),
-            Some("该 Bundle 随 DSH 发布，只能停用不能删除")
+            Some("该补丁层随 DSH 发布，只能停用不能移除")
         );
 
         let entry = localize_refusal(ChangeOutcome::from_native(
