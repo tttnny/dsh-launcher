@@ -2726,7 +2726,9 @@ fn read_local_file_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 fn parse_pending_builds(raw: &[u8]) -> Result<Vec<String>, String> {
-    let manifest = serde_yaml::from_slice(raw).map_err(|e| e.to_string())?;
+    let manifest = serde_json::from_slice(raw)
+        .or_else(|_| serde_yaml::from_slice(raw))
+        .map_err(|e| e.to_string())?;
     let serde_yaml::Value::Mapping(mut manifest) = manifest else {
         return Err("清单必须是键值映射".to_string());
     };
@@ -3286,6 +3288,18 @@ mod tests {
   }
 }"#;
         assert!(parse_pending_builds(raw.as_bytes()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_builds_reads_json_with_a_long_hoisted_dependency_key() {
+        let dependency = format!("@scope/package@1.0.0({})", "peer@1.0.0".repeat(110));
+        let raw = serde_json::json!({
+            "hoistedDependencies": { (dependency): { "@scope/package": "private" } },
+            "layoutVersion": 5,
+            "pendingBuilds": ["koffi@3.2.1"]
+        });
+        let bytes = serde_json::to_vec_pretty(&raw).unwrap();
+        assert_eq!(parse_pending_builds(&bytes).unwrap(), ["koffi@3.2.1"]);
     }
 
     #[test]
