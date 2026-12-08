@@ -184,9 +184,7 @@ $rules: (
   '.titlebar-progress' position absolute inset (auto 8px 3px) width
     (calc(100% - 16px)) height 2px accent-color $ac pointer-events none,
   '.rail' width 216px padding (0 10px 12px) border-right $bdl color
-    var(--dl-rail-ink) background var(--dl-rail) backdrop-filter
-    (saturate(180%) blur(20px)) -webkit-backdrop-filter
-    (saturate(180%) blur(20px)),
+    var(--dl-rail-ink) background var(--dl-rail),
   '.rail-drag' height 44px,
   '.rail-brand' padding (6px 10px 22px),
   '.rail-mark,.tool-state' width 26px height 26px,
@@ -207,7 +205,7 @@ $rules: (
   '.section-head' margin-bottom 8px,
   '.section-actions' margin-left auto,
   '.surface' box-shadow (0 0 0 0.5px rgba(0, 0, 0, 0.02)),
-  '.list-row' min-height 62px padding (12px 16px),
+  '.list-row' min-height 62px padding (12px 16px) contain (layout style),
   '.btn' padding (0 13px) font (550 13px/1 $fui),
   '.btn:focus-visible,.icon-btn:focus-visible' outline
     (2px solid var(--dl-focus)) outline-offset 1px,
@@ -283,7 +281,8 @@ $rules: (
   '.is-spinning' animation (dl-spin 700ms linear infinite) transform-origin
     (50% 50%),
   '.instance-row,.bundle-row' min-height 58px,
-  '.instance-row' padding (10px 14px) transition (background 0.12s $ease),
+  '.instance-row' padding (10px 14px) transition (background 0.12s $ease)
+    contain (layout style),
   '.instance-row.is-live' background var(--dl-live-wash),
   '.instance-row.is-focus' animation (dl-flash 1.6s $ease),
   '.instance-row .row-actions' gap 4px,

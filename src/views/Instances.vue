@@ -19,6 +19,7 @@ import {
 import { I, B, C, H, E, M, N, St, PP, type MenuItem } from '@/components/ui'
 import avatar from '@/assets/launcher-icon.png'
 
+const zhColl = new Intl.Collator('zh-Hans-CN')
 const [store, router, route] = [useLauncherStore(), useRouter(), useRoute()]
 const { loadForHome, profilesError } = useProfiles()
 const { copy, copyInstanceAddress } = useCopy()
@@ -38,7 +39,9 @@ watch(
 )
 const hosts = c(() => store.enabledHosts)
 const envOk = c(
-  () => !!store.runtime?.node?.installed && !!store.runtime?.pnpm?.installed,
+  () =>
+    store.runtime === null ||
+    (!!store.runtime.node?.installed && !!store.runtime.pnpm?.installed),
 )
 const hostChips = c(() => [
   ['all', '全部机器'] as const,
@@ -68,7 +71,7 @@ const filtered = c(() => {
           i.id.toLowerCase().includes(q) ||
           !!i.version_name?.toLowerCase().includes(q)),
     )
-    .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
+    .sort((a, b) => zhColl.compare(a.name, b.name))
 })
 const groups = c(() => {
   if (hostFilter.value !== 'all')

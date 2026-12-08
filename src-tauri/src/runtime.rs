@@ -9,7 +9,7 @@ use crate::{bail, ensure, err, lossy, pstr, AppState};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Runtime, State};
 type Res<T> = Result<T, String>;
@@ -19,12 +19,15 @@ pub(crate) const RECOMMENDED_NODE_MAJOR: u64 = 20;
 pub(crate) const MIN_PNPM_MAJOR: u32 = 11;
 pub(crate) const PNPM_INSTALL_HINT: &str = "npm install -g pnpm";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const ENV_TTL: Duration = Duration::from_secs(30);
+const ENV_TTL: Duration = Duration::from_secs(300);
 const PATH_MARK: &str = "<<<DSH-PATH>>>";
 const PATH_END: &str = "<<<DSH-END>>>";
 const PATH_SCRIPT: &str = "printf '<<<DSH-PATH>>>%s<<<DSH-END>>>' \"$PATH\"";
 static SYS_CACHE: LazyLock<Mutex<HashMap<String, SysEnv>>> = LazyLock::new(Default::default);
+static SYS_PROBE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static REM_CACHE: LazyLock<Mutex<HashMap<String, (RemoteEnvironment, Instant)>>> =
+    LazyLock::new(Default::default);
+static REM_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 static INHERITED_PATH: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
@@ -297,15 +300,23 @@ async fn probe_version(exe: &Path) -> Option<String> {
     let out = run_probe(exe, &["--version"], Some("/")).await.ok()?.ok()?;
     out.status.success().then(|| lossy(&out.stdout))
 }
+fn cached_system_env() -> Option<SysEnv> {
+    SYS_CACHE
+        .lock()
+        .unwrap()
+        .get(LOCAL_HOST_ID)
+        .filter(|c| c.2.elapsed() < ENV_TTL)
+        .cloned()
+}
 async fn system_env(force: bool) -> SysEnv {
     if !force {
-        if let Some(c) = SYS_CACHE
-            .lock()
-            .unwrap()
-            .get(LOCAL_HOST_ID)
-            .filter(|c| c.2.elapsed() < ENV_TTL)
-            .cloned()
-        {
+        if let Some(c) = cached_system_env() {
+            return c;
+        }
+    }
+    let _guard = SYS_PROBE_LOCK.lock().await;
+    if !force {
+        if let Some(c) = cached_system_env() {
             return c;
         }
     }
@@ -369,6 +380,22 @@ fn check_probe<'a>(
     );
     Ok(h)
 }
+fn cached_remote_env(hid: &str) -> Option<RemoteEnvironment> {
+    REM_CACHE
+        .lock()
+        .unwrap()
+        .get(hid)
+        .filter(|(_, at)| at.elapsed() < ENV_TTL)
+        .map(|(e, _)| e.clone())
+}
+fn remote_env_lock(hid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    REM_LOCKS
+        .lock()
+        .unwrap()
+        .entry(hid.into())
+        .or_default()
+        .clone()
+}
 async fn remote_env(
     s: S<'_>,
     h: &RemoteHost,
@@ -377,13 +404,15 @@ async fn remote_env(
 ) -> Res<RemoteEnvironment> {
     if !force {
         check_probe(&s.cfg(), &h.id, Some(&h.target), ov)?;
-        if let Some(e) = REM_CACHE
-            .lock()
-            .unwrap()
-            .get(&h.id)
-            .filter(|(_, at)| at.elapsed() < ENV_TTL)
-            .map(|(e, _)| e.clone())
-        {
+        if let Some(e) = cached_remote_env(&h.id) {
+            return Ok(e);
+        }
+    }
+    let lock = remote_env_lock(&h.id);
+    let _guard = lock.lock().await;
+    if !force {
+        check_probe(&s.cfg(), &h.id, Some(&h.target), ov)?;
+        if let Some(e) = cached_remote_env(&h.id) {
             return Ok(e);
         }
     }
@@ -443,9 +472,10 @@ async fn refresh_local(s: S<'_>, force: bool) -> ToolchainBinding {
         !force && cur.node_is_fresh(ov.node.as_deref()),
         !force && cur.pnpm_is_fresh(ov.pnpm.as_deref()),
     );
-    let node = if nf {
-        cur.node
-    } else {
+    let node_fut = async {
+        if nf {
+            return cur.node;
+        }
         let mut found = None;
         for (exe, _) in tool_candidates("node", ov.node.as_deref()).await {
             if exe.is_file() {
@@ -457,9 +487,10 @@ async fn refresh_local(s: S<'_>, force: bool) -> ToolchainBinding {
         }
         found
     };
-    let pnpm = if pf {
-        cur.pnpm
-    } else {
+    let pnpm_fut = async {
+        if pf {
+            return cur.pnpm;
+        }
         let mut notes = vec![];
         match resolve_pnpm(ov.pnpm.as_deref(), &mut |m| notes.push(m)).await {
             Some((path, version)) => Some(BoundTool { path, version }),
@@ -471,6 +502,7 @@ async fn refresh_local(s: S<'_>, force: bool) -> ToolchainBinding {
             }
         }
     };
+    let (node, pnpm) = tokio::join!(node_fut, pnpm_fut);
     let b = ToolchainBinding { node, pnpm };
     crate::warn(
         write_binding(s, LOCAL_HOST_ID, None, &ov, &b),
@@ -641,11 +673,21 @@ async fn runtime_status_for(s: S<'_>, hid: Option<&str>, force: bool) -> Res<Val
             if force {
                 system_env(true).await;
             }
-            let (b, ov, env) = (
-                refresh_local(s, force).await,
-                local_tc(s).1,
-                system_env(false).await,
-            );
+            let (b, ov) = (refresh_local(s, force).await, local_tc(s).1);
+            let env = if !force {
+                match cached_system_env() {
+                    Some(e) => e,
+                    None if b.node.is_some() && b.pnpm.is_some() => {
+                        tauri::async_runtime::spawn(async {
+                            let _ = system_env(false).await;
+                        });
+                        (INHERITED_PATH.clone(), None, Instant::now())
+                    }
+                    None => system_env(false).await,
+                }
+            } else {
+                system_env(false).await
+            };
             let mk = |p, t: &Option<BoundTool>, m| match t {
                 Some(t) => tool_json(
                     Some(&t.version),

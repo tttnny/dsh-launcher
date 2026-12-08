@@ -38,7 +38,37 @@ const DEF = JSON.parse(
 ) as { s: T.LauncherSettings; st: Omit<T.InstanceStatus, 'id'> }
 const del = (k: string, ...ms: D<unknown>[]) => ms.forEach((m) => delete m[k])
 
+const CATALOG_CACHE_KEY = 'dsh-launcher.catalog.v1'
+type CatalogCache = {
+  reg?: D<T.RemoteVersion[]>
+  gh?: T.RemoteVersion[] | null
+}
+function readCatalogCache(): CatalogCache {
+  try {
+    const raw =
+      typeof localStorage !== 'undefined'
+        ? localStorage.getItem(CATALOG_CACHE_KEY)
+        : null
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? (parsed as CatalogCache) : {}
+  } catch {
+    return {}
+  }
+}
+function writeCatalogCache(
+  reg: D<T.RemoteVersion[]>,
+  gh: T.RemoteVersion[] | null,
+) {
+  try {
+    if (typeof localStorage !== 'undefined')
+      localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ reg, gh }))
+  } catch {}
+}
 export const useLauncherStore = defineStore('launcher', () => {
+  const cached = readCatalogCache()
+  const staleReg = new Set(Object.keys(cached.reg ?? {}))
+  let githubStale = !!cached.gh
   const s = reactive({
     hosts: [] as T.HostWithStatus[],
     currentHostId: LOCAL,
@@ -54,19 +84,53 @@ export const useLauncherStore = defineStore('launcher', () => {
     settings: { ...DEF.s },
     statusById: {} as D<T.InstanceStatus>,
     installingVersions: {} as D<T.TaskInfo>,
-    registryVersions: {} as D<T.RemoteVersion[]>,
+    registryVersions: { ...(cached.reg ?? {}) } as D<T.RemoteVersion[]>,
     remoteErrors: {} as D<string>,
     registryReads: {} as D<number>,
-    githubVersions: null as T.RemoteVersion[] | null,
+    githubVersions: (cached.gh ?? null) as T.RemoteVersion[] | null,
     githubLoading: false,
     runtime: null as T.RuntimeStatus | null,
+    runtimeByHost: {} as D<T.RuntimeStatus>,
     loaded: false,
     initErrors: [] as string[],
   })
+  const hostMap = c(() => new Map(s.hosts.map((h) => [h.id, h])))
+  const instanceMap = c(() => new Map(s.instances.map((i) => [i.id, i])))
+  const homeMap = c(() => {
+    const m = new Map<string, T.DshHome>()
+    for (const list of Object.values(s.homesByHost))
+      for (const h of list) m.set(h.id, h)
+    return m
+  })
+  const instancesByHostMap = c(() => {
+    const m = new Map<string, T.DshInstanceView[]>()
+    for (const i of s.instances) {
+      const k = i.host_id ?? LOCAL
+      const arr = m.get(k)
+      arr ? arr.push(i) : m.set(k, [i])
+    }
+    return m
+  })
+  const instancesByHomeMap = c(() => {
+    const m = new Map<string, T.DshInstanceView[]>()
+    for (const i of s.instances) {
+      const arr = m.get(i.home_id)
+      arr ? arr.push(i) : m.set(i.home_id, [i])
+    }
+    return m
+  })
+  const instancesByVersionMap = c(() => {
+    const m = new Map<string, T.DshInstanceView[]>()
+    for (const i of s.instances) {
+      const arr = m.get(i.version_id)
+      arr ? arr.push(i) : m.set(i.version_id, [i])
+    }
+    return m
+  })
   const hostById = (id?: string | null) =>
-    s.hosts.find((h) => h.id === id) ?? null
+    id ? (hostMap.value.get(id) ?? null) : null
   const hostUnavailable = (id: string) => unavail(hostById(id) ?? undefined)
-  const instanceById = (id: string) => s.instances.find((i) => i.id === id)
+  const instanceById = (id: string) => instanceMap.value.get(id)
   const enabledHosts = c(() => s.hosts.filter((h) => h.auto_connect !== false))
   const currentRegistrySource = c(() =>
     regSrc(hostById(s.currentHostId) ?? undefined),
@@ -77,8 +141,11 @@ export const useLauncherStore = defineStore('launcher', () => {
     s.currentHostId = en.find((h) => h.builtin)?.id ?? en[0]?.id ?? LOCAL
     return true
   }
-  const dropReg = (src: string) =>
-    del(src, s.registryReads, s.registryVersions, s.remoteErrors)
+  const dropReg = (src: string) => (
+    staleReg.delete(src),
+    del(src, s.registryReads, s.registryVersions, s.remoteErrors),
+    writeCatalogCache(s.registryVersions, s.githubVersions)
+  )
   const dropHost = (id: string) => (
     del(
       id,
@@ -154,22 +221,30 @@ export const useLauncherStore = defineStore('launcher', () => {
     const hid = hostId ?? s.currentHostId
     const src = regSrc(hostById(hid) ?? undefined)
     const [rd, rv, re] = [s.registryReads, s.registryVersions, s.remoteErrors]
-    if (!s.githubLoading && (force || !s.githubVersions)) {
+    const ghNeed = force || !s.githubVersions || githubStale
+    if (!s.githubLoading && ghNeed) {
+      githubStale = false
       s.githubLoading = true
       void api
         .fetchGithubVersions()
         .then(
-          (v) => (s.githubVersions = v),
+          (v) => (
+            (s.githubVersions = v),
+            writeCatalogCache(s.registryVersions, s.githubVersions)
+          ),
           () => {},
         )
         .finally(() => (s.githubLoading = false))
     }
+    const regStale = staleReg.has(src)
     if (
       (!force &&
-        ((src.startsWith('remote:') && hostUnavailable(hid)) || rv[src])) ||
+        ((src.startsWith('remote:') && hostUnavailable(hid)) ||
+          (rv[src] && !regStale))) ||
       rd[src]
     )
       return
+    staleReg.delete(src)
     const [req, had] = [++hostRead, !!hostById(hid)]
     const ok = () => {
       const h = hostById(hid)
@@ -178,9 +253,15 @@ export const useLauncherStore = defineStore('launcher', () => {
     rd[src] = req
     try {
       const list = await api.fetchAvailableVersions(hid)
-      if (rd[src] === req && ok()) ((rv[src] = list), delete re[src])
+      if (rd[src] === req && ok())
+        ((rv[src] = list),
+          delete re[src],
+          writeCatalogCache(s.registryVersions, s.githubVersions))
     } catch (e) {
-      if (rd[src] === req && ok()) (delete rv[src], (re[src] = String(e)))
+      if (rd[src] === req && ok())
+        (delete rv[src],
+          (re[src] = String(e)),
+          writeCatalogCache(s.registryVersions, s.githubVersions))
     } finally {
       if (rd[src] === req) {
         delete rd[src]
@@ -319,9 +400,12 @@ export const useLauncherStore = defineStore('launcher', () => {
         (v: T.InstanceStatus[]) =>
           (s.statusById = Object.fromEntries(v.map((x) => [x.id, x]))),
       ],
-      ['运行环境', api.getRuntimeStatus(), (v) => (s.runtime = v)],
       ['任务列表', refreshInstallTasks(), () => {}],
     ]
+    const rtJob = api.getRuntimeStatus().then(
+      (v) => ((s.runtime = v), (s.runtimeByHost[LOCAL] = v)),
+      (e) => s.initErrors.push(`读取运行环境失败：${e}`),
+    )
     const res = await Promise.allSettled(jobs.map((j) => j[1]))
     s.initErrors = res.flatMap((r, i) =>
       r.status === 'fulfilled'
@@ -330,6 +414,7 @@ export const useLauncherStore = defineStore('launcher', () => {
     )
     s.loaded = live = true
     pending.forEach(applySt)
+    void rtJob
     await loadHostResources(s.currentHostId)
     enabledHosts.value.forEach(
       (h) => h.id !== s.currentHostId && void loadHostResources(h.id),
@@ -384,16 +469,11 @@ export const useLauncherStore = defineStore('launcher', () => {
     hostById,
     hostUnavailable,
     instanceById,
-    homeById: (id: string) =>
-      Object.values(s.homesByHost)
-        .flat()
-        .find((h) => h.id === id),
-    instancesOfHost: (id: string) =>
-      s.instances.filter((i) => (i.host_id ?? LOCAL) === id),
-    instancesOfHome: (id: string) =>
-      s.instances.filter((i) => i.home_id === id),
+    homeById: (id: string) => homeMap.value.get(id),
+    instancesOfHost: (id: string) => instancesByHostMap.value.get(id) ?? [],
+    instancesOfHome: (id: string) => instancesByHomeMap.value.get(id) ?? [],
     instancesOfVersion: (id: string) =>
-      s.instances.filter((i) => i.version_id === id),
+      instancesByVersionMap.value.get(id) ?? [],
     statusOf: (id: string): T.InstanceStatus =>
       s.statusById[id] ?? { id, ...DEF.st },
     init: () =>
@@ -419,8 +499,12 @@ export const useLauncherStore = defineStore('launcher', () => {
     refreshHomes: (id?: string) =>
       loadHostResources(id ?? s.currentHostId, true),
     refreshInstallTasks,
-    checkRuntime: async (force = false) =>
-      (s.runtime = await api.getRuntimeStatus(force)),
+    checkRuntime: async (force = false) => {
+      const rt = await api.getRuntimeStatus(force)
+      s.runtime = rt
+      s.runtimeByHost[LOCAL] = rt
+      return rt
+    },
     refreshRemoteVersions,
   }
 })

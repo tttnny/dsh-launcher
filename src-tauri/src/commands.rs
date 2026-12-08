@@ -14,12 +14,13 @@ use crate::runtime::{env_host, forget_host_env, local_npm_command, registry_mirr
 use crate::ssh::{self, RemoteHost, SshAlias};
 use crate::{bail, ensure, err, err2, lossy, pathlink, pstr as txt, ser, warn, AppState};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 type Res<T> = Result<T, String>;
 type S<'a> = &'a AppState;
@@ -383,8 +384,17 @@ pub async fn list_homes(
 ) -> Res<Vec<DshHome>> {
     let hid = host_id.as_deref();
     if !registered_only.unwrap_or(false) {
-        if let (host, EnvHost::Remote(t)) = env_host(&state, hid)? {
-            let _ = adopt_user_dsh_home(&state, &host, &t).await;
+        let (host, tgt) = env_host(&state, hid)?;
+        if let EnvHost::Remote(t) = tgt {
+            let uid = user_dsh_home_id(&host);
+            let known = state
+                .cfg()
+                .homes
+                .iter()
+                .any(|x| x.host_id == host.id && x.id == uid);
+            if !known {
+                let _ = adopt_user_dsh_home(&state, &host, &t).await;
+            }
         }
     }
     let c = state.cfg();
@@ -660,8 +670,14 @@ pub fn versions_source(h: &Host) -> VersionsSource {
 }
 fn versions_from_npm(listings: serde_json::Value) -> Res<Vec<RemoteVersion>> {
     #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Vers {
+        List(Vec<String>),
+        Map(BTreeMap<String, serde_json::Value>),
+    }
+    #[derive(serde::Deserialize)]
     struct N {
-        versions: Vec<String>,
+        versions: Vers,
         #[serde(default)]
         time: BTreeMap<String, serde_json::Value>,
     }
@@ -671,7 +687,11 @@ fn versions_from_npm(listings: serde_json::Value) -> Res<Vec<RemoteVersion>> {
     };
     let N { versions, mut time } =
         serde_json::from_value(v).map_err(err("解析 npm 版本列表失败"))?;
-    let out = versions
+    let list: Vec<String> = match versions {
+        Vers::List(l) => l,
+        Vers::Map(m) => m.into_keys().collect(),
+    };
+    let out = list
         .into_iter()
         .map(|version| {
             let released_at = time
@@ -686,28 +706,143 @@ fn versions_from_npm(listings: serde_json::Value) -> Res<Vec<RemoteVersion>> {
         .collect();
     Ok(out)
 }
+const DEFAULT_NPM_REGISTRY: &str = "https://registry.npmjs.org";
+const NPM_CACHE_TTL: Duration = Duration::from_secs(60);
+type NpmVerCache = HashMap<String, (Vec<String>, Instant)>;
+static NPM_VER_CACHE: LazyLock<Mutex<NpmVerCache>> = LazyLock::new(Default::default);
+fn npmrc_registry_and_auth(reg: Option<&str>) -> Option<String> {
+    let raw = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|h| fs::read_to_string(h.join(".npmrc")).ok());
+    let mut cfg_reg = None;
+    let mut scoped_reg = None;
+    let mut has_auth = false;
+    if let Some(text) = raw {
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with(['#', ';']) {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let (k, v) = (k.trim(), v.trim().trim_matches(['"', '\'']));
+                if k == "@deepseek-ai:registry" && !v.is_empty() {
+                    scoped_reg = Some(v.to_string());
+                } else if k == "registry" && !v.is_empty() {
+                    cfg_reg = Some(v.to_string());
+                } else if k.contains(":_auth")
+                    || k == "_auth"
+                    || k == "_authToken"
+                    || k.ends_with(":_authToken")
+                {
+                    has_auth = true;
+                }
+            }
+        }
+    }
+    let chosen = reg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(scoped_reg)
+        .or(cfg_reg)
+        .unwrap_or_else(|| DEFAULT_NPM_REGISTRY.to_string());
+    if has_auth && chosen != DEFAULT_NPM_REGISTRY {
+        return None;
+    }
+    Some(chosen.trim_end_matches('/').to_string())
+}
+fn cache_npm_versions(reg: Option<&str>, vers: &[RemoteVersion]) {
+    let key = reg.unwrap_or("").trim().trim_end_matches('/').to_string();
+    let names = vers.iter().map(|v| v.version.clone()).collect();
+    NPM_VER_CACHE
+        .lock()
+        .unwrap()
+        .insert(key, (names, Instant::now()));
+}
+async fn fetch_npm_versions_http(reg: Option<&str>) -> Option<Vec<RemoteVersion>> {
+    let base = npmrc_registry_and_auth(reg)?;
+    let url = format!("{base}/@deepseek-ai%2Fdsh");
+    let cli = crate::native::http_client(15).ok()?;
+    let resp = cli
+        .get(&url)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/vnd.npm.install-v1+json, application/json;q=0.9",
+        )
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = crate::native::read_body(resp, 16 * 1024 * 1024, "npm 响应过大")
+        .await
+        .ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let vers = doc.get("versions")?.as_object()?;
+    let time = doc.get("time").and_then(|v| v.as_object());
+    let out: Vec<RemoteVersion> = vers
+        .keys()
+        .map(|version| RemoteVersion {
+            released_at: time
+                .and_then(|t| t.get(version))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            version: version.clone(),
+            source: None,
+        })
+        .collect();
+    Some(out)
+}
+pub(crate) async fn local_npm_has_version(s: S<'_>, ver: &str, reg: Option<&str>) -> Res<bool> {
+    let key = reg.unwrap_or("").trim().trim_end_matches('/').to_string();
+    if let Some((names, at)) = NPM_VER_CACHE.lock().unwrap().get(&key) {
+        if at.elapsed() < NPM_CACHE_TTL {
+            return Ok(names.iter().any(|p| p == ver));
+        }
+    }
+    if let Some(vs) = fetch_npm_versions_http(reg).await {
+        cache_npm_versions(reg, &vs);
+        return Ok(vs.iter().any(|v| v.version == ver));
+    }
+    let list = run_npm_view(s, &["versions"], reg).await?;
+    let names = npm_version_list(&list)?;
+    let found = names.iter().any(|p| p == ver);
+    NPM_VER_CACHE
+        .lock()
+        .unwrap()
+        .insert(key, (names, Instant::now()));
+    Ok(found)
+}
 #[tauri::command]
 pub async fn fetch_available_versions(
     state: State<'_, AppState>,
     host_id: Option<String>,
 ) -> Res<Vec<RemoteVersion>> {
     let host = resolve_host(&state.cfg(), host_id.as_deref())?.clone();
-    let list = match versions_source(&host) {
+    match versions_source(&host) {
         VersionsSource::Local { registry } => {
             let reg = registry.or_else(registry_mirror);
+            if let Some(out) = fetch_npm_versions_http(reg.as_deref()).await {
+                cache_npm_versions(reg.as_deref(), &out);
+                return Ok(out);
+            }
             let json = run_npm_view(&state, &["versions", "time"], reg.as_deref()).await?;
-            serde_json::from_str(&json).map_err(err("解析 npm 版本列表失败"))?
+            let list: serde_json::Value =
+                serde_json::from_str(&json).map_err(err("解析 npm 版本列表失败"))?;
+            let out = versions_from_npm(list)?;
+            cache_npm_versions(reg.as_deref(), &out);
+            Ok(out)
         }
         VersionsSource::Remote { registry } => {
             let tgt = remote_of(&host, &state.data_dir)?;
-            state
+            let list = state
                 .rem(&tgt)
                 .available_versions(&registry)
                 .await
-                .map_err(ser)?
+                .map_err(ser)?;
+            versions_from_npm(list)
         }
-    };
-    versions_from_npm(list)
+    }
 }
 #[tauri::command]
 pub async fn fetch_github_versions() -> Res<Vec<RemoteVersion>> {
@@ -1267,10 +1402,30 @@ fn update_profile_refs(s: S<'_>, hid: &str, old: &str, new: Option<&str>) -> Res
         Ok(())
     })
 }
+#[cfg(target_os = "macos")]
+fn try_clonefile(src: &Path, dst: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+            -> libc::c_int;
+    }
+    let (Ok(s), Ok(d)) = (
+        CString::new(src.as_os_str().as_bytes()),
+        CString::new(dst.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    unsafe { clonefile(s.as_ptr(), d.as_ptr(), 0) == 0 }
+}
 pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     copy_dir_filtered(src, dst, true)
 }
 pub(crate) fn copy_dir_filtered(src: &Path, dst: &Path, symlinks: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if symlinks && try_clonefile(src, dst) {
+        return Ok(());
+    }
     fs::create_dir(dst)?;
     if let Err(e) = copy_dir_contents(src, dst, symlinks) {
         if let Err(c) = fs::remove_dir_all(dst) {
@@ -1355,9 +1510,18 @@ pub async fn start_instance(
     id: String,
     profile: String,
 ) -> Res<()> {
-    if let Some(r) = startup_health_report(&state, &id, &profile) {
-        crate::window_actions::enqueue(&app, crate::window_actions::WindowAction::Health(r));
-    }
+    let (happ, wapp, hid, hprof) = (app.clone(), app.clone(), id.clone(), profile.clone());
+    tauri::async_runtime::spawn(async move {
+        let rep = tauri::async_runtime::spawn_blocking(move || {
+            startup_health_report(&happ.state::<AppState>(), &hid, &hprof)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(r) = rep {
+            crate::window_actions::enqueue(&wapp, crate::window_actions::WindowAction::Health(r));
+        }
+    });
     process::start_instance_process(&app, &state, &id, &profile).await
 }
 #[tauri::command]
@@ -1537,7 +1701,9 @@ pub async fn open_instance_terminal(
         let sc = remote::terminal_script(&hs, &env, &pdirs);
         let lbl = format!("DSH {} ({dn} → {hs})", inst.name);
         let cmd = remote::terminal_command(host.ssh_target.trim(), &sc);
-        return open_terminal_with(&term, &lbl, &cmd);
+        return tokio::task::spawn_blocking(move || open_terminal_with(&term, &lbl, &cmd))
+            .await
+            .map_err(err("打开终端失败"))?;
     }
     fs::create_dir_all(&home.path).map_err(err("创建 HOME 目录失败"))?;
     let pdirs = terminal_path_dirs(ver.as_ref().map(|v| v.dir.as_path()));
@@ -1556,9 +1722,12 @@ pub async fn open_instance_terminal(
     let (qh, qs) = (quote(&hs), quote(&sh));
     let sc = format!("#!/bin/sh\n{pref}{exp}cd {qh} || exit 1\nclear\nexec {qs} -l\n");
     let lbl = format!("DSH {} ({hs})", inst.name);
-    launch_local_terminal(&state.data_dir, sc, |line| {
-        open_terminal_with(&term, &lbl, line)
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        launch_local_terminal(&data_dir, sc, |line| open_terminal_with(&term, &lbl, line))
     })
+    .await
+    .map_err(err("打开终端失败"))?
 }
 #[cfg(unix)]
 struct TerminalPipe(Option<PathBuf>);
@@ -1582,7 +1751,7 @@ impl TerminalPipe {
             match o.open(path) {
                 Ok(f) => break f,
                 Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await
+                    tokio::time::sleep(Duration::from_millis(5)).await
                 }
                 Err(e) => return Err(e),
             }
@@ -1661,10 +1830,11 @@ fn open_terminal_with(term: &str, lbl: &str, line: &str) -> Res<String> {
 fn open_folder_in_file_manager(dir: &Path) -> Res<()> {
     #[cfg(target_os = "macos")]
     {
-        const FINDER: &str = "on run argv\nset posixPath to item 1 of argv\ntell application \"Finder\"\nrepeat with i from 1 to count of Finder windows\nset w to Finder window i\ntry\nif ((POSIX path of ((target of w) as alias)) as string) = posixPath then\nset index of w to 1\nset collapsed of w to false\nactivate\nreturn \"reused\"\nend if\nend try\nend repeat\nactivate\ndelay 0.2\nif (count of Finder windows) is 0 then\nmake new Finder window to (POSIX file (text 1 thru -2 of posixPath))\nreturn \"new-window\"\nend if\ntry\ntell application \"System Events\" to keystroke \"t\" using command down\ndelay 0.3\nset target of front Finder window to (POSIX file (text 1 thru -2 of posixPath))\nreturn \"new-tab\"\non error\nmake new Finder window to (POSIX file (text 1 thru -2 of posixPath))\nreturn \"new-window\"\nend try\nend tell\nend run";
-        let can = dir.canonicalize().unwrap_or_else(|_| dir.into());
-        let posix = format!("{}/", txt(&can).trim_end_matches('/'));
-        run_cmd("osascript", &["-e", FINDER, "--", &posix], "打开目录失败")
+        Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map(drop)
+            .map_err(err("打开目录失败"))
     }
     #[cfg(not(target_os = "macos"))]
     open::that(dir).map_err(err("打开目录失败"))

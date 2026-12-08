@@ -55,19 +55,24 @@ pub fn full_disk_access_status() -> Value {
         "app_path": app_bundle_path().map(|p| pstr(&p)), "error": error,
     })
 }
+static MACOS_MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+fn macos_major_version() -> Option<u32> {
+    *MACOS_MAJOR.get_or_init(|| {
+        std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| v.trim().split('.').next()?.parse::<u32>().ok())
+    })
+}
 #[tauri::command]
 pub fn open_full_disk_access_settings() -> Res<()> {
     let panes = [
         "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
         "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
     ];
-    let maj = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|v| v.trim().split('.').next()?.parse::<u32>().ok());
-    let urls = if matches!(maj, Some(m) if m < 13) {
+    let urls = if matches!(macos_major_version(), Some(m) if m < 13) {
         [panes[1], panes[0]]
     } else {
         panes

@@ -128,10 +128,14 @@ const prof = {
     gens[id] = (gens[id] ?? 0) + 1
   },
   async loadForHome(id: string, fresh = false) {
-    if (fresh && !reqs[id]) prof.invalidateHome(id)
-    if (prof.profilesByHome[id] || reqs[id])
+    if (!fresh && (prof.profilesByHome[id] || reqs[id]))
       return prof.profilesByHome[id] ?? reqs[id]
-    prof.loadingByHome[id] = true
+    if (fresh && reqs[id]) return reqs[id]
+    if (fresh) {
+      delete prof.profilesError[id]
+      gens[id] = (gens[id] ?? 0) + 1
+    }
+    if (!prof.profilesByHome[id]) prof.loadingByHome[id] = true
     const g = gens[id] ?? 0
     const st = () => (gens[id] ?? 0) !== g
     const req = api
@@ -144,7 +148,9 @@ const prof = {
         (e) =>
           st()
             ? (reqs[id] ?? prof.profilesByHome[id])
-            : ((prof.profilesError[id] = String(e)), undefined),
+            : (delete prof.profilesByHome[id],
+              (prof.profilesError[id] = String(e)),
+              undefined),
       )
       .finally(
         () =>

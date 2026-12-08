@@ -1,5 +1,6 @@
 use crate::config::LauncherSettings;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 const INVALID_ADDRESS: &str = "代理地址无效，请在设置中填写有效的 http:// 或 https:// 地址。";
@@ -69,11 +70,16 @@ impl ProxyState {
     }
 }
 static CURRENT: RwLock<ProxyState> = RwLock::new(ProxyState::Disabled);
+static PROXY_GEN: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn generation() -> u64 {
+    PROXY_GEN.load(Ordering::Acquire)
+}
 pub fn validate_settings(s: &LauncherSettings) -> Result<(), String> {
     ProxyState::from_settings(s).conf().map(drop)
 }
 pub fn sync_from_settings(s: &LauncherSettings) {
     *CURRENT.write().unwrap() = ProxyState::from_settings(s);
+    PROXY_GEN.fetch_add(1, Ordering::AcqRel);
 }
 pub(crate) fn status() -> Value {
     match &*CURRENT.read().unwrap() {

@@ -50,12 +50,17 @@ const profile = c(() =>
       ? (preferredProfile(inst.value, s.profList) ?? s.profList[0] ?? '')
       : (inst.value.default_profile ?? inst.value.last_profile ?? ''),
 )
-async function load(force = false) {
+async function load(force = false, keepView = false) {
   const req = ++reqSeq
-  Object.assign(s, { loadErr: '', profErr: '', view: null })
-  if (st.value.state === 'starting') return (s.loading = false)
+  Object.assign(s, {
+    loadErr: '',
+    profErr: '',
+    ...(keepView ? {} : { view: null }),
+  })
+  if (st.value.state === 'starting')
+    return ((s.view = null), (s.loading = false))
   if (!force && connErr.value)
-    return ((s.loading = false), (s.loadErr = connErr.value))
+    return ((s.view = null), (s.loading = false), (s.loadErr = connErr.value))
   s.loading = true
   try {
     const list = await loadForHome(inst.value.home_id)
@@ -175,7 +180,7 @@ async function mutate(
   } catch (e) {
     Message.error(String(e))
   } finally {
-    await load()
+    await load(false, true)
     delete s.pending[b.name]
   }
 }

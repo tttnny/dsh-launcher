@@ -105,15 +105,21 @@ fn open_local_path(app: &AppHandle, log: bool) {
     }
 }
 pub async fn rebuild_tray_menu<R: Runtime>(app: &AppHandle<R>) {
-    let snap = running_snapshot(app).await;
-    if let Some(tray) = app.tray_by_id("main") {
-        match build_menu(app, &snap) {
-            Ok(m) => {
-                let _ = tray.set_menu(Some(m));
-            }
-            Err(e) => eprintln!("dsh-launcher: rebuild tray menu failed: {e}"),
-        }
+    if app.tray_by_id("main").is_none() {
+        return;
     }
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let snap = running_snapshot(&h).await;
+        if let Some(tray) = h.tray_by_id("main") {
+            match build_menu(&h, &snap) {
+                Ok(m) => {
+                    let _ = tray.set_menu(Some(m));
+                }
+                Err(e) => eprintln!("dsh-launcher: rebuild tray menu failed: {e}"),
+            }
+        }
+    });
 }
 async fn running_snapshot<R: Runtime>(app: &AppHandle<R>) -> Vec<RunningItem> {
     let s = app.state::<AppState>();

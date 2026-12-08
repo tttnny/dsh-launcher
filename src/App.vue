@@ -175,21 +175,44 @@ async function launchDeepLink(url: URL) {
 }
 async function waitReady(id: string, prev?: InstanceStatus) {
   const end = Date.now() + 120_000
-  while (Date.now() < end) {
-    const s = store.statusById[id]
-    if (s?.state === 'running' && (s.url || s.remote_url))
-      return api.openInstanceWindow(id)
+  const check = (s?: InstanceStatus): 'open' | Error | null => {
+    if (s?.state === 'running' && (s.url || s.remote_url)) return 'open'
     if (s && s !== prev) {
       if (s.state === 'exited')
-        throw new Error(
+        return new Error(
           `实例在可以打开之前已退出${s.exit_code == null ? '' : `（退出码 ${s.exit_code}）`}`,
         )
-      if (s.state === 'stopped') throw new Error('实例在可以打开之前已停止')
-      if (s.state === 'unreachable') throw new Error('实例所在的主机无法连接')
+      if (s.state === 'stopped') return new Error('实例在可以打开之前已停止')
+      if (s.state === 'unreachable') return new Error('实例所在的主机无法连接')
     }
-    await new Promise((r) => setTimeout(r, 500))
+    return null
   }
-  throw new Error('等待实例可以打开超时，请查看实例状态和日志')
+  const immediate = check(store.statusById[id])
+  if (immediate === 'open') return api.openInstanceWindow(id)
+  if (immediate) throw immediate
+  await new Promise<void>((resolve, reject) => {
+    let stop: (() => void) | undefined
+    const timer = setInterval(() => {
+      if (Date.now() >= end) {
+        done()
+        reject(new Error('等待实例可以打开超时，请查看实例状态和日志'))
+      }
+    }, 500)
+    const done = () => {
+      clearInterval(timer)
+      stop?.()
+    }
+    stop = watch(
+      () => store.statusById[id],
+      (s) => {
+        const res = check(s)
+        if (!res) return
+        done()
+        res === 'open' ? resolve() : reject(res)
+      },
+    )
+  })
+  return api.openInstanceWindow(id)
 }
 let drag: { x: number; y: number; go: boolean } | null = null
 const canDrag = (e: MouseEvent) =>

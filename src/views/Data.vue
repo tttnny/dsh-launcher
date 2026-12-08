@@ -144,22 +144,43 @@ const profAct = useAction(
     success: ([, m]) => m,
   },
 )
+const usersByProfile = c(() => {
+  const m = new Map<string, typeof homeInsts.value>()
+  for (const i of homeInsts.value) {
+    for (const n of [i.default_profile, i.last_profile]) {
+      if (!n) continue
+      const arr = m.get(n)
+      if (!arr) m.set(n, [i])
+      else if (!arr.includes(i)) arr.push(i)
+    }
+  }
+  return m
+})
+const runImpactByProfile = c(() => {
+  const m = new Map<string, string[]>()
+  for (const i of homeInsts.value) {
+    const s = store.statusOf(i.id)
+    if ((s.state === 'starting' || s.state === 'running') && s.profile) {
+      const arr = m.get(s.profile)
+      arr ? arr.push(i.name) : m.set(s.profile, [i.name])
+    }
+  }
+  const out = new Map<string, string>()
+  for (const [p, names] of m)
+    out.set(
+      p,
+      `实例「${names.join('」「')}」正在使用这个 Profile。请先停止这些实例，再重命名或删除。`,
+    )
+  return out
+})
 const splitUsers = (n: string) => [
   homeInsts.value.filter((i) => i.default_profile === n),
   homeInsts.value.filter(
     (i) => i.default_profile !== n && i.last_profile === n,
   ),
 ]
-const usersOf = (n: string) => splitUsers(n).flat()
-const runImpact = (n: string) => {
-  const live = homeInsts.value.filter((i) => {
-    const s = store.statusOf(i.id)
-    return (s.state === 'starting' || s.state === 'running') && s.profile === n
-  })
-  return live.length
-    ? `实例「${live.map((i) => i.name).join('」「')}」正在使用这个 Profile。请先停止这些实例，再重命名或删除。`
-    : ''
-}
+const usersOf = (n: string) => usersByProfile.value.get(n) ?? []
+const runImpact = (n: string) => runImpactByProfile.value.get(n) ?? ''
 const warnRun = (n: string) => {
   const m = runImpact(n)
   return m ? (Message.warning(m), true) : false

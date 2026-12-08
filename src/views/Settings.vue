@@ -16,6 +16,9 @@ import { useLauncherStore } from '@/stores/launcher'
 import { I, B, C, S, R, H, N } from '@/components/ui'
 import icon from '../../src-tauri/icons/128x128@2x.png'
 
+let cachedVer = ''
+let cachedDir = ''
+let cachedFda: FullDiskAccessStatus | null = null
 const store = useLauncherStore()
 const s = toRef(store, 'settings')
 const { copy } = useCopy()
@@ -56,8 +59,13 @@ const persist = () => (
   clearTimeout(timer),
   (timer = setTimeout(() => ((timer = undefined), void flushSave()), 420))
 )
+const saveNow = () => (
+  clearTimeout(timer),
+  (timer = undefined),
+  void flushSave()
+)
 const setTheme = (v: string) =>
-  s.value.theme !== v && ((s.value.theme = v as ThemeMode), persist())
+  s.value.theme !== v && ((s.value.theme = v as ThemeMode), saveNow())
 const pairs = (x: string) =>
   x.split(' ').map((p) => p.split(':') as [string, string])
 const opts = (x: string) => pairs(x).map(([value, label]) => ({ value, label }))
@@ -78,8 +86,8 @@ function onPort(e: Event) {
   persist()
 }
 const meta = reactive({
-  ver: { v: '', err: '', loading: true },
-  dir: { v: '', err: '', loading: true },
+  ver: { v: cachedVer, err: '', loading: !cachedVer },
+  dir: { v: cachedDir, err: '', loading: !cachedDir },
 })
 const mCls = (m: typeof meta.ver, ok: string) =>
   m.loading ? 'muted' : m.err ? 'error-text' : ok
@@ -90,8 +98,8 @@ const preview = c(() =>
 )
 const proxyOff = c(() => !s.value.proxy_enabled)
 const fda = reactive({
-  st: null as FullDiskAccessStatus | null,
-  busy: true,
+  st: cachedFda as FullDiskAccessStatus | null,
+  busy: !cachedFda,
   err: '',
   open: false,
   opened: false,
@@ -134,7 +142,9 @@ async function loadFda(force = false) {
     .then(
       (st) =>
         seq === fdaSeq &&
-        (Object.assign(fda, { st, err: '' }), (lastFda = Date.now())),
+        (Object.assign(fda, { st, err: '' }),
+        (cachedFda = st),
+        (lastFda = Date.now())),
       (e) => seq === fdaSeq && (fda.err = String(e)),
     )
     .finally(() => seq === fdaSeq && (fda.busy = false))
@@ -212,15 +222,21 @@ const openOp = (op: () => Promise<string>, msg: string) =>
     (e) => Message.error(String(e)),
   )
 onMounted(async () => {
-  const fill = (t: typeof meta.ver, p: Promise<string>) =>
+  const fill = (
+    t: typeof meta.ver,
+    p: Promise<string>,
+    onVal: (v: string) => void,
+  ) =>
     void p
       .then(
-        (v) => (t.v = v),
+        (v) => ((t.v = v), onVal(v)),
         (e) => (t.err = String(e)),
       )
       .finally(() => (t.loading = false))
-  fill(meta.ver, api.getLauncherVersion())
-  fill(meta.dir, api.getLauncherDirectory())
+  if (!cachedVer)
+    fill(meta.ver, api.getLauncherVersion(), (v) => (cachedVer = v))
+  if (!cachedDir)
+    fill(meta.dir, api.getLauncherDirectory(), (v) => (cachedDir = v))
   void loadFda(true)
   if (api.isTauri) {
     const un = await import('@tauri-apps/api/window')
@@ -284,14 +300,14 @@ onUnmounted(() => {
       </S>
       <S t="窗口与启动">
         <R v-for="[l, k] in SWITCHES" :key="k" :l="l"
-          ><a-switch v-model="s[k]" @change="persist"
+          ><a-switch v-model="s[k]" @change="saveNow"
         /></R>
         <R l="外部终端"
           ><a-select
             v-model="s.terminal"
             :options="TERMS"
             style="width: 200px"
-            @change="persist"
+            @change="saveNow"
         /></R>
       </S>
       <S v-if="fda.st?.supported !== false" t="权限">
@@ -308,12 +324,12 @@ onUnmounted(() => {
             v-model="s.log_level"
             :options="LEVELS"
             style="width: 160px"
-            @change="persist"
+            @change="saveNow"
         /></R>
       </S>
       <S t="网络代理">
         <R l="启用代理"
-          ><a-switch v-model="s.proxy_enabled" @change="persist"
+          ><a-switch v-model="s.proxy_enabled" @change="saveNow"
         /></R>
         <div class="proxy-body">
           <div
@@ -365,7 +381,7 @@ onUnmounted(() => {
           <a-switch
             v-model="s.proxy_apply_dsh"
             :disabled="proxyOff"
-            @change="persist"
+            @change="saveNow"
           />
         </R>
       </S>

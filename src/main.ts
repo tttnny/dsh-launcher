@@ -1,22 +1,44 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import { createRouter, createWebHashHistory } from 'vue-router'
-import ArcoVue from '@arco-design/web-vue'
-import '@arco-design/web-vue/dist/arco.css'
+import { Message, Modal, Select, Switch } from '@arco-design/web-vue'
+import '@arco-design/web-vue/es/modal/style/css.js'
+import '@arco-design/web-vue/es/select/style/css.js'
+import '@arco-design/web-vue/es/switch/style/css.js'
+import '@arco-design/web-vue/es/dropdown/style/css.js'
+import '@arco-design/web-vue/es/message/style/css.js'
 import App from './App.vue'
+import Instances from './views/Instances.vue'
+import InstanceDetail from './views/InstanceDetail.vue'
+import Install from './views/Install.vue'
+import Data from './views/Data.vue'
+import Machines from './views/Machines.vue'
+import MachineDetail from './views/MachineDetail.vue'
+import Settings from './views/Settings.vue'
 import './styles/index.scss'
 
-const v = import.meta.glob('./views/*.vue')
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    ...'/,instances,Instances /instances/:id,instance-detail,InstanceDetail /install,install,Install /data,data,Data /machines,machines,Machines /machines/:id,machine-detail,MachineDetail /settings,settings,Settings'
-      .split(' ')
-      .map((s) => {
-        const [path, name, f] = s.split(',')
-        return { path, name, component: v[`./views/${f}.vue`] }
-      }),
+    { path: '/', name: 'instances', component: Instances },
+    {
+      path: '/instances/:id',
+      name: 'instance-detail',
+      component: InstanceDetail,
+    },
+    { path: '/install', name: 'install', component: Install },
+    { path: '/data', name: 'data', component: Data },
+    { path: '/machines', name: 'machines', component: Machines },
+    { path: '/machines/:id', name: 'machine-detail', component: MachineDetail },
+    { path: '/settings', name: 'settings', component: Settings },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })
-createApp(App).use(createPinia()).use(router).use(ArcoVue).mount('#app')
+const app = createApp(App)
+  .use(createPinia())
+  .use(router)
+  .use(Modal)
+  .use(Select)
+  .use(Switch)
+Message._context = app._context
+app.mount('#app')

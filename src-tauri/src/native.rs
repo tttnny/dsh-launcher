@@ -2,8 +2,10 @@ use crate::{bail, ensure, err};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 type Res<T> = Result<T, String>;
 const GITHUB_CLIENT_ID: &str = "Ov23li6vtlVd83282YL6";
@@ -11,12 +13,29 @@ pub(crate) fn github_api_url(path: &str) -> String {
     let sep = if path.contains('?') { '&' } else { '?' };
     format!("https://api.github.com{path}{sep}client_id={GITHUB_CLIENT_ID}")
 }
+static HTTP_CLIENTS: LazyLock<Mutex<HashMap<u64, (u64, reqwest::Client)>>> =
+    LazyLock::new(Default::default);
+static SHARED_NATIVE: LazyLock<Mutex<Option<Arc<ReqwestTransport>>>> =
+    LazyLock::new(Default::default);
 pub(crate) fn http_client(secs: u64) -> Res<reqwest::Client> {
-    crate::proxy::apply(reqwest::Client::builder())?
-        .timeout(std::time::Duration::from_secs(secs))
+    let gen = crate::proxy::generation();
+    if let Some((g, cli)) = HTTP_CLIENTS.lock().unwrap().get(&secs) {
+        if *g == gen {
+            return Ok(cli.clone());
+        }
+    }
+    let cli = crate::proxy::apply(reqwest::Client::builder())?
+        .timeout(Duration::from_secs(secs))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
         .user_agent("dsh-launcher")
         .build()
-        .map_err(err("创建 HTTP 客户端失败"))
+        .map_err(err("创建 HTTP 客户端失败"))?;
+    HTTP_CLIENTS
+        .lock()
+        .unwrap()
+        .insert(secs, (gen, cli.clone()));
+    Ok(cli)
 }
 pub(crate) async fn read_body(mut r: reqwest::Response, limit: usize, over: &str) -> Res<Vec<u8>> {
     ensure!(
@@ -76,17 +95,30 @@ pub struct NativeResponse {
 pub trait NativeTransport: Send + Sync {
     fn mint<'a>(&'a self, url: &'a str) -> NativeFuture<'a, Res<String>>;
     fn send(&self, req: NativeRequest) -> NativeFuture<'_, Res<NativeResponse>>;
+    fn forget_cookie(&self, _url: &str) {}
 }
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    cookies: Mutex<HashMap<String, String>>,
 }
 impl ReqwestTransport {
+    pub fn shared() -> Res<Arc<Self>> {
+        let mut slot = SHARED_NATIVE.lock().unwrap();
+        if let Some(tr) = slot.as_ref() {
+            return Ok(tr.clone());
+        }
+        let tr = Arc::new(Self::new()?);
+        *slot = Some(tr.clone());
+        Ok(tr)
+    }
     pub fn new() -> Res<Self> {
         Self::from_builder(Self::builder())
     }
     fn builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
             .user_agent("dsh-launcher")
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -94,17 +126,25 @@ impl ReqwestTransport {
     fn from_builder(b: reqwest::ClientBuilder) -> Res<Self> {
         Ok(Self {
             client: b.build().map_err(err("创建 HTTP 客户端失败"))?,
+            cookies: Mutex::new(HashMap::new()),
         })
     }
 }
 impl NativeTransport for ReqwestTransport {
+    fn forget_cookie(&self, url: &str) {
+        self.cookies.lock().unwrap().remove(url.trim());
+    }
     fn mint<'a>(&'a self, url: &'a str) -> NativeFuture<'a, Res<String>> {
         Box::pin(async move {
-            let parsed = reqwest::Url::parse(url.trim()).map_err(err("实例 URL 无效"))?;
+            let trimmed = url.trim();
+            if let Some(cached) = self.cookies.lock().unwrap().get(trimmed).cloned() {
+                return Ok(cached);
+            }
+            let parsed = reqwest::Url::parse(trimmed).map_err(err("实例 URL 无效"))?;
             let exp = cookie_name(&authority_of(&parsed)?);
             let r = self
                 .client
-                .get(url.trim())
+                .get(trimmed)
                 .send()
                 .await
                 .map_err(|e| format!("连接实例失败: {}", e.without_url()))?;
@@ -126,6 +166,11 @@ impl NativeTransport for ReqwestTransport {
                 pair.starts_with(&format!("{exp}=")),
                 "实例返回的会话 Cookie 与实例端口不匹配"
             );
+            let mut m = self.cookies.lock().unwrap();
+            if m.len() >= 64 {
+                m.clear();
+            }
+            m.insert(trimmed.to_string(), pair.clone());
             Ok(pair)
         })
     }
@@ -158,6 +203,7 @@ pub(crate) fn rpc_headers(cookie: &str) -> reqwest::header::HeaderMap {
     h
 }
 pub struct NativeClient {
+    source_url: String,
     base_url: String,
     cookie: String,
     transport: Arc<dyn NativeTransport>,
@@ -192,6 +238,7 @@ impl NativeClient {
             "实例 URL 缺少启动 token"
         );
         Ok(Self {
+            source_url: url.trim().to_string(),
             base_url,
             cookie: tr.mint(url).await?,
             transport: tr,
@@ -202,9 +249,23 @@ impl NativeClient {
         let req = NativeRequest {
             url: format!("{}/api/pluginManager/{m}", self.base_url),
             cookie: self.cookie.clone(),
-            body,
+            body: body.clone(),
         };
-        parse_value(self.transport.send(req).await?)
+        let resp = self.transport.send(req).await?;
+        if resp.status == 401 {
+            self.transport.forget_cookie(&self.source_url);
+            if let Ok(fresh) = self.transport.mint(&self.source_url).await {
+                if fresh != self.cookie {
+                    let retry = NativeRequest {
+                        url: format!("{}/api/pluginManager/{m}", self.base_url),
+                        cookie: fresh,
+                        body,
+                    };
+                    return parse_value(self.transport.send(retry).await?);
+                }
+            }
+        }
+        parse_value(resp)
     }
     pub async fn list_bundles(&self) -> Res<Vec<Value>> {
         self.call("listBundles", json!({}))

@@ -25,12 +25,13 @@ import MachineFormDialog from '@/components/MachineFormDialog.vue'
 
 type ToolId = 'node' | 'pnpm'
 const TOOL_LBL: Record<ToolId, string> = { node: 'Node.js', pnpm: 'pnpm' }
+let cachedLocalDir = ''
 const [route, router, store] = [useRoute(), useRouter(), useLauncherStore()]
 const { copy } = useCopy()
 const hostId = c(() => String(route.params.id ?? ''))
 const host = c(() => store.hostById(hostId.value))
 const hostAvail = c(() => !!host.value && !store.hostUnavailable(host.value.id))
-const localDir = ref('')
+const localDir = ref(cachedLocalDir)
 const dlgOpen = ref(false)
 const tst = reactive({
   busy: false,
@@ -39,8 +40,11 @@ const tst = reactive({
 })
 watch(
   () => host.value?.builtin,
-  async (b) =>
-    b && (localDir.value = await api.getLauncherDirectory().catch(() => '')),
+  async (b) => {
+    if (!b || cachedLocalDir) return
+    const dir = await api.getLauncherDirectory().catch(() => '')
+    if (dir) cachedLocalDir = localDir.value = dir
+  },
   { immediate: true },
 )
 watch(hostId, () => ((tst.res = null), (tst.err = '')))
@@ -244,21 +248,26 @@ const skipText = (x: SkippedCandidate) =>
     'below-minimum': `${x.path} 的 ${x.version ?? ''} 低于 ${x.major ?? ''}，已跳过`,
     unparsable: `${x.path} 的版本号「${x.version ?? ''}」读不出来，已跳过`,
   })[x.reason] ?? `${x.path} 用不了，已跳过`
+let lastEnvAt = 0
 async function loadEnv(force = false) {
   const tok = ++envSeq
+  lastEnvAt = Date.now()
   await api.getRuntimeStatus(force, hostId.value).then(
     (ans) =>
       tok === envSeq &&
       (Object.assign(env, { err: '', rt: ans }),
+      (store.runtimeByHost[ans.host_id] = ans),
       ans.host_id === LOCAL_HOST_ID && (store.runtime = ans)),
     (e) => tok === envSeq && Object.assign(env, { err: String(e), rt: null }),
   )
 }
 watch(
   [hostId, hostAvail],
-  ([, ok]) => {
+  ([hid, ok]) => {
     envSeq++
-    Object.assign(env, { rt: null, err: '' })
+    const cached =
+      store.runtimeByHost[hid] ?? (hid === LOCAL_HOST_ID ? store.runtime : null)
+    Object.assign(env, { rt: ok ? cached : null, err: '' })
     if (ok) void loadEnv()
   },
   { immediate: true },
@@ -278,6 +287,7 @@ async function setOverride(id: ToolId, path: string | null) {
   try {
     const ans = await api.setToolchainOverride(id, path, hostId.value)
     env.rt = ans
+    store.runtimeByHost[ans.host_id] = ans
     if (ans.host_id === LOCAL_HOST_ID) store.runtime = ans
     env.manual[id] = ''
     Message.success((path ? '已指定 ' : '已取消指定 ') + TOOL_LBL[id])
@@ -302,7 +312,11 @@ async function pickFile(id: ToolId) {
     env.picking = null
   }
 }
-const onFocus = () => !env.checking && hostAvail.value && void loadEnv()
+const onFocus = () =>
+  !env.checking &&
+  hostAvail.value &&
+  Date.now() - lastEnvAt > 10_000 &&
+  void loadEnv()
 onMounted(() => {
   if (store.loaded) void refreshHosts()
   window.addEventListener('focus', onFocus)

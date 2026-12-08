@@ -19,7 +19,7 @@ pub async fn list_plugins(
 ) -> Res<Value> {
     list_plugins_via(
         &state,
-        Arc::new(ReqwestTransport::new()?),
+        ReqwestTransport::shared()?,
         &home_id,
         &profile,
         instance_id.as_deref(),
@@ -171,7 +171,7 @@ pub async fn set_bundle_enabled(
 ) -> Res<Value> {
     mutate_bundle(
         &state,
-        Arc::new(ReqwestTransport::new()?),
+        ReqwestTransport::shared()?,
         &input.base,
         Some(input.enabled),
     )
@@ -179,7 +179,7 @@ pub async fn set_bundle_enabled(
 }
 #[tauri::command(rename_all = "snake_case")]
 pub async fn remove_bundle(state: State<'_, AppState>, input: RemoveBundleInput) -> Res<Value> {
-    mutate_bundle(&state, Arc::new(ReqwestTransport::new()?), &input, None).await
+    mutate_bundle(&state, ReqwestTransport::shared()?, &input, None).await
 }
 async fn mutate_bundle(
     s: &AppState,

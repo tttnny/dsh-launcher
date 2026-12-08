@@ -8,7 +8,7 @@ use std::time::Duration;
 pub const SSH_BIN: &str = "/usr/bin/ssh";
 pub const REMOTE_SHELL: &str = "/bin/bash";
 const CONNECT_TIMEOUT_SECS: u64 = 10;
-const CONTROL_PERSIST_SECS: u64 = 60;
+const CONTROL_PERSIST_SECS: u64 = 600;
 const SSH_FAILURE_STATUS: i32 = 255;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -233,7 +233,7 @@ impl SshTransport {
     }
     async fn script(&self, h: H<'_>, call: RemoteCall) -> HRes<RemoteOutput> {
         let argv = ssh_argv(&h.target, &script_command(&call.script, call.shell))?;
-        if let Some(d) = h.socket.parent() {
+        if let Some(d) = h.socket.parent().filter(|d| !d.is_dir()) {
             let dd = d.display();
             std::fs::create_dir_all(d)
                 .map_err(|e| HostError::cfg(format!("无法建立启动器的 ssh 连接目录 {dd}：{e}")))?;
@@ -266,8 +266,15 @@ impl HostTransport for SshTransport {
         f: PortForward,
     ) -> HostFuture<'a, Result<PathBuf, ForwardError>> {
         Box::pin(async move {
-            let c = RemoteCall::new(crate::remote::hello_script());
-            self.script(h, c).await.map_err(ForwardError::Connect)?;
+            let warm = h.socket.exists()
+                && self
+                    .ctrl(&h.socket, "check", None)
+                    .await
+                    .is_ok_and(|o| o.status == 0);
+            if !warm {
+                let c = RemoteCall::new(crate::remote::hello_script());
+                self.script(h, c).await.map_err(ForwardError::Connect)?;
+            }
             let r = self.ctrl(&h.socket, "forward", Some(&f)).await;
             let o = r.map_err(|e| ForwardError::Unconfirmed(e.to_string()))?;
             ForwardError::from_control_output(o)?;
@@ -401,7 +408,7 @@ pub(crate) fn is_multiplex_option_repair(old: &str, new: &str) -> bool {
 }
 pub(crate) fn ssh_argv(t: &str, cmd: &[String]) -> HRes<Vec<String>> {
     let (dst, port) = parse_target_text(t)?;
-    let base = format!("-o BatchMode=yes -o ControlMaster=auto -S {CONTROL_SOCKET_ARG} -o ControlPersist={CONTROL_PERSIST_SECS} -o ConnectTimeout={CONNECT_TIMEOUT_SECS}");
+    let base = format!("-o BatchMode=yes -o ControlMaster=auto -S {CONTROL_SOCKET_ARG} -o ControlPersist={CONTROL_PERSIST_SECS} -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout={CONNECT_TIMEOUT_SECS}");
     let mut a: Vec<String> = base.split(' ').map(Into::into).collect();
     if let Some(p) = port {
         a.extend(["-p".into(), p.to_string()]);

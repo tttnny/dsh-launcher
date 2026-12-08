@@ -326,7 +326,123 @@ async fn run_short(bin: &str, args: &[&str]) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
+#[cfg(target_os = "macos")]
+fn macos_local_listeners(port: u16) -> Option<Vec<Listener>> {
+    const PROX_FDTYPE_SOCKET: u32 = 2;
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    const INI_IPV4: u8 = 0x1;
+    const INI_IPV6: u8 = 0x2;
+    const SOCKET_FDINFO_LEN: usize = 792;
+    #[repr(align(8))]
+    struct SockBuf([u8; SOCKET_FDINFO_LEN]);
+    let i32_at = |b: &[u8; SOCKET_FDINFO_LEN], o: usize| {
+        i32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    };
+    let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return None;
+    }
+    let cap = (bytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
+    let mut pids = vec![0i32; cap];
+    let n = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let count = (n as usize).min(pids.len());
+    let fd_sz = std::mem::size_of::<libc::proc_fdinfo>();
+    let sock_sz = SOCKET_FDINFO_LEN as libc::c_int;
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(64);
+    let mut out = Vec::new();
+    for &pid in &pids[..count] {
+        if pid <= 0 {
+            continue;
+        }
+        let need =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if need <= 0 {
+            continue;
+        }
+        let n_fds = (need as usize / fd_sz) + 8;
+        fds.resize(
+            n_fds,
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            },
+        );
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (fds.len() * fd_sz) as libc::c_int,
+            )
+        };
+        if got <= 0 {
+            continue;
+        }
+        for fd in &fds[..(got as usize / fd_sz)] {
+            if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
+                continue;
+            }
+            let mut sb = SockBuf([0u8; SOCKET_FDINFO_LEN]);
+            let r = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    sb.0.as_mut_ptr().cast(),
+                    sock_sz,
+                )
+            };
+            if r != sock_sz {
+                continue;
+            }
+            if i32_at(&sb.0, 256) != SOCKINFO_TCP || i32_at(&sb.0, 344) != TSI_S_LISTEN {
+                continue;
+            }
+            let lport = u16::from_be(i32_at(&sb.0, 268) as u16);
+            if lport != port {
+                continue;
+            }
+            let vflag = sb.0[288];
+            let ip = if (vflag & INI_IPV4) != 0 {
+                IpAddr::V4(Ipv4Addr::new(sb.0[324], sb.0[325], sb.0[326], sb.0[327]))
+            } else if (vflag & INI_IPV6) != 0 {
+                let mut raw = [0u8; 16];
+                raw.copy_from_slice(&sb.0[312..328]);
+                IpAddr::V6(Ipv6Addr::from(raw))
+            } else {
+                continue;
+            };
+            out.push((pid, SocketAddr::new(ip, lport)));
+        }
+    }
+    Some(out)
+}
 async fn local_listeners(port: u16) -> Option<Vec<Listener>> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(Some(ls)) = tokio::task::spawn_blocking(move || macos_local_listeners(port)).await
+        {
+            if !ls.is_empty() {
+                return Some(ls);
+            }
+            let mine_only = TcpListener::bind(("127.0.0.1", port)).is_ok()
+                && TcpListener::bind(("::1", port)).is_ok();
+            if mine_only {
+                return Some(ls);
+            }
+        }
+    }
     let text = run_short(
         "lsof",
         &[
@@ -364,20 +480,87 @@ async fn local_listeners(port: u16) -> Option<Vec<Listener>> {
     }
     Some(out)
 }
+#[cfg(target_os = "macos")]
+fn macos_proc_comm_args(pid: i32) -> Option<(String, String)> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut sz: libc::size_t = 0;
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut sz,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || sz < 4
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; sz];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut sz,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || sz < 4
+    {
+        return None;
+    }
+    buf.truncate(sz);
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let mut i = 4;
+    let exec_end = buf[i..].iter().position(|&b| b == 0).map(|p| i + p)?;
+    let exec_path = String::from_utf8_lossy(&buf[i..exec_end]).into_owned();
+    let comm = Path::new(&exec_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(exec_path);
+    i = exec_end;
+    while i < buf.len() && buf[i] == 0 {
+        i += 1;
+    }
+    let mut args = Vec::with_capacity(argc.min(64));
+    for _ in 0..argc {
+        if i >= buf.len() {
+            break;
+        }
+        let end = buf[i..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(buf.len(), |p| i + p);
+        args.push(String::from_utf8_lossy(&buf[i..end]).into_owned());
+        i = (end + 1).min(buf.len());
+    }
+    Some((comm, args.join(" ")))
+}
 async fn local_port_owner(pid: i32) -> PortOwner {
-    let (st, p) = (proc_start(pid), pid.to_string());
+    let st = proc_start(pid);
+    #[cfg(target_os = "macos")]
+    if let Some((comm, args)) = macos_proc_comm_args(pid) {
+        return (pid, comm, args, st.filter(|t| proc_start(pid) == Some(*t)));
+    }
+    let p = pid.to_string();
     let p = p.as_str();
-    let ps = |col| async move {
-        run_short("ps", &["-p", p, "-o", col])
-            .await
-            .map_or_else(String::new, |s| s.trim().into())
-    };
-    (
-        pid,
-        ps("comm=").await,
-        ps("args=").await,
-        st.filter(|t| proc_start(pid) == Some(*t)),
-    )
+    let (comm, args) = tokio::join!(
+        async move {
+            run_short("ps", &["-p", p, "-o", "comm="])
+                .await
+                .map_or_else(String::new, |s| s.trim().into())
+        },
+        async move {
+            run_short("ps", &["-p", p, "-o", "args="])
+                .await
+                .map_or_else(String::new, |s| s.trim().into())
+        }
+    );
+    (pid, comm, args, st.filter(|t| proc_start(pid) == Some(*t)))
 }
 async fn probe_local_owner(
     port: u16,
@@ -466,13 +649,19 @@ async fn poll_until<F: FnMut() -> Fut, Fut: std::future::Future<Output = bool>>(
     step: Duration,
     mut f: F,
 ) -> bool {
-    for _ in 0..n {
+    let deadline = Instant::now() + step * (n as u32);
+    let mut wait = Duration::from_millis(5).min(step);
+    loop {
         if f().await {
             return true;
         }
-        sleep(step).await;
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        sleep(wait.min(deadline - now)).await;
+        wait = (wait * 2).min(step);
     }
-    false
 }
 fn local_occupied_msg(addr: SocketAddr, owner: Option<&PortOwner>) -> String {
     let d = owner.map_or_else(String::new, |o| {
@@ -484,12 +673,31 @@ fn local_occupied_msg(addr: SocketAddr, owner: Option<&PortOwner>) -> String {
     });
     format!("本机端口 {addr} 已被占用{d}，请先释放该端口或修改实例端口")
 }
+type RunningCacheEntry = (u64, Option<std::time::SystemTime>, RecMap);
+static LOCAL_RUNNING_CACHE: LazyLock<std::sync::Mutex<HashMap<PathBuf, RunningCacheEntry>>> =
+    LazyLock::new(Default::default);
 fn read_local_running(dir: &Path) -> RecMap {
-    fs::read_to_string(dir.join("running.json"))
+    let p = dir.join("running.json");
+    let Ok(meta) = fs::metadata(&p) else {
+        LOCAL_RUNNING_CACHE.lock().unwrap().remove(dir);
+        return RecMap::new();
+    };
+    let (len, mtime) = (meta.len(), meta.modified().ok());
+    if let Some((clen, cmtime, map)) = LOCAL_RUNNING_CACHE.lock().unwrap().get(dir) {
+        if *clen == len && *cmtime == mtime {
+            return map.clone();
+        }
+    }
+    let map = fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    LOCAL_RUNNING_CACHE
+        .lock()
+        .unwrap()
+        .insert(dir.to_path_buf(), (len, mtime, map.clone()));
+    map
 }
 fn edit_local_running(dir: &Path, f: impl FnOnce(&mut RecMap) -> bool) {
     let mut m = read_local_running(dir);
@@ -497,9 +705,16 @@ fn edit_local_running(dir: &Path, f: impl FnOnce(&mut RecMap) -> bool) {
         return;
     }
     let (p, tmp) = (dir.join("running.json"), dir.join("running.json.tmp"));
-    if let Ok(raw) = serde_json::to_string_pretty(&serde_json::Value::Object(m)) {
-        if fs::write(&tmp, raw).is_ok() {
-            let _ = fs::rename(&tmp, &p);
+    if let Ok(raw) = serde_json::to_string_pretty(&serde_json::Value::Object(m.clone())) {
+        if fs::write(&tmp, raw).is_ok() && fs::rename(&tmp, &p).is_ok() {
+            if let Ok(meta) = fs::metadata(&p) {
+                LOCAL_RUNNING_CACHE
+                    .lock()
+                    .unwrap()
+                    .insert(dir.to_path_buf(), (meta.len(), meta.modified().ok(), m));
+            } else {
+                LOCAL_RUNNING_CACHE.lock().unwrap().remove(dir);
+            }
         }
     }
 }
@@ -2150,7 +2365,7 @@ impl<R: Runtime> Ctx<'_, R> {
                     s = child.wait() => break (s.ok().and_then(|s| s.code()), false, None),
                 }
             };
-            let dr = if done {
+            let dr = if done || stopped {
                 None
             } else {
                 timeout(ms(250), &mut out).await.ok().flatten()

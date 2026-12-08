@@ -9,7 +9,6 @@ import { I, B, C, S, H, E, N } from '@/components/ui'
 
 const store = useLauncherStore()
 const coll = new Intl.Collator('en', { numeric: true })
-const noMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 const isPre = (v: string) => v.includes('-')
 const hid = c(() => store.currentHostId)
 const hostItems = c(() =>
@@ -25,19 +24,18 @@ const hostLabel = c(() =>
 const busy = ref(false)
 const spin = reactive({ inst: false, rem: false })
 const installedLoading = c(
-  () => busy.value || spin.inst || !!store.versionReadsByHost[hid.value],
+  () =>
+    !store.versionsByHost[hid.value] &&
+    (busy.value || spin.inst || !!store.versionReadsByHost[hid.value]),
 )
 async function runSpin(k: 'inst' | 'rem', fn: () => Promise<unknown>) {
   if (spin[k]) return
   spin[k] = true
-  const t0 = performance.now()
-  await fn().catch(() => {})
-  if (!noMotion) {
-    const dt = performance.now() - t0
-    const w = Math.max(1, Math.ceil(dt / 700)) * 700 - dt
-    if (w > 0) await new Promise((r) => setTimeout(r, w))
+  try {
+    await fn().catch(() => {})
+  } finally {
+    spin[k] = false
   }
-  spin[k] = false
 }
 const refreshInstalled = () =>
   runSpin('inst', () => store.loadHostResources(hid.value, true, 'versions'))

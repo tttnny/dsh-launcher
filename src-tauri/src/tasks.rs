@@ -565,12 +565,8 @@ impl<R: Runtime> TCtx<'_, R> {
             host_id: host.id.clone(),
         };
         let (on_npm, b, rclaim) = if host.builtin {
-            let list =
-                crate::commands::run_npm_view(self.1, &["versions"], lay.registry.as_deref())
-                    .await?;
-            let on = crate::commands::npm_version_list(&list)?
-                .iter()
-                .any(|p| p == ver);
+            let on = crate::commands::local_npm_has_version(self.1, ver, lay.registry.as_deref())
+                .await?;
             if !on {
                 tlog!(
                     self,
@@ -736,7 +732,7 @@ impl<R: Runtime> TCtx<'_, R> {
             }
         });
         let status = loop {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
             let mut g = sh.lock().await;
             let Some(c) = g.as_mut() else {
                 return StepResult::err("任务已取消".into(), true);

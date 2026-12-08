@@ -17,9 +17,10 @@ const empty = (): Form => ({
   data_dir: '',
   extra_env: '',
 })
+let cachedAliases: SshAlias[] = []
 const fid = useId()
 const form = ref(empty())
-const aliases = ref<SshAlias[]>([])
+const aliases = ref<SshAlias[]>(cachedAliases)
 const aliasError = ref('')
 const builtin = c(() => !!props.host?.builtin)
 const close = () => emit('update:visible', false)
@@ -31,7 +32,7 @@ watch(
   () => props.visible,
   async (v, _, onCleanup) => {
     if (!v) return
-    aliases.value = []
+    aliases.value = cachedAliases
     aliasError.value = ''
     const h = props.host
     form.value = h
@@ -49,7 +50,7 @@ watch(
     let live = true
     onCleanup(() => (live = false))
     await api.listSshAliases().then(
-      (f) => live && (aliases.value = f),
+      (f) => live && ((cachedAliases = f), (aliases.value = f)),
       (e) => live && (aliasError.value = String(e)),
     )
   },
