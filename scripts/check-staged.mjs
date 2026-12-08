@@ -4,119 +4,76 @@ import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const [pathsFile, prettier] = process.argv.slice(2)
-const { analyzeSource, collectFiles, compareBaseline, loadBaseline } =
-  await import(pathToFileURL(resolve('scripts/check-comments.mjs')))
+const mod = await import(pathToFileURL(resolve('scripts/check-comments.mjs')))
 const files = readFileSync(pathsFile, 'utf8')
   .split('\0')
-  .filter(
-    (file) => file && lstatSync(file, { throwIfNoEntry: false })?.isFile(),
-  )
+  .filter((f) => f && lstatSync(f, { throwIfNoEntry: false })?.isFile())
 const staged = new Set(files)
-const sources = collectFiles('.').filter((file) => staged.has(file))
 const rows = Object.fromEntries(
-  sources.map((file) => [
-    file,
-    analyzeSource(file, readFileSync(file, 'utf8')),
-  ]),
+  mod
+    .collectFiles('.')
+    .filter((f) => staged.has(f))
+    .map((f) => [f, mod.analyzeSource(f, readFileSync(f, 'utf8'))]),
 )
-
-const violations = compareBaseline(
+const viol = mod.compareBaseline(
   rows,
-  loadBaseline('scripts/comment-baseline.json'),
+  mod.loadBaseline('scripts/comment-baseline.json'),
 )
-for (const { file, actual, allowed } of violations) {
+for (const { file, actual, allowed } of viol)
   console.error(`${file}：暂存内容有 ${actual} 行注释，基线为 ${allowed} 行。`)
-}
 
-let failed = violations.length > 0
+let failed = viol.length > 0
+const run = (cmd, args, msg) => {
+  const r = spawnSync(cmd, args, { stdio: 'inherit' })
+  if (r.status !== 0) (console.error(r.error ?? msg), (failed = true))
+}
 const rustFiles = files.filter(
-  (file) => file.startsWith('src-tauri/') && file.endsWith('.rs'),
+  (f) => f.startsWith('src-tauri/') && f.endsWith('.rs'),
 )
-
-if (rustFiles.length > 0) {
-  const manifest = 'src-tauri/Cargo.toml'
-  const metadata = JSON.parse(
-    execFileSync(
-      'cargo',
-      [
-        'metadata',
-        '--offline',
-        '--no-deps',
-        '--format-version',
-        '1',
-        '--manifest-path',
-        manifest,
-      ],
-      { encoding: 'utf8' },
-    ),
-  )
-  const { edition } = metadata.packages.find(
-    (pkg) => pkg.manifest_path === `${process.cwd()}/${manifest}`,
-  )
-  const defaultConfig = join(dirname(pathsFile), 'rustfmt.toml')
-  writeFileSync(defaultConfig, '')
-  const filesByConfig = new Map()
-  for (const file of rustFiles) {
-    const config = rustConfigFor(file) ?? defaultConfig
-    if (!filesByConfig.has(config)) filesByConfig.set(config, [])
-    filesByConfig.get(config).push(file)
+const cfgFor = (file) => {
+  for (let d = dirname(file); ; d = dirname(d)) {
+    for (const n of ['.rustfmt.toml', 'rustfmt.toml'])
+      if (existsSync(join(d, n))) return join(d, n)
+    if (d === '.') return undefined
   }
-  for (const [config, paths] of filesByConfig) {
-    const rust = spawnSync(
+}
+
+if (rustFiles.length) {
+  const m = 'src-tauri/Cargo.toml'
+  const a = 'metadata --offline --no-deps --format-version 1 --manifest-path'
+  const meta = JSON.parse(
+    execFileSync('cargo', [...a.split(' '), m], { encoding: 'utf8' }),
+  )
+  const { edition } = meta.packages.find(
+    (p) => p.manifest_path === `${process.cwd()}/${m}`,
+  )
+  const defCfg = join(dirname(pathsFile), 'rustfmt.toml')
+  writeFileSync(defCfg, '')
+  const byCfg = new Map()
+  for (const f of rustFiles) {
+    const c = cfgFor(f) ?? defCfg
+    ;(byCfg.get(c) ?? byCfg.set(c, []).get(c)).push(f)
+  }
+  for (const [c, ps] of byCfg) {
+    const ra = ['--check', '--edition', edition, '--config-path', c]
+    run(
       'rustfmt',
-      [
-        '--check',
-        '--edition',
-        edition,
-        '--config-path',
-        config,
-        '--config',
-        'skip_children=true',
-        ...paths,
-      ],
-      { stdio: 'inherit' },
+      [...ra, '--config', 'skip_children=true', ...ps],
+      '请用 cargo fmt 修复 Rust 格式并重新暂存。',
     )
-    if (rust.status !== 0) {
-      console.error(rust.error ?? '请用 cargo fmt 修复 Rust 格式并重新暂存。')
-      failed = true
-    }
   }
 }
 
-function rustConfigFor(file) {
-  let directory = dirname(file)
-  for (;;) {
-    for (const name of ['.rustfmt.toml', 'rustfmt.toml']) {
-      const path = join(directory, name)
-      if (existsSync(path)) return path
-    }
-    if (directory === '.') return undefined
-    directory = dirname(directory)
-  }
-}
-
-if (files.length > 0) {
-  const config = existsSync('prettier.config.mjs')
+if (files.length) {
+  const c = existsSync('prettier.config.mjs')
     ? ['--config', './prettier.config.mjs']
     : ['--no-config']
-  const format = spawnSync(
+  const pa = [prettier, '--check', '--ignore-unknown', ...c]
+  run(
     process.execPath,
-    [
-      prettier,
-      '--check',
-      '--ignore-unknown',
-      ...config,
-      ...files.map((file) => `./${file}`),
-    ],
-    { stdio: 'inherit' },
+    [...pa, ...files.map((f) => `./${f}`)],
+    '请修复 Prettier 格式并重新暂存。缺少依赖时先运行 pnpm install。',
   )
-  if (format.status !== 0) {
-    console.error(
-      format.error ??
-        '请修复 Prettier 格式并重新暂存。缺少依赖时先运行 pnpm install。',
-    )
-    failed = true
-  }
 }
 
 if (failed) process.exitCode = 1

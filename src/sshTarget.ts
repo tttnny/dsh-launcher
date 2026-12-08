@@ -1,28 +1,25 @@
-const targetHelp =
+const help =
   'SSH 目标只接受 SSH 别名、主机名或 user@host，可用 -p 2222 指定端口。请移除额外选项，密钥或跳板等连接设置可写进 ~/.ssh/config，再填写对应别名。'
+const unb = (h: string) =>
+  h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h
 
-function unbracket(host: string): string {
-  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+export function sshDestination(w: string) {
+  const at = w.indexOf('@') + 1
+  return w.slice(0, at) + unb(w.slice(at))
 }
 
-export function sshDestination(word: string): string {
-  const at = word.indexOf('@') + 1
-  return word.slice(0, at) + unbracket(word.slice(at))
-}
-
-function validDestination(destination: string): boolean {
-  const name = (part: string) =>
-    !part.startsWith('-') && /^[\p{Alphabetic}\p{Number}_.+-]+$/u.test(part)
-  const [first = '', second, ...remaining] = destination.split('@')
-  if (remaining.length || (second !== undefined && !name(first))) return false
-
-  const host = second ?? first
-  if (name(host)) return true
-  const [address = '', scope, ...rest] = unbracket(host).split('%')
-  if (rest.length || (scope !== undefined && !name(scope))) return false
-  if (!address.includes(':') || !/^[a-f0-9:.]+$/i.test(address)) return false
+function validDest(dest: string) {
+  const ok = (s: string) =>
+    !s.startsWith('-') && /^[\p{Alphabetic}\p{Number}_.+-]+$/u.test(s)
+  const [a = '', b, ...more] = dest.split('@')
+  if (more.length || (b !== undefined && !ok(a))) return false
+  const host = b ?? a
+  if (ok(host)) return true
+  const [addr = '', sc, ...rest] = unb(host).split('%')
+  if (rest.length || (sc !== undefined && !ok(sc))) return false
+  if (!addr.includes(':') || !/^[a-f0-9:.]+$/i.test(addr)) return false
   try {
-    new URL(`http://[${address}]`)
+    new URL(`http://[${addr}]`)
     return true
   } catch {
     return false
@@ -30,37 +27,22 @@ function validDestination(destination: string): boolean {
 }
 
 export function sshTargetError(target: string): string | null {
-  const trimmed = target.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
-  if (/[^\S \t]/u.test(trimmed)) return targetHelp
-  const words = trimmed.split(/[ \t]+/)
-  const [first = '', second = '', third = ''] = words
-  let destination: string
-  let port: string | undefined
-
-  if (words.length === 1) {
-    destination = first
-  } else if (words.length === 3 && first === '-p') {
-    destination = third
-    port = second
-  } else if (words.length === 3 && second === '-p') {
-    destination = first
-    port = third
-  } else if (words.length === 2 && first.startsWith('-p')) {
-    destination = second
-    port = first.slice(2)
-  } else if (words.length === 2 && second.startsWith('-p')) {
-    destination = first
-    port = second.slice(2)
-  } else {
-    return targetHelp
+  const t = target.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+  if (/[^\S \t]/u.test(t)) return help
+  const [a = '', b = '', c = '', ...extra] = t.split(/[ \t]+/)
+  if (extra.length) return help
+  let [dest, port]: [string, string | undefined] = [a, undefined]
+  if (c) {
+    if (a === '-p') [port, dest] = [b, c]
+    else if (b === '-p') port = c
+    else return help
+  } else if (b) {
+    if (a.startsWith('-p')) [port, dest] = [a.slice(2), b]
+    else if (b.startsWith('-p')) port = b.slice(2)
+    else return help
   }
-
-  if (!validDestination(destination)) return targetHelp
-  if (
-    port !== undefined &&
-    (!/^\d+$/.test(port) || +port < 1 || +port > 65535)
-  ) {
+  if (!validDest(dest)) return help
+  if (port !== undefined && (!/^\d+$/.test(port) || +port < 1 || +port > 65535))
     return 'SSH 目标的端口必须是 1 到 65535 的整数，例如 user@host -p 2222。'
-  }
   return null
 }

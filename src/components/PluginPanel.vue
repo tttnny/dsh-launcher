@@ -1,573 +1,353 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed as c, onBeforeUnmount, onMounted, reactive, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
-import { LOCAL_HOST_ID } from '@/api/types'
-import type {
-  BundleItem,
-  ChangeOutcome,
-  DshInstance,
-  PluginView,
-} from '@/api/types'
+import { LOCAL_HOST_ID, type BundleItem, type ChangeOutcome } from '@/api/types'
+import type { DshInstance, PluginView } from '@/api/types'
 import { useLauncherStore } from '@/stores/launcher'
-import { preferredProfile, useProfiles } from '@/composables/useProfiles'
-import { useAction } from '@/composables/useAction'
-import DlIcon from '@/components/DlIcon.vue'
-import BundleRow from '@/components/BundleRow.vue'
+import {
+  confirm,
+  preferredProfile,
+  useAction,
+  useProfiles,
+} from '@/composables'
+import { I, B, N } from '@/components/ui'
 
 const props = defineProps<{ instance: DshInstance }>()
-
 const store = useLauncherStore()
 const { loadForHome } = useProfiles()
-
-const view = ref<PluginView | null>(null)
-const loading = ref(false)
-const loadError = ref('')
-const profileList = ref<string[]>([])
-const profilesLoaded = ref(false)
-const profileError = ref('')
-
-const status = computed(() => store.statusOf(props.instance.id))
-const connectionError = computed(() =>
-  store.hostUnavailable(props.instance.host_id ?? LOCAL_HOST_ID),
-)
-const starting = computed(() => status.value.state === 'starting')
-const mode = computed(() => view.value?.mode ?? '')
-const managed = computed(() => mode.value === 'managed')
-const bundles = computed<BundleItem[]>(() => view.value?.bundles ?? [])
-const reason = computed(() => view.value?.reason ?? '')
-
-const currentProfile = computed(() => {
-  const st = status.value
-  if ((st.state === 'running' || st.state === 'starting') && st.profile)
-    return st.profile
-  const inst = props.instance
-  const list = profileList.value
-  if (profilesLoaded.value) {
-    return preferredProfile(inst, list) ?? list[0] ?? ''
-  }
-  return inst.default_profile ?? inst.last_profile ?? ''
+const s = reactive({
+  view: null as PluginView | null,
+  loading: false,
+  loadErr: '',
+  profList: [] as string[],
+  profLoaded: false,
+  profErr: '',
+  shippedOpen: false,
+  restartId: null as string | null,
+  pending: {} as Record<string, boolean>,
 })
-
-let loadRequest = 0
-
+let reqSeq = 0
+const inst = c(() => props.instance)
+const st = c(() => store.statusOf(inst.value.id))
+const connErr = c(() =>
+  store.hostUnavailable(inst.value.host_id ?? LOCAL_HOST_ID),
+)
+const mode = c(() => s.view?.mode ?? '')
+const managed = c(() => mode.value === 'managed')
+const bundles = c(() => s.view?.bundles ?? [])
+const own = c(() => bundles.value.filter((b) => b.removable))
+const shipped = c(() => bundles.value.filter((b) => !b.removable))
+const locked = c(() => Object.keys(s.pending).length > 0)
+const needRestart = c(
+  () => mode.value === 'adopted' && st.value.state === 'running',
+)
+const profile = c(() =>
+  (st.value.state === 'running' || st.value.state === 'starting') &&
+  st.value.profile
+    ? st.value.profile
+    : s.profLoaded
+      ? (preferredProfile(inst.value, s.profList) ?? s.profList[0] ?? '')
+      : (inst.value.default_profile ?? inst.value.last_profile ?? ''),
+)
 async function load(force = false) {
-  const request = ++loadRequest
-  loadError.value = ''
-  profileError.value = ''
-  view.value = null
-  if (starting.value) {
-    loading.value = false
-    return
-  }
-  if (!force && connectionError.value) {
-    loading.value = false
-    loadError.value = connectionError.value
-    return
-  }
-  loading.value = true
+  const req = ++reqSeq
+  Object.assign(s, { loadErr: '', profErr: '', view: null })
+  if (st.value.state === 'starting') return (s.loading = false)
+  if (!force && connErr.value)
+    return ((s.loading = false), (s.loadErr = connErr.value))
+  s.loading = true
   try {
-    const list = await loadForHome(props.instance.home_id)
-    if (request !== loadRequest) return
-    if (list) {
-      profileList.value = list
-      profilesLoaded.value = true
-    } else {
-      profileError.value = '读不到这个数据目录的配置'
-    }
-    if (!currentProfile.value) return
-    const result = await api.listPlugins(
-      props.instance.home_id,
-      currentProfile.value,
-      props.instance.id,
+    const list = await loadForHome(inst.value.home_id)
+    if (req !== reqSeq) return
+    list
+      ? Object.assign(s, { profList: list, profLoaded: true })
+      : (s.profErr = '读不到这个数据目录的配置')
+    if (!profile.value) return
+    const res = await api.listPlugins(
+      inst.value.home_id,
+      profile.value,
+      inst.value.id,
     )
-    if (request === loadRequest) view.value = result
+    if (req === reqSeq) s.view = res
   } catch (e) {
-    if (request === loadRequest) loadError.value = String(e)
+    if (req === reqSeq) s.loadErr = String(e)
   } finally {
-    if (request === loadRequest) loading.value = false
+    if (req === reqSeq) s.loading = false
   }
 }
-
 onMounted(() => void load())
-onBeforeUnmount(() => {
-  loadRequest++
-})
-
-const statusKey = computed(() =>
-  store
-    .instancesOfHome(props.instance.home_id)
-    .map((instance) => {
-      const status = store.statusOf(instance.id)
-      return `${instance.id}:${status.state}:${status.profile ?? ''}:${!!(status.url || status.remote_url)}`
-    })
-    .join('|'),
+onBeforeUnmount(() => reqSeq++)
+watch(
+  [
+    c(() =>
+      store
+        .instancesOfHome(inst.value.home_id)
+        .map((i) => {
+          const x = store.statusOf(i.id)
+          return `${i.id}:${x.state}:${x.profile ?? ''}:${!!(x.url || x.remote_url)}`
+        })
+        .join('|'),
+    ),
+    connErr,
+  ],
+  () => void load(),
 )
-watch([statusKey, connectionError], () => void load())
-
-const restartForManagement = computed(
-  () => mode.value === 'adopted' && status.value.state === 'running',
-)
-
-const fixAction = useAction(async () => {
-  const st = status.value
-  const id = props.instance.id
-  if (st.state === 'starting') return false
-  if (st.state === 'unreachable' || mode.value === 'unreachable') {
+const fixAct = useAction(async () => {
+  const id = inst.value.id
+  if (st.value.state === 'starting') return false
+  if (st.value.state === 'unreachable' || mode.value === 'unreachable')
     await api.refreshInstanceStatus(id)
-    return true
+  else if (needRestart.value) await api.restartInstance(id)
+  else if (st.value.state !== 'running') {
+    if (!profile.value)
+      throw new Error('这个数据目录还没有 Profile，先在「数据」页创建配置')
+    await api.startInstance(id, profile.value)
   }
-  if (restartForManagement.value) {
-    await api.restartInstance(id)
-    return true
-  }
-  if (st.state === 'running') {
-    return true
-  }
-  const profile = currentProfile.value
-  if (!profile)
-    throw new Error('这个数据目录还没有 Profile，先在「数据」页创建配置')
-  await api.startInstance(id, profile)
   return true
 })
-
-async function fix() {
-  const ok = await fixAction.run()
-  if (ok !== true) return
-  await load(true)
-}
-
-const fixLabel = computed(() => {
-  const st = status.value
-  if (restartForManagement.value) return '重启实例'
-  if (
-    mode.value === 'unreachable' ||
-    st.state === 'unreachable' ||
-    st.state === 'running'
-  )
-    return '重试'
-  return '启动实例'
-})
-
-const bannerTitle = computed(() => {
-  switch (mode.value) {
-    case 'unreachable':
-      return '主机不可达'
-    case 'adopted':
-      return '需要重启实例'
-    default:
-      return status.value.state === 'running'
+const runFix = () => void fixAct.run().then((ok) => ok === true && load(true))
+const fixLbl = c(() =>
+  needRestart.value
+    ? '重启实例'
+    : mode.value === 'unreachable' ||
+        st.value.state === 'unreachable' ||
+        st.value.state === 'running'
+      ? '重试'
+      : '启动实例',
+)
+const banTitle = c(() =>
+  mode.value === 'unreachable'
+    ? '主机不可达'
+    : mode.value === 'adopted'
+      ? '需要重启实例'
+      : st.value.state === 'running'
         ? '补丁层管理尚未就绪'
-        : '实例没有在运行'
-  }
-})
-
-const bannerText = computed(() => {
-  if (reason.value) return reason.value
-  switch (mode.value) {
-    case 'unreachable':
-      return '这台机器现在连不上，读不到这个实例的插件；恢复连接后点「重试」。'
-    case 'adopted':
-      return '这个实例的插件管理还没有交给启动器，重启一次即可接管。'
-    default:
-      return '启动这个实例后，才能在这里管理它的补丁层。'
-  }
-})
-
-const showBanner = computed(
-  () => !!view.value && !managed.value && !loading.value,
+        : '实例没有在运行',
 )
-
-const noProfile = computed(
-  () =>
-    !loading.value &&
-    !view.value &&
-    !loadError.value &&
-    !profileError.value &&
-    !currentProfile.value,
+const nameOf = (id?: string | null) =>
+  id ? (store.instanceById(id)?.name ?? id) : ''
+const responder = c(() =>
+  s.view?.instanceId && s.view.instanceId !== inst.value.id
+    ? nameOf(s.view.instanceId)
+    : '',
 )
-
-type Tone = 'success' | 'warning' | 'info'
-
-function applicationOutcome(application: string): {
-  tone: Tone
-  label: string
-} {
-  switch (application) {
-    case 'applied':
-      return { tone: 'success', label: '已生效' }
-    case 'restart-required':
-      return { tone: 'success', label: '需重启该实例后生效' }
-    case 'overridden':
-      return {
-        tone: 'warning',
-        label: '已被更高优先级的层覆盖，本次改动不生效',
-      }
-    case 'failed':
-      return { tone: 'warning', label: '改动已记录但未能生效' }
-    case 'cancelled':
-      return { tone: 'info', label: '已取消' }
-    default:
-      return { tone: 'warning', label: `实例返回了未知结果：${application}` }
-  }
-}
-
-function renderOutcome(
-  o: ChangeOutcome,
-  success?: { applied: string; restartRequired: string },
-): { tone: Tone; message: string } {
-  if (!o.changed) {
-    const why = o.diagnostic?.trim()
-    return { tone: 'warning', message: why ? `未能改动：${why}` : '未能改动' }
-  }
-  const { tone, label } = applicationOutcome(o.application)
-  if (o.application === 'applied' && success)
-    return { tone, message: success.applied }
-  if (o.application === 'restart-required' && success) {
-    return { tone, message: success.restartRequired }
-  }
-  if (o.application === 'failed') {
-    const detail = o.diagnostic?.trim()
-    if (detail) return { tone, message: `${label}：${detail}` }
-  }
-  return { tone, message: label }
-}
-
-function showOutcome({ tone, message }: { tone: Tone; message: string }) {
-  if (tone === 'success') Message.success(message)
-  else if (tone === 'info') Message.info(message)
-  else Message.warning(message)
-}
-
-const responderName = computed(() => {
-  const id = view.value?.instanceId
-  return id && id !== props.instance.id
-    ? (store.instanceById(id)?.name ?? id)
-    : ''
-})
-const restartTarget = ref<string | null>(null)
-const restartTargetName = computed(() => {
-  const id = restartTarget.value
-  return id ? (store.instanceById(id)?.name ?? id) : ''
-})
-const restartTargetRunning = computed(
-  () =>
-    !!restartTarget.value &&
-    store.statusOf(restartTarget.value).state === 'running',
-)
-const restartResponderAction = useAction(
-  async (instanceId: string) => {
-    await api.restartInstance(instanceId)
-    if (restartTarget.value === instanceId) restartTarget.value = null
-    return true
-  },
+const restartAct = useAction(
+  async (id: string) => (
+    await api.restartInstance(id),
+    s.restartId === id && (s.restartId = null)
+  ),
   { success: () => '已重启提供补丁层管理的实例' },
 )
-
-function reportOutcome(
-  outcome: ChangeOutcome,
-  success?: { applied: string; restartRequired: string },
-) {
-  if (outcome.changed && outcome.application === 'restart-required') {
-    restartTarget.value = outcome.instanceId ?? null
-    if (!restartTarget.value) {
-      Message.warning('改动需要重启后生效，未能确认处理改动的实例')
-      return
-    }
-  }
-  showOutcome(renderOutcome(outcome, success))
-}
-
-const ownLayers = computed(() => bundles.value.filter((b) => b.removable))
-const shippedLayers = computed(() => bundles.value.filter((b) => !b.removable))
-const mountedCount = computed(
-  () => bundles.value.filter((b) => b.enabled).length,
+const noRestart = c(
+  () =>
+    !s.restartId ||
+    store.statusOf(s.restartId).state !== 'running' ||
+    restartAct.on,
 )
-const shippedOpen = ref(false)
-
-const bundlePending = ref<Record<string, boolean>>({})
-const locked = computed(() => Object.keys(bundlePending.value).length > 0)
-
-function bundleName(b: BundleItem): string {
-  return b.title?.trim() || b.name
+function report(o: ChangeOutcome, verb: string, name: string) {
+  if (o.changed && o.application === 'restart-required') {
+    s.restartId = o.instanceId ?? null
+    if (!s.restartId)
+      return Message.warning('改动需要重启后生效，未能确认处理改动的实例')
+  }
+  const d = o.diagnostic?.trim()
+  if (!o.changed) return Message.warning(d ? `未能改动：${d}` : '未能改动')
+  const a = o.application
+  if (a === 'applied') Message.success(`${verb}补丁层「${name}」`)
+  else if (a === 'restart-required')
+    Message.success(`${verb}补丁层「${name}」，需重启实例后生效`)
+  else if (a === 'overridden')
+    Message.warning('已被更高优先级的层覆盖，本次改动不生效')
+  else if (a === 'cancelled') Message.info('已取消')
+  else if (a === 'failed')
+    Message.warning(d ? `改动已记录但未能生效：${d}` : '改动已记录但未能生效')
+  else Message.warning(`实例返回了未知结果：${a}`)
 }
-
-async function toggleBundle(b: BundleItem, enabled: boolean) {
-  bundlePending.value = { ...bundlePending.value, [b.name]: true }
+async function mutate(
+  b: BundleItem,
+  verb: string,
+  op: () => Promise<ChangeOutcome>,
+) {
+  s.pending[b.name] = true
   try {
-    const outcome = await api.setBundleEnabled({
-      homeId: props.instance.home_id,
-      profile: currentProfile.value,
-      instanceId: props.instance.id,
-      name: b.name,
-      enabled,
-    })
-    reportOutcome(outcome, {
-      applied: `已更新补丁层「${bundleName(b)}」`,
-      restartRequired: `已更新补丁层「${bundleName(b)}」，需重启实例后生效`,
-    })
-    await load()
+    report(await op(), verb, b.title?.trim() || b.name)
   } catch (e) {
     Message.error(String(e))
-    await load()
   } finally {
-    const next = { ...bundlePending.value }
-    delete next[b.name]
-    bundlePending.value = next
+    await load()
+    delete s.pending[b.name]
   }
 }
-
-async function removeBundle(b: BundleItem) {
-  bundlePending.value = { ...bundlePending.value, [b.name]: true }
-  try {
-    const outcome = await api.removeBundle({
-      homeId: props.instance.home_id,
-      profile: currentProfile.value,
-      instanceId: props.instance.id,
-      name: b.name,
-    })
-    reportOutcome(outcome, {
-      applied: `已移除补丁层「${bundleName(b)}」`,
-      restartRequired: `已移除补丁层「${bundleName(b)}」，需重启实例后生效`,
-    })
-    await load()
-  } catch (e) {
-    Message.error(String(e))
-    await load()
-  } finally {
-    const next = { ...bundlePending.value }
-    delete next[b.name]
-    bundlePending.value = next
-  }
-}
+const arg = (b: BundleItem) => ({
+  homeId: inst.value.home_id,
+  profile: profile.value,
+  instanceId: inst.value.id,
+  name: b.name,
+})
+const onToggle = (b: BundleItem, v: unknown) =>
+  mutate(b, '已更新', () =>
+    api.setBundleEnabled({ ...arg(b), enabled: v === true }),
+  )
+const askRm = (b: BundleItem) =>
+  confirm(
+    `移除补丁层「${b.title?.trim() || b.name}」？`,
+    '它带来的条目与配置会一起消失，这个 Profile 也不再依赖该包。本地 link 指向的源码目录不受影响。',
+    '移除',
+    () => mutate(b, '已移除', () => api.removeBundle(arg(b))),
+    true,
+  )
+const groups = c(() =>
+  managed.value
+    ? [
+        { items: own.value, tone: 'own' },
+        {
+          items: s.shippedOpen ? shipped.value : [],
+          tone: 'shipped',
+          toggle: true,
+        },
+      ]
+    : [{ items: bundles.value, tone: 'own' }],
+)
+const roTip = (b: BundleItem) =>
+  b.readOnlyReason === 'management-required'
+    ? '这个补丁层撑着 DSH 自己的插件管理，只能停用，不能移除'
+    : undefined
 </script>
 
 <template>
   <section class="section plugin-panel">
-    <div v-if="starting" class="surface surface--pad muted" role="status">
+    <div v-if="st.state === 'starting'" class="surface pad muted" role="status">
       实例正在启动，启动后会自动读取插件。
     </div>
-
-    <div v-else-if="loading && !view" class="surface surface--pad muted">
+    <div v-else-if="s.loading && !s.view" class="surface pad muted">
       正在读取插件…
     </div>
-
-    <div v-else-if="profileError && !view" class="notice notice--danger">
-      <DlIcon name="alert" :size="14" />
-      <div class="notice-body">
-        <div class="notice-title">读不到这个数据目录的配置</div>
-        <div>{{ profileError }}</div>
-      </div>
-      <button class="btn btn--quiet btn--sm" @click="load(true)">重试</button>
-    </div>
-
-    <div v-else-if="loadError" class="notice notice--danger">
-      <DlIcon name="alert" :size="14" />
-      <div class="notice-body">
-        <div class="notice-title">读不到插件列表</div>
-        <div>{{ loadError }}</div>
-      </div>
-      <button class="btn btn--quiet btn--sm" @click="load(true)">重试</button>
-    </div>
-
-    <div v-else-if="noProfile" class="notice notice--info">
-      <DlIcon name="profile" :size="14" />
-      <div class="notice-body">
-        <div class="notice-title">这个数据目录还没有 Profile</div>
-      </div>
-    </div>
-
+    <N
+      v-else-if="(s.profErr && !s.view) || s.loadErr"
+      k="danger"
+      ic="alert"
+      :t="s.loadErr ? '读不到插件列表' : '读不到这个数据目录的配置'"
+      :m="s.loadErr || s.profErr"
+      b="重试"
+      @act="load(true)"
+    />
+    <N
+      v-else-if="!s.loading && !s.view && !profile"
+      k="info"
+      ic="profile"
+      t="这个数据目录还没有 Profile"
+    />
     <template v-else>
-      <div
-        v-if="showBanner"
-        class="notice"
-        :class="mode === 'unreachable' ? 'notice--warn' : 'notice--info'"
+      <N
+        v-if="s.view && !managed && !s.loading"
+        :k="mode === 'unreachable' ? 'warn' : 'info'"
+        ic="alert"
+        :t="banTitle"
       >
-        <DlIcon name="alert" :size="14" />
-        <div class="notice-body">
-          <div class="notice-title">{{ bannerTitle }}</div>
-        </div>
-        <button
-          class="btn btn--quiet btn--sm"
-          :disabled="fixAction.busy['*']"
-          @click="fix"
-        >
-          <DlIcon name="refresh" :size="13" />
-          {{ fixLabel }}
-        </button>
+        <B v="q" s ic="refresh" :off="fixAct.on" @click="runFix">{{
+          fixLbl
+        }}</B>
+      </N>
+      <div v-if="managed && responder" class="notice notice--info">
+        <span>由实例「{{ responder }}」提供补丁层管理。</span>
       </div>
-
-      <div v-if="managed && responderName" class="notice notice--info">
-        <span>由实例「{{ responderName }}」提供补丁层管理。</span>
-      </div>
-
-      <div v-if="restartTarget" class="notice notice--info">
-        <DlIcon name="restart" :size="14" />
-        <div class="notice-body">
-          <div class="notice-title">
-            请重启实例「{{ restartTargetName }}」以应用补丁层改动。
-          </div>
-        </div>
-        <button
-          class="btn btn--quiet btn--sm"
-          :disabled="
-            !restartTargetRunning || !!restartResponderAction.busy['*']
-          "
-          @click="restartResponderAction.run(restartTarget)"
-        >
-          重启实例
+      <N
+        v-if="s.restartId"
+        k="info"
+        ic="restart"
+        :t="`请重启实例「${nameOf(s.restartId)}」以应用补丁层改动。`"
+        b="重启实例"
+        :off="noRestart"
+        @act="restartAct.run(s.restartId)"
+      >
+        <button class="icon-btn" title="关闭" @click="s.restartId = null">
+          <I name="close" :size="12" />
         </button>
-        <button class="icon-btn" title="关闭" @click="restartTarget = null">
-          <DlIcon name="close" :size="12" />
-        </button>
-      </div>
-
-      <template v-if="managed">
+      </N>
+      <template v-if="managed || bundles.length">
         <div class="section-head">
-          <span class="section-title">补丁层</span>
-          <span class="section-hint tnum">
-            已启用 {{ mountedCount }} / {{ bundles.length }}
-          </span>
+          <span class="section-title">{{
+            managed ? '补丁层' : '这个 Profile 装了什么'
+          }}</span>
         </div>
-
         <div class="surface">
-          <div class="group-head">
-            你添加的
-            <span class="group-count tnum">{{ ownLayers.length }}</span>
-          </div>
-          <div v-if="ownLayers.length === 0" class="group-empty">
-            没有你自己添加的补丁层
-          </div>
-          <BundleRow
-            v-for="b in ownLayers"
-            :key="b.name"
-            tone="own"
-            :bundle="b"
-            :pending="!!bundlePending[b.name]"
-            :managed="managed"
-            :locked="locked"
-            @toggle="(on) => toggleBundle(b, on)"
-            @remove="removeBundle(b)"
-          />
-
-          <template v-if="shippedLayers.length">
-            <button
-              class="group-head is-toggle"
-              type="button"
-              @click="shippedOpen = !shippedOpen"
-            >
-              <DlIcon
-                name="chevron-down"
-                :size="13"
-                class="group-chev"
-                :class="{ 'is-open': shippedOpen }"
-              />
-              随 DSH 发布
-              <span class="group-count tnum">{{ shippedLayers.length }}</span>
-            </button>
-            <template v-if="shippedOpen">
-              <BundleRow
-                v-for="b in shippedLayers"
-                :key="b.name"
-                tone="shipped"
-                :bundle="b"
-                :pending="!!bundlePending[b.name]"
-                :managed="managed"
-                :locked="locked"
-                @toggle="(on) => toggleBundle(b, on)"
-                @remove="removeBundle(b)"
-              />
-            </template>
+          <template v-if="managed">
+            <div class="group-head">
+              你添加的<span class="group-count tnum">{{ own.length }}</span>
+            </div>
+            <div v-if="!own.length" class="group-empty">
+              没有你自己添加的补丁层
+            </div>
           </template>
-        </div>
-      </template>
-
-      <template v-else-if="bundles.length">
-        <div class="section-head">
-          <span class="section-title">这个 Profile 装了什么</span>
-          <span class="section-hint tnum">
-            已启用 {{ mountedCount }} / {{ bundles.length }}
-          </span>
-        </div>
-        <div class="surface">
-          <BundleRow
-            v-for="b in bundles"
-            :key="b.name"
-            tone="own"
-            :bundle="b"
-            :pending="false"
-            :managed="false"
-            :locked="false"
-          />
+          <template v-for="g in groups" :key="g.tone">
+            <button
+              v-if="g.toggle && shipped.length"
+              class="group-head is-toggle"
+              @click="s.shippedOpen = !s.shippedOpen"
+            >
+              <I
+                name="chevron-down"
+                class="group-chev"
+                :class="s.shippedOpen && 'is-open'"
+              />随 DSH 发布<span class="group-count tnum">{{
+                shipped.length
+              }}</span>
+            </button>
+            <div
+              v-for="b in g.items"
+              :key="b.name"
+              class="list-row bundle-row"
+              :class="`is-${g.tone}`"
+            >
+              <span
+                class="bundle-dot"
+                :class="{ 'is-on': b.enabled, 'is-bad': !!b.errorCode }"
+              />
+              <div class="row-main">
+                <div class="row-title">
+                  <span
+                    class="ellipsis bundle-name"
+                    :class="!b.title?.trim() && 'mono'"
+                    >{{ b.title?.trim() || b.name }}</span
+                  >
+                  <span v-if="b.version" class="tag mono">{{ b.version }}</span>
+                  <span v-if="roTip(b)" class="tag" :title="roTip(b)"
+                    >DSH 自身依赖</span
+                  >
+                  <span v-if="b.availability === 'missing'" class="tag tw"
+                    >包文件读不到</span
+                  >
+                  <span
+                    v-else-if="b.errorCode"
+                    class="tag tw"
+                    :title="b.errorCode"
+                    >加载失败</span
+                  >
+                </div>
+              </div>
+              <div class="row-actions">
+                <a-switch
+                  :model-value="b.enabled"
+                  :loading="!!s.pending[b.name]"
+                  :disabled="!managed || locked"
+                  size="small"
+                  @change="(v) => onToggle(b, v)"
+                />
+                <B
+                  v-if="managed && b.removable"
+                  v="d"
+                  s
+                  ic="trash"
+                  :off="s.pending[b.name] || locked"
+                  @click="askRm(b)"
+                  >移除</B
+                >
+              </div>
+            </div>
+          </template>
         </div>
       </template>
     </template>
   </section>
 </template>
-
-<style lang="scss" scoped>
-.plugin-panel .notice + .notice {
-  margin-top: 12px;
-}
-
-.plugin-panel .notice + .section-head,
-.plugin-panel .notice + .surface {
-  margin-top: 16px;
-}
-
-.group-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 9px 16px;
-  border: none;
-  border-top: 1px solid var(--dl-line);
-  background: var(--dl-surface-2);
-  color: var(--dl-ink-3);
-  font-family: inherit;
-  font-size: var(--dl-text-sm);
-  font-weight: 600;
-  text-align: left;
-
-  &:first-child {
-    border-top: none;
-  }
-}
-
-.group-head.is-toggle {
-  cursor: pointer;
-
-  &:hover {
-    color: var(--dl-ink);
-  }
-}
-
-.group-count {
-  color: var(--dl-ink-4);
-  font-weight: 400;
-}
-
-.group-chev {
-  flex-shrink: 0;
-  transition: transform var(--dl-slow) var(--dl-ease);
-
-  &.is-open {
-    transform: rotate(180deg);
-  }
-}
-
-.group-empty {
-  padding: 12px 16px;
-  border-top: 1px solid var(--dl-line);
-  color: var(--dl-ink-4);
-  font-size: var(--dl-text-sm);
-}
-
-.plugin-hint {
-  margin: 8px 2px 0;
-  font-size: var(--dl-text-sm);
-  line-height: 1.5;
-  color: var(--dl-ink-3);
-}
-</style>

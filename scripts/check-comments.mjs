@@ -4,13 +4,8 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const NL = String.fromCharCode(10)
-const CR = String.fromCharCode(13)
-const TAB = String.fromCharCode(9)
-const BS = String.fromCharCode(92)
-const BT = String.fromCharCode(96)
-const SPACE = ' '
-const SCAN_ROOTS = [
+const NL = '\n'
+const ROOTS = [
   'src',
   'src-tauri/src',
   'src-tauri/build.rs',
@@ -18,1004 +13,444 @@ const SCAN_ROOTS = [
   'prettier.config.mjs',
   'vite.config.ts',
 ]
-const SCAN_EXTENSIONS = new Set([
-  '.rs',
-  '.ts',
-  '.vue',
-  '.mjs',
-  '.js',
-  '.sh',
-  '.scss',
-])
-const SKIP_DIRS = new Set(['node_modules', 'target', 'dist', '.git'])
-const DEFAULT_BASELINE = 'scripts/comment-baseline.json'
-const IDENT_CHARS =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_$'
-const JS_REGEX_KEYWORDS = [
-  'return',
-  'typeof',
-  'case',
-  'in',
-  'of',
-  'new',
-  'delete',
-  'void',
-  'throw',
-  'do',
-  'else',
-  'instanceof',
-  'yield',
-  'await',
-]
-
-function isSpace(c) {
-  return c === SPACE || c === TAB || c === CR || c === NL
+const EXTS = new Set('.rs .ts .vue .mjs .js .sh .scss'.split(' '))
+const SKIP = new Set('node_modules target dist .git'.split(' '))
+const RX_KW = new Set(
+  'return typeof case in of new delete void throw do else instanceof yield await'.split(
+    ' ',
+  ),
+)
+const isSp = (c) => c === ' ' || c === '\t' || c === '\r' || c === NL
+const isId = (c) => !!c && /[A-Za-z0-9_$]/.test(c)
+const add = (o, style, start, end) => o.push({ style, start, end })
+const sum = (xs, fn = (n) => n) => xs.reduce((a, x) => a + fn(x), 0)
+const skipLine = (s, i, end = s.length) => {
+  const n = s.indexOf(NL, i)
+  return n === -1 || n > end ? end : n
 }
-
-function isIdentChar(c) {
-  return c !== undefined && IDENT_CHARS.includes(c)
+const closeBlock = (s, i, end) => {
+  const c = s.indexOf('*/', i + 2)
+  return c === -1 || c + 2 > end ? end : c + 2
 }
-
-function repoRoot() {
-  return execFileSync('git', ['rev-parse', '--show-toplevel'], {
-    encoding: 'utf8',
-  }).trim()
-}
-
-export function collectFiles(root) {
-  const out = []
-  const visit = (path) => {
-    let entries
-    try {
-      entries = readdirSync(join(root, path), { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      const child = join(path, entry.name)
-      if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) visit(child)
-        continue
-      }
-      if (entry.isFile() && SCAN_EXTENSIONS.has(extname(entry.name)))
-        out.push(child)
-    }
-  }
-  for (const scanRoot of SCAN_ROOTS) {
-    if (extname(scanRoot)) {
-      out.push(scanRoot)
-      continue
-    }
-    visit(scanRoot)
-  }
-  return out.sort()
-}
-
-export function lineStartsOf(source) {
-  const starts = [0]
-  for (let i = 0; i < source.length; i++) {
-    if (source[i] === NL) starts.push(i + 1)
-  }
-  return starts
-}
-
-export function lineOf(starts, offset) {
-  let low = 0
-  let high = starts.length - 1
-  while (low < high) {
-    const mid = (low + high + 1) >> 1
-    if (starts[mid] <= offset) low = mid
-    else high = mid - 1
-  }
-  return low + 1
-}
-
-function scanRust(source) {
-  const comments = []
-  let i = 0
-  while (i < source.length) {
-    const c = source[i]
-    if (c === '/') {
-      if (source[i + 1] === '/') {
-        const doc = source[i + 2] === '/' || source[i + 2] === '!'
-        const start = i
-        while (i < source.length && source[i] !== NL) i++
-        comments.push({ style: doc ? 'doc-line' : 'line', start, end: i })
-        continue
-      }
-      if (source[i + 1] === '*') {
-        const doc = source[i + 2] === '*' || source[i + 2] === '!'
-        const start = i
-        i += 2
-        let depth = 1
-        while (i < source.length && depth > 0) {
-          if (source[i] === '/' && source[i + 1] === '*') {
-            depth++
-            i += 2
-          } else if (source[i] === '*' && source[i + 1] === '/') {
-            depth--
-            i += 2
-          } else i++
-        }
-        comments.push({ style: doc ? 'doc-block' : 'block', start, end: i })
-        continue
-      }
-      i++
-      continue
-    }
-    if (c === '"') {
-      i = skipRustString(source, i)
-      continue
-    }
-    if (c === "'") {
-      i = skipRustQuote(source, i)
-      continue
-    }
-    if ((c === 'r' || c === 'b' || c === 'c') && !isIdentChar(source[i - 1])) {
-      const end = skipRustPrefixed(source, i)
-      if (end > i) {
-        i = end
-        continue
-      }
-    }
-    i++
-  }
-  return comments
-}
-
-function skipRustString(source, start) {
-  let i = start + 1
-  while (i < source.length) {
-    const c = source[i]
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === '"') return i + 1
-    i++
-  }
-  return source.length
-}
-
-function skipRustQuote(source, start) {
-  let i = start + 1
-  if (source[i] === BS) {
-    i++
-    if (source[i] === 'u' && source[i + 1] === '{') {
-      i += 2
-      while (i < source.length && source[i] !== '}') i++
-      if (i < source.length) i++
-    } else {
-      i++
-    }
-    if (source[i] === "'") return i + 1
-    return start + 1
-  }
-  if (source[i] === "'") return i + 1
-  const code = source.codePointAt(i)
-  if (code !== undefined) {
-    const width = code > 0xffff ? 2 : 1
-    if (source[i + width] === "'") return i + width + 1
-  }
-  return start + 1
-}
-
-function skipRustPrefixed(source, start) {
-  const c = source[start]
-  if (c === 'b') {
-    if (source[start + 1] === 'r') {
-      const hashStart = start + 2
-      let j = hashStart
-      while (source[j] === '#') j++
-      if (source[j] === '"') {
-        const close = '"' + source.slice(hashStart, j)
-        const end = source.indexOf(close, j + 1)
-        return end === -1 ? source.length : end + close.length
-      }
-      return start
-    }
-    if (source[start + 1] === '"') return skipRustString(source, start + 1)
-    if (source[start + 1] === "'") return skipRustQuote(source, start + 1)
-    return start
-  }
-  if (c === 'r') {
-    let j = start + 1
-    while (source[j] === '#') j++
-    if (source[j] === '"') {
-      const close = '"' + source.slice(start + 1, j)
-      const end = source.indexOf(close, j + 1)
-      return end === -1 ? source.length : end + close.length
-    }
-    return start
-  }
-  if (c === 'c' && source[start + 1] === '"')
-    return skipRustString(source, start + 1)
-  return start
-}
-
-function regexAllowed(prevChar, prevWord) {
-  if (prevWord) return JS_REGEX_KEYWORDS.includes(prevWord)
-  if (!prevChar) return true
-  return '([{=,:;!&|?+-*%^~<>'.includes(prevChar)
-}
-
-function scanJs(source, start, end) {
-  const comments = []
-  const state = { i: start, end, depth: 0, prevChar: '', prevWord: '' }
-  scanJsRegion(source, state, comments)
-  return comments
-}
-
-function scanJsRegion(source, state, comments) {
-  while (state.i < state.end) {
-    const c = source[state.i]
-    if (c === '}') {
-      if (state.depth === 0) {
-        state.i++
-        return
-      }
-      state.depth--
-      state.prevChar = '}'
-      state.prevWord = ''
-      state.i++
-      continue
-    }
-    if (isSpace(c)) {
-      state.i++
-      continue
-    }
-    if (c === '/' && source[state.i + 1] === '/') {
-      const doc = source[state.i + 2] === '/'
-      const start = state.i
-      while (state.i < state.end && source[state.i] !== NL) state.i++
-      comments.push({ style: doc ? 'doc-line' : 'line', start, end: state.i })
-      continue
-    }
-    if (c === '/' && source[state.i + 1] === '*') {
-      const doc = source[state.i + 2] === '*'
-      const start = state.i
-      state.i += 2
-      while (state.i < state.end) {
-        if (source[state.i] === '*' && source[state.i + 1] === '/') {
-          state.i += 2
-          break
-        }
-        state.i++
-      }
-      comments.push({ style: doc ? 'doc-block' : 'block', start, end: state.i })
-      continue
-    }
-    if (c === '"' || c === "'") {
-      state.i = skipJsQuoted(source, state.i)
-      state.prevChar = c
-      state.prevWord = ''
-      continue
-    }
-    if (c === BT) {
-      state.i = skipJsTemplate(source, state.i, state.end, comments)
-      state.prevChar = BT
-      state.prevWord = ''
-      continue
-    }
-    if (c === '/' && regexAllowed(state.prevChar, state.prevWord)) {
-      const end = skipJsRegex(source, state.i, state.end)
-      if (end > state.i) {
-        state.i = end
-        state.prevChar = 'x'
-        state.prevWord = ''
-        continue
-      }
-    }
-    if (/[A-Za-z_$]/.test(c)) {
-      let end = state.i + 1
-      while (end < state.end && isIdentChar(source[end])) end++
-      state.prevWord = source.slice(state.i, end)
-      state.prevChar = ''
-      state.i = end
-      continue
-    }
-    if (c === '{') {
-      state.depth++
-      state.prevChar = '{'
-      state.prevWord = ''
-      state.i++
-      continue
-    }
-    state.prevChar = c
-    state.prevWord = ''
-    state.i++
-  }
-}
-
-function skipJsQuoted(source, start) {
-  const quote = source[start]
-  let i = start + 1
-  while (i < source.length) {
-    const c = source[i]
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === quote) return i + 1
-    i++
-  }
-  return source.length
-}
-
-function skipJsTemplate(source, start, end, comments) {
-  let i = start + 1
-  while (i < end) {
-    const c = source[i]
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === BT) return i + 1
-    if (c === '$' && source[i + 1] === '{') {
-      const state = { i: i + 2, end, depth: 0, prevChar: '', prevWord: '' }
-      scanJsRegion(source, state, comments)
-      i = state.i
-      continue
-    }
-    i++
+const skipQ = (s, i, end = s.length) => {
+  for (const q = s[i++]; i < end;) {
+    if (s[i] === '\\') i += 2
+    else if (s[i++] === q) return i
   }
   return end
 }
 
-function skipJsRegex(source, start, end) {
-  let i = start + 1
-  let inClass = false
-  while (i < end) {
-    const c = source[i]
-    if (c === BS) {
+export function collectFiles(root) {
+  const out = []
+  const walk = (p) => {
+    try {
+      for (const e of readdirSync(join(root, p), { withFileTypes: true })) {
+        const ch = join(p, e.name)
+        if (e.isDirectory()) SKIP.has(e.name) || walk(ch)
+        else if (e.isFile() && EXTS.has(extname(e.name))) out.push(ch)
+      }
+    } catch {}
+  }
+  for (const r of ROOTS) extname(r) ? out.push(r) : walk(r)
+  return out.sort()
+}
+
+export function lineStartsOf(src) {
+  const s = [0]
+  for (let i = 0; i < src.length; i++) if (src[i] === NL) s.push(i + 1)
+  return s
+}
+
+export function lineOf(starts, off) {
+  let [lo, hi] = [0, starts.length - 1]
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    starts[mid] <= off ? (lo = mid) : (hi = mid - 1)
+  }
+  return lo + 1
+}
+
+function skipRustQuote(s, st) {
+  let i = st + 1
+  if (s[i] === '\\') {
+    const brace = s[++i] === 'u' && s[i + 1] === '{'
+    i = brace ? s.indexOf('}', i + 2) + 1 || s.length : i + 1
+    return s[i] === "'" ? i + 1 : st + 1
+  }
+  if (s[i] === "'") return i + 1
+  const cp = s.codePointAt(i)
+  const w = cp > 0xffff ? 2 : 1
+  return cp !== undefined && s[i + w] === "'" ? i + w + 1 : st + 1
+}
+
+function skipRustRaw(s, st) {
+  let j = st
+  while (s[j] === '#') j++
+  if (s[j] !== '"') return -1
+  const close = '"' + s.slice(st, j)
+  const end = s.indexOf(close, j + 1)
+  return end === -1 ? s.length : end + close.length
+}
+
+function scanRust(s) {
+  const out = []
+  for (let i = 0; i < s.length;) {
+    const [c, n1] = [s[i], s[i + 1]]
+    if (c === '/' && n1 === '/') {
+      const to = skipLine(s, i)
+      add(out, '/!'.includes(s[i + 2]) ? 'doc-line' : 'line', i, to)
+      i = to
+    } else if (c === '/' && n1 === '*') {
+      const [style, st] = ['*!'.includes(s[i + 2]) ? 'doc-block' : 'block', i]
       i += 2
-      continue
-    }
-    if (c === NL) return start
-    if (inClass) {
-      if (c === ']') inClass = false
-      i++
-      continue
-    }
-    if (c === '[') {
-      inClass = true
-      i++
-      continue
-    }
-    if (c === '/') {
-      i++
-      while (i < end && /[a-z]/i.test(source[i])) i++
+      for (let d = 1; i < s.length && d > 0;)
+        if (s[i] === '/' && s[i + 1] === '*') (d++, (i += 2))
+        else if (s[i] === '*' && s[i + 1] === '/') (d--, (i += 2))
+        else i++
+      add(out, style, st, i)
+    } else if (c === '"') i = skipQ(s, i)
+    else if (c === "'") i = skipRustQuote(s, i)
+    else if ('rbc'.includes(c) && !isId(s[i - 1])) {
+      const n =
+        c === 'r'
+          ? skipRustRaw(s, i + 1)
+          : c === 'b' && n1 === 'r'
+            ? skipRustRaw(s, i + 2)
+            : n1 === '"'
+              ? skipQ(s, i + 1)
+              : c === 'b' && n1 === "'"
+                ? skipRustQuote(s, i + 1)
+                : -1
+      i = n > i ? n : i + 1
+    } else i++
+  }
+  return out
+}
+
+function skipJsRegex(s, st, end) {
+  for (let i = st + 1, cls = false; i < end;) {
+    const c = s[i]
+    if (c === '\\') i += 2
+    else if (c === NL) return st
+    else if (cls) ((cls = c !== ']'), i++)
+    else if (c === '[') ((cls = true), i++)
+    else if (c === '/') {
+      while (++i < end && /[a-z]/i.test(s[i])) {}
       return i
-    }
-    i++
+    } else i++
   }
-  return start
+  return st
 }
 
-function scanCss(source, start, end) {
-  const comments = []
-  let i = start
-  while (i < end) {
-    const c = source[i]
-    if (c === '/' && source[i + 1] === '*') {
-      const from = i
-      i += 2
-      while (i < end) {
-        if (source[i] === '*' && source[i + 1] === '/') {
-          i += 2
-          break
-        }
-        i++
-      }
-      comments.push({ style: 'block', start: from, end: i })
-      continue
-    }
-    if (c === '/' && source[i + 1] === '/') {
-      const from = i
-      while (i < end && source[i] !== NL) i++
-      comments.push({ style: 'line', start: from, end: i })
-      continue
-    }
-    if (c === '"' || c === "'") {
-      i = skipJsQuoted(source, i)
-      continue
-    }
-    i++
-  }
-  return comments
-}
-
-function scanVue(source) {
-  const comments = []
-  let i = 0
-  while (i < source.length) {
-    const html = source.indexOf('<!--', i)
-    const script = source.indexOf('<script', i)
-    const style = source.indexOf('<style', i)
-    const candidates = [
-      { kind: 'html', at: html },
-      { kind: 'script', at: script },
-      { kind: 'style', at: style },
-    ].filter((c) => c.at !== -1)
-    if (candidates.length === 0) break
-    candidates.sort((a, b) => a.at - b.at)
-    const next = candidates[0]
-    if (next.kind === 'html') {
-      const close = source.indexOf('-->', next.at + 4)
-      const end = close === -1 ? source.length : close + 3
-      comments.push({ style: 'html', start: next.at, end })
-      i = end
-      continue
-    }
-    const openEnd = source.indexOf('>', next.at)
-    if (openEnd === -1) break
-    const closeTag = next.kind === 'script' ? '</script>' : '</style>'
-    const contentStart = openEnd + 1
-    const close = source.indexOf(closeTag, contentStart)
-    const contentEnd = close === -1 ? source.length : close
-    if (next.kind === 'script') {
-      const found = scanJs(source, contentStart, contentEnd)
-      for (const c of found) comments.push(c)
-    } else {
-      const found = scanCss(source, contentStart, contentEnd)
-      for (const c of found) comments.push(c)
-    }
-    i = close === -1 ? source.length : close + closeTag.length
-  }
-  return comments
-}
-
-function scanShell(source) {
-  const comments = []
-  let i = 0
-  const pendingHeredocs = []
-  while (i < source.length) {
-    const c = source[i]
-    if (c === NL) {
-      i++
-      for (const heredoc of pendingHeredocs) {
-        i = consumeHeredoc(source, i, heredoc)
-      }
-      pendingHeredocs.length = 0
-      continue
-    }
-    if (c === '#' && numberSignStartsComment(source, i)) {
-      if (i === 0 && source[i + 1] === '!') {
-        while (i < source.length && source[i] !== NL) i++
-        continue
-      }
-      const start = i
-      while (i < source.length && source[i] !== NL) i++
-      comments.push({ style: 'line', start, end: i })
-      continue
-    }
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === "'") {
-      i = skipShellSingle(source, i)
-      continue
-    }
-    if (c === '"') {
-      i = skipShellDouble(source, i, comments)
-      continue
-    }
-    if (c === BT) {
-      i = skipShellBacktick(source, i, comments)
-      continue
-    }
-    if (
-      c === '<' &&
-      source[i + 1] === '<' &&
-      source[i + 2] !== '<' &&
-      source[i + 2] !== '='
-    ) {
-      const heredoc = readHeredocStart(source, i)
-      if (heredoc) {
-        pendingHeredocs.push(heredoc)
-        i = heredoc.after
-        continue
-      }
-    }
-    if (c === '$' && source[i + 1] === '(') {
-      i = skipShellParen(source, i + 2, comments, true)
-      continue
-    }
-    if (c === '$' && source[i + 1] === '{') {
-      i = skipShellBraced(source, i + 2)
-      continue
-    }
-    if (c === '(') {
-      i = skipShellParen(source, i + 1, comments, false)
-      continue
-    }
-    i++
-  }
-  return comments
-}
-
-function numberSignStartsComment(source, i) {
-  if (i === 0) return true
-  const prev = source[i - 1]
-  return isSpace(prev) || ';|&({'.includes(prev)
-}
-
-function skipShellSingle(source, start) {
-  let i = start + 1
-  while (i < source.length && source[i] !== "'") i++
-  return i < source.length ? i + 1 : source.length
-}
-
-function skipShellDouble(source, start, comments) {
-  let i = start + 1
-  while (i < source.length) {
-    const c = source[i]
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === '"') return i + 1
-    if (c === '$' && source[i + 1] === '(') {
-      i = skipShellParen(source, i + 2, comments, true)
-      continue
-    }
-    if (c === '$' && source[i + 1] === '{') {
-      i = skipShellBraced(source, i + 2)
-      continue
-    }
-    if (c === BT) {
-      i = skipShellBacktick(source, i, comments)
-      continue
-    }
-    i++
-  }
-  return source.length
-}
-
-function skipShellBacktick(source, start, comments) {
-  let i = start + 1
-  while (i < source.length) {
-    const c = source[i]
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === BT) return i + 1
-    if (c === '$' && source[i + 1] === '(') {
-      i = skipShellParen(source, i + 2, comments, true)
-      continue
-    }
-    i++
-  }
-  return source.length
-}
-
-function skipShellParen(source, start, comments, collectComments) {
-  let depth = 1
-  let i = start
-  while (i < source.length) {
-    const c = source[i]
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === "'") {
-      i = skipShellSingle(source, i)
-      continue
-    }
-    if (c === '"') {
-      i = skipShellDouble(source, i, collectComments ? comments : [])
-      continue
-    }
-    if (c === BT) {
-      i = skipShellBacktick(source, i, collectComments ? comments : [])
-      continue
-    }
-    if (c === '$' && source[i + 1] === '{') {
-      i = skipShellBraced(source, i + 2)
-      continue
-    }
-    if (c === '$' && source[i + 1] === '(') {
-      i = skipShellParen(
-        source,
-        i + 2,
-        collectComments ? comments : [],
-        collectComments,
-      )
-      continue
-    }
-    if (c === '#' && numberSignStartsComment(source, i) && depth > 0) {
-      const from = i
-      while (i < source.length && source[i] !== NL) i++
-      if (collectComments) comments.push({ style: 'line', start: from, end: i })
-      continue
-    }
-    if (c === '(') {
-      depth++
-      i++
-      continue
-    }
-    if (c === ')') {
-      depth--
-      i++
-      if (depth === 0) return i
-      continue
-    }
-    i++
-  }
-  return source.length
-}
-
-function skipShellBraced(source, start) {
-  let depth = 1
-  let i = start
-  while (i < source.length) {
-    const c = source[i]
-    if (c === BS) {
-      i += 2
-      continue
-    }
-    if (c === '{') {
-      depth++
-      i++
-      continue
-    }
+function scanJs(s, st, out) {
+  const rxOk = () =>
+    st.w ? RX_KW.has(st.w) : !st.ch || '([{=,:;!&|?+-*%^~<>'.includes(st.ch)
+  while (st.i < st.end) {
+    const [c, n1] = [s[st.i], s[st.i + 1]]
     if (c === '}') {
-      depth--
-      i++
-      if (depth === 0) return i
+      if ((st.i++, st.d === 0)) return
+      ;(st.d--, (st.ch = '}'), (st.w = ''))
+    } else if (isSp(c)) st.i++
+    else if (c === '/' && (n1 === '/' || n1 === '*')) {
+      const blk = n1 === '*'
+      const to = blk ? closeBlock(s, st.i, st.end) : skipLine(s, st.i, st.end)
+      const doc = s[st.i + 2] === n1 ? 'doc-' : ''
+      add(out, doc + (blk ? 'block' : 'line'), st.i, to)
+      st.i = to
+    } else if (c === '"' || c === "'")
+      ((st.i = skipQ(s, st.i)), (st.ch = c), (st.w = ''))
+    else if (c === '`') {
+      let i = st.i + 1
+      for (; i < st.end;)
+        if (s[i] === '\\') i += 2
+        else if (s[i] === '`') {
+          i++
+          break
+        } else if (s[i] === '$' && s[i + 1] === '{') {
+          const sub = { i: i + 2, end: st.end, d: 0, ch: '', w: '' }
+          scanJs(s, sub, out)
+          i = sub.i
+        } else i++
+      ;((st.i = i), (st.ch = '`'), (st.w = ''))
+    } else if (c === '/' && rxOk() && skipJsRegex(s, st.i, st.end) > st.i)
+      ((st.i = skipJsRegex(s, st.i, st.end)), (st.ch = 'x'), (st.w = ''))
+    else if (/[A-Za-z_$]/.test(c)) {
+      let e = st.i + 1
+      while (e < st.end && isId(s[e])) e++
+      ;((st.w = s.slice(st.i, e)), (st.ch = ''), (st.i = e))
+    } else (c === '{' && st.d++, (st.ch = c), (st.w = ''), st.i++)
+  }
+}
+
+function scanCss(s, st, end, out = []) {
+  for (let i = st; i < end;) {
+    const [c, n1] = [s[i], s[i + 1]]
+    if (c === '/' && (n1 === '*' || n1 === '/')) {
+      const to = n1 === '*' ? closeBlock(s, i, end) : skipLine(s, i, end)
+      add(out, n1 === '*' ? 'block' : 'line', i, to)
+      i = to
+    } else i = c === '"' || c === "'" ? skipQ(s, i, end) : i + 1
+  }
+  return out
+}
+
+function scanVue(s) {
+  const out = []
+  for (let i = 0; i < s.length;) {
+    const hits = ['<!--', '<script', '<style']
+      .map((t) => [t, s.indexOf(t, i)])
+      .filter(([, a]) => a !== -1)
+      .sort((a, b) => a[1] - b[1])
+    if (!hits.length) break
+    const [tag, at] = hits[0]
+    if (tag === '<!--') {
+      const c = s.indexOf('-->', at + 4)
+      i = c === -1 ? s.length : c + 3
+      add(out, 'html', at, i)
       continue
     }
-    i++
+    const open = s.indexOf('>', at)
+    if (open === -1) break
+    const ct = tag === '<script' ? '</script>' : '</style>'
+    const cl = s.indexOf(ct, open + 1)
+    const end = cl === -1 ? s.length : cl
+    tag === '<script'
+      ? scanJs(s, { i: open + 1, end, d: 0, ch: '', w: '' }, out)
+      : scanCss(s, open + 1, end, out)
+    i = cl === -1 ? s.length : cl + ct.length
   }
-  return source.length
+  return out
 }
 
-function readHeredocStart(source, start) {
-  let i = start + 2
-  let stripTabs = false
-  if (source[i] === '-') {
-    stripTabs = true
-    i++
+function scanShell(s) {
+  const out = []
+  const hd = []
+  const hash = (i) => i === 0 || isSp(s[i - 1]) || ';|&({'.includes(s[i - 1])
+  const sq = (i) => s.indexOf("'", i + 1) + 1 || s.length
+  const br = (i) => {
+    for (let d = 1; i < s.length;)
+      if (s[i] === '\\') i += 2
+      else if (s[i] === '{') (d++, i++)
+      else if (s[i++] === '}' && --d === 0) return i
+    return s.length
   }
-  while (source[i] === SPACE || source[i] === TAB) i++
-  let delimiter = ''
-  if (source[i] === "'" || source[i] === '"') {
-    const quote = source[i]
-    i++
-    while (i < source.length && source[i] !== quote) {
-      delimiter += source[i]
-      i++
-    }
-    if (source[i] === quote) i++
-  } else {
-    while (
-      i < source.length &&
-      !isSpace(source[i]) &&
-      ';|&()<>'.indexOf(source[i]) === -1
-    ) {
-      delimiter += source[i]
-      i++
-    }
+  const qt = (i, q, c) => {
+    for (i++; i < s.length;)
+      if (s[i] === '\\') i += 2
+      else if (s[i] === q) return i + 1
+      else if (s[i] === '$' && s[i + 1] === '(') i = par(i + 2, c, true)
+      else if (q === '"' && s[i] === '$' && s[i + 1] === '{') i = br(i + 2)
+      else if (q === '"' && s[i] === '`') i = qt(i, '`', c)
+      else i++
+    return s.length
   }
-  if (!delimiter) return null
-  return { delimiter, stripTabs, after: i }
+  const par = (i, c, keep) => {
+    const tgt = keep ? c : []
+    for (let d = 1; i < s.length;) {
+      const ch = s[i]
+      if (ch === '\\') i += 2
+      else if (ch === "'") i = sq(i)
+      else if (ch === '"' || ch === '`') i = qt(i, ch, tgt)
+      else if (ch === '$' && s[i + 1] === '{') i = br(i + 2)
+      else if (ch === '$' && s[i + 1] === '(') i = par(i + 2, tgt, keep)
+      else if (ch === '#' && hash(i)) {
+        const to = skipLine(s, i)
+        if (keep) add(c, 'line', i, to)
+        i = to
+      } else if (ch === '(') (d++, i++)
+      else if (ch === ')' && --d === 0) return i + 1
+      else i++
+    }
+    return s.length
+  }
+  for (let i = 0; i < s.length;) {
+    const c = s[i]
+    if (c === NL) {
+      for (const h of (i++, hd))
+        while (i < s.length) {
+          const to = skipLine(s, i)
+          const ln = h.t ? s.slice(i, to).replace(/^\t+/, '') : s.slice(i, to)
+          i = to < s.length ? to + 1 : s.length
+          if (ln === h.d) break
+        }
+      hd.length = 0
+    } else if (c === '#' && hash(i)) {
+      const to = skipLine(s, i)
+      if (!(i === 0 && s[1] === '!')) add(out, 'line', i, to)
+      i = to
+    } else if (c === '\\') i += 2
+    else if (c === "'") i = sq(i)
+    else if (c === '"' || c === '`') i = qt(i, c, out)
+    else if (c === '<' && s[i + 1] === '<' && !'<='.includes(s[i + 2] ?? '')) {
+      let j = i + 2
+      const t = s[j] === '-'
+      if (t) j++
+      while (s[j] === ' ' || s[j] === '\t') j++
+      let d = ''
+      if (s[j] === "'" || s[j] === '"') {
+        const q = s[j++]
+        while (j < s.length && s[j] !== q) d += s[j++]
+        if (s[j] === q) j++
+      } else
+        while (j < s.length && !isSp(s[j]) && !';|&()<>'.includes(s[j]))
+          d += s[j++]
+      d ? (hd.push({ d, t }), (i = j)) : i++
+    } else if (c === '$' && s[i + 1] === '(') i = par(i + 2, out, true)
+    else if (c === '$' && s[i + 1] === '{') i = br(i + 2)
+    else i = c === '(' ? par(i + 1, out, false) : i + 1
+  }
+  return out
 }
 
-function consumeHeredoc(source, start, heredoc) {
-  let i = start
-  while (i < source.length) {
-    let lineEnd = source.indexOf(NL, i)
-    if (lineEnd === -1) lineEnd = source.length
-    let line = source.slice(i, lineEnd)
-    if (heredoc.stripTabs) {
-      while (line[0] === TAB) line = line.slice(1)
-    }
-    i = lineEnd < source.length ? lineEnd + 1 : source.length
-    if (line === heredoc.delimiter) return i
+export function scanSource(file, s) {
+  const e = extname(file)
+  if (e === '.rs') return scanRust(s)
+  if (e === '.vue') return scanVue(s)
+  if (e === '.sh') return scanShell(s)
+  if (e === '.scss') return scanCss(s, 0, s.length)
+  if (e === '.mjs' || e === '.js' || e === '.ts') {
+    const out = []
+    scanJs(s, { i: 0, end: s.length, d: 0, ch: '', w: '' }, out)
+    return out
   }
-  return source.length
-}
-
-export function scanSource(file, source) {
-  const ext = extname(file)
-  if (ext === '.rs') return scanRust(source)
-  if (ext === '.vue') return scanVue(source)
-  if (ext === '.mjs' || ext === '.js' || ext === '.ts')
-    return scanJs(source, 0, source.length)
-  if (ext === '.sh') return scanShell(source)
-  if (ext === '.scss') return scanCss(source, 0, source.length)
   return []
 }
 
-export function analyzeSource(file, source) {
-  const comments = scanSource(file, source)
-  const starts = lineStartsOf(source)
-  const coverage = new Uint8Array(source.length)
-  for (const comment of comments) {
-    for (let k = comment.start; k < comment.end; k++) coverage[k] = 1
+export function analyzeSource(file, s) {
+  const cs = scanSource(file, s)
+  const starts = lineStartsOf(s)
+  const cov = new Uint8Array(s.length)
+  for (const c of cs) cov.fill(1, c.start, c.end)
+  const totalLines = s ? starts.length - (s.endsWith(NL) ? 1 : 0) : 0
+  let [commentLines, pureCommentLines] = [0, 0]
+  for (const st of starts) {
+    const to = skipLine(s, st)
+    let [hc, hd] = [false, false]
+    for (let k = st; k < to; k++)
+      cov[k] ? (hc = true) : !isSp(s[k]) && (hd = true)
+    if (hc) commentLines++
+    if (hc && !hd) pureCommentLines++
   }
-  let totalLines = 0
-  for (let k = 0; k < source.length; k++) {
-    if (source[k] === NL) totalLines++
-  }
-  if (source.length > 0 && source[source.length - 1] !== NL) totalLines++
-  let commentLines = 0
-  let pureCommentLines = 0
-  for (let index = 0; index < starts.length; index++) {
-    const lineStart = starts[index]
-    let lineEnd = source.indexOf(NL, lineStart)
-    if (lineEnd === -1) lineEnd = source.length
-    let hasComment = false
-    let hasCode = false
-    for (let k = lineStart; k < lineEnd; k++) {
-      if (coverage[k]) hasComment = true
-      else if (!isSpace(source[k])) hasCode = true
-    }
-    if (hasComment) commentLines++
-    if (hasComment && !hasCode) pureCommentLines++
-  }
-  return {
-    file,
-    totalLines,
-    blocks: comments.length,
-    commentLines,
-    pureCommentLines,
-    comments: comments.map((comment) => ({
-      style: comment.style,
-      start: comment.start,
-      end: comment.end,
-      startLine: lineOf(starts, comment.start),
-      endLine: lineOf(starts, Math.max(comment.start, comment.end - 1)),
-      text: source.slice(comment.start, comment.end),
-    })),
-  }
-}
-
-function readJson(path) {
-  try {
-    return JSON.parse(readFileSync(path, 'utf8'))
-  } catch {
-    return null
-  }
+  const comments = cs.map((c) => ({
+    ...c,
+    startLine: lineOf(starts, c.start),
+    endLine: lineOf(starts, Math.max(c.start, c.end - 1)),
+    text: s.slice(c.start, c.end),
+  }))
+  const blocks = cs.length
+  return { file, totalLines, blocks, commentLines, pureCommentLines, comments }
 }
 
 export function loadBaseline(path) {
-  const data = readJson(path)
-  if (!data || typeof data !== 'object') return {}
-  const baseline = {}
-  for (const key of Object.keys(data)) {
-    if (typeof data[key] === 'number') baseline[key] = data[key]
+  try {
+    const d = JSON.parse(readFileSync(path, 'utf8'))
+    const es = d && typeof d === 'object' ? Object.entries(d) : []
+    return Object.fromEntries(es.filter(([, v]) => typeof v === 'number'))
+  } catch {
+    return {}
   }
-  return baseline
 }
 
-export function compareBaseline(current, baseline) {
-  const violations = []
-  for (const file of Object.keys(current).sort()) {
-    const allowed = baseline[file] ?? 0
-    const actual = current[file].commentLines
-    if (actual > allowed) violations.push({ file, actual, allowed })
-  }
-  return violations
-}
+export const compareBaseline = (cur, base) =>
+  Object.keys(cur)
+    .sort()
+    .flatMap((file) => {
+      const [actual, allowed] = [cur[file].commentLines, base[file] ?? 0]
+      return actual > allowed ? [{ file, actual, allowed }] : []
+    })
 
-function formatReport(rows) {
-  const lines = []
-  const withComments = rows.filter((row) => row.commentLines > 0)
-  withComments.sort((a, b) => b.commentLines - a.commentLines)
-  const width = Math.max(...withComments.map((row) => row.file.length), 4)
-  for (const row of withComments) {
-    lines.push(
-      row.file.padEnd(width) +
-        '  ' +
-        String(row.commentLines).padStart(6) +
-        ' 行注释 / ' +
-        String(row.pureCommentLines).padStart(6) +
-        ' 行纯注释 / ' +
-        String(row.blocks).padStart(5) +
-        ' 块 / 共 ' +
-        row.totalLines +
-        ' 行',
-    )
-  }
-  const totalLines = rows.reduce((sum, row) => sum + row.totalLines, 0)
-  const commentLines = rows.reduce((sum, row) => sum + row.commentLines, 0)
-  const pureCommentLines = rows.reduce(
-    (sum, row) => sum + row.pureCommentLines,
-    0,
-  )
-  const blocks = rows.reduce((sum, row) => sum + row.blocks, 0)
-  lines.push('')
-  lines.push(
-    '合计：' +
-      rows.length +
-      ' 个文件，' +
-      totalLines +
-      ' 行代码，' +
-      commentLines +
-      ' 行含注释，其中 ' +
-      pureCommentLines +
-      ' 行是纯注释行，共 ' +
-      blocks +
-      ' 块注释。',
-  )
-  return lines.join(NL)
-}
-
-function parseArgs(argv) {
-  const options = {
-    mode: 'check',
-    json: false,
-    details: false,
-    baseline: DEFAULT_BASELINE,
-    allowIncrease: false,
-    root: null,
-  }
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]
-    if (arg === '--check') options.mode = 'check'
-    else if (arg === '--report') options.mode = 'report'
-    else if (arg === '--update') options.mode = 'update'
-    else if (arg === '--init') options.mode = 'init'
-    else if (arg === '--json') options.json = true
-    else if (arg === '--details') options.details = true
-    else if (arg === '--allow-increase') options.allowIncrease = true
-    else if (arg === '--baseline') options.baseline = argv[++i]
-    else if (arg === '--root') options.root = argv[++i]
-    else if (arg === '--help' || arg === '-h') options.mode = 'help'
-    else {
-      console.error('未知参数：' + arg)
-      process.exit(2)
-    }
-  }
-  return options
+const writeBase = (p, rows) => {
+  const es = rows
+    .filter((r) => r.commentLines > 0)
+    .sort((a, b) => a.file.localeCompare(b.file))
+    .map((r) => [r.file, r.commentLines])
+  const obj = Object.fromEntries(es)
+  writeFileSync(p, JSON.stringify(obj, null, 2) + NL)
+  return obj
 }
 
 function main() {
-  const options = parseArgs(process.argv.slice(2))
-  if (options.mode === 'help') {
-    console.log(
-      [
-        '用法：node scripts/check-comments.mjs [--check|--report|--update|--init] [--json] [--details]',
-        '',
-        '  --check    对照基线检查（默认）：注释行数不得高于基线。',
-        '  --report   打印每个文件的注释统计。',
-        '  --update   把基线下调到当前水平（只允许下降）。',
-        '  --init     用当前水平创建基线（首次引入时用）。',
-        '  --json     --report/--details 时输出 JSON。',
-        '  --details  输出每块注释的位置与原文。',
-        '  --baseline 基线文件路径，默认 scripts/comment-baseline.json。',
-        '  --root     仓库根目录，默认用 git rev-parse 得到。',
-      ].join(NL),
-    )
-    return
+  const opt = { mode: 'check', baseline: 'scripts/comment-baseline.json' }
+  const argv = process.argv.slice(2)
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (/^--(check|report|update|init)$/.test(a)) opt.mode = a.slice(2)
+    else if (a === '--json') opt.json = true
+    else if (a === '--details') opt.details = true
+    else if (a === '--allow-increase') opt.allowIncrease = true
+    else if (a === '--baseline') opt.baseline = argv[++i]
+    else if (a === '--root') opt.root = argv[++i]
+    else if (a === '--help' || a === '-h') opt.mode = 'help'
+    else (console.error(`未知参数：${a}`), process.exit(2))
   }
-  const root = options.root ?? repoRoot()
-  const files = collectFiles(root)
-  const rows = []
-  for (const file of files) {
-    const source = readFileSync(join(root, file), 'utf8')
-    rows.push(analyzeSource(file, source))
-  }
-  if (options.mode === 'report') {
-    if (options.json) {
-      console.log(JSON.stringify(rows, null, 2))
-    } else {
-      console.log(formatReport(rows))
-    }
-    return
-  }
-  if (options.details) {
-    const details = []
-    for (const row of rows) {
-      for (const comment of row.comments) {
-        details.push({ ...comment, file: row.file })
-      }
-    }
-    console.log(JSON.stringify(details, null, 2))
-    return
-  }
-  const current = {}
-  for (const row of rows) current[row.file] = row
-  const baselinePath = join(root, options.baseline)
-  if (options.mode === 'init') {
-    const baseline = {}
-    for (const row of rows)
-      if (row.commentLines > 0) baseline[row.file] = row.commentLines
-    writeFileSync(
-      baselinePath,
-      JSON.stringify(sortKeys(baseline), null, 2) + NL,
+  const usage =
+    '用法：node scripts/check-comments.mjs [--check|--report|--update|--init] [--json] [--details] [--baseline PATH] [--root DIR]'
+  if (opt.mode === 'help') return console.log(usage)
+  const git = () =>
+    execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' })
+  const root = opt.root ?? git().trim()
+  const rows = collectFiles(root).map((f) =>
+    analyzeSource(f, readFileSync(join(root, f), 'utf8')),
+  )
+  if (opt.mode === 'report') {
+    if (opt.json) return console.log(JSON.stringify(rows, null, 2))
+    const hit = rows
+      .filter((r) => r.commentLines > 0)
+      .sort((a, b) => b.commentLines - a.commentLines)
+    const w = Math.max(...hit.map((r) => r.file.length), 4)
+    const p = (n, k) => String(n).padStart(k)
+    const ls = hit.map(
+      (r) =>
+        `${r.file.padEnd(w)}  ${p(r.commentLines, 6)} 行注释 / ${p(r.pureCommentLines, 6)} 行纯注释 / ${p(r.blocks, 5)} 块 / 共 ${r.totalLines} 行`,
     )
-    const total = Object.values(baseline).reduce((sum, count) => sum + count, 0)
-    console.log(
-      '注释基线已创建：' +
-        Object.keys(baseline).length +
-        ' 个文件，' +
-        total +
-        ' 行注释。',
-    )
-    return
+    const s = (k) => sum(rows, (r) => r[k])
+    const foot = `合计：${rows.length} 个文件，${s('totalLines')} 行代码，${s('commentLines')} 行含注释，其中 ${s('pureCommentLines')} 行是纯注释行，共 ${s('blocks')} 块注释。`
+    return console.log([...ls, '', foot].join(NL))
   }
-  const baseline = loadBaseline(baselinePath)
-  if (options.mode === 'update') {
-    const violations = compareBaseline(current, baseline)
-    if (violations.length > 0 && !options.allowIncrease) {
-      console.error('以下文件注释增加了，基线不能上调：')
-      for (const violation of violations) {
-        console.error(
-          '  ' +
-            violation.file +
-            '：' +
-            violation.actual +
-            ' > ' +
-            violation.allowed,
-        )
-      }
-      console.error('如果确实要上调基线，显式加 --allow-increase。')
-      process.exit(1)
-    }
-    const next = {}
-    for (const row of rows)
-      if (row.commentLines > 0) next[row.file] = row.commentLines
-    writeFileSync(baselinePath, JSON.stringify(sortKeys(next), null, 2) + NL)
-    const before = Object.values(baseline).reduce(
-      (sum, count) => sum + count,
-      0,
+  if (opt.details) {
+    const cs = rows.flatMap((r) =>
+      r.comments.map((c) => ({ ...c, file: r.file })),
     )
-    const after = Object.values(next).reduce((sum, count) => sum + count, 0)
-    console.log(
-      '注释基线已更新：' +
-        Object.keys(baseline).length +
-        ' 个文件 / ' +
-        before +
-        ' 行 → ' +
-        Object.keys(next).length +
-        ' 个文件 / ' +
-        after +
-        ' 行。',
-    )
-    return
+    return console.log(JSON.stringify(cs, null, 2))
   }
-  const violations = compareBaseline(current, baseline)
-  if (violations.length > 0) {
-    console.error('注释基线被突破（禁止新增注释）：')
-    for (const violation of violations) {
-      console.error(
-        '  ' +
-          violation.file +
-          '：当前 ' +
-          violation.actual +
-          ' 行，基线 ' +
-          violation.allowed +
-          ' 行。',
-      )
-    }
-    console.error(
-      '删掉新增的注释；确实需要给某个文件留注释时，先把它记进基线并说明理由。',
-    )
+  const bp = join(root, opt.baseline)
+  const desc = (o) =>
+    `${Object.keys(o).length} 个文件 / ${sum(Object.values(o))} 行`
+  if (opt.mode === 'init') {
+    const b = writeBase(bp, rows)
+    const [k, n] = [Object.keys(b).length, sum(Object.values(b))]
+    return console.log(`注释基线已创建：${k} 个文件，${n} 行注释。`)
+  }
+  const cur = Object.fromEntries(rows.map((r) => [r.file, r]))
+  const base = loadBaseline(bp)
+  const viol = compareBaseline(cur, base)
+  const fail = (head, fmt, tail) => {
+    console.error(head)
+    viol.forEach((v) => console.error(fmt(v)))
+    console.error(tail)
     process.exit(1)
   }
-  const total = rows.reduce((sum, row) => sum + row.commentLines, 0)
+  if (opt.mode === 'update') {
+    if (viol.length && !opt.allowIncrease)
+      fail(
+        '以下文件注释增加了，基线不能上调：',
+        (v) => `  ${v.file}：${v.actual} > ${v.allowed}`,
+        '如果确实要上调基线，显式加 --allow-increase。',
+      )
+    return console.log(
+      `注释基线已更新：${desc(base)} → ${desc(writeBase(bp, rows))}。`,
+    )
+  }
+  if (viol.length)
+    fail(
+      '注释基线被突破（禁止新增注释）：',
+      (v) => `  ${v.file}：当前 ${v.actual} 行，基线 ${v.allowed} 行。`,
+      '删掉新增的注释；确实需要给某个文件留注释时，先把它记进基线并说明理由。',
+    )
   console.log(
-    '注释基线：通过（' +
-      Object.keys(baseline).length +
-      ' 个文件，' +
-      total +
-      ' 行注释）。',
+    `注释基线：通过（${Object.keys(base).length} 个文件，${sum(rows, (r) => r.commentLines)} 行注释）。`,
   )
 }
 
-function sortKeys(object) {
-  const sorted = {}
-  for (const key of Object.keys(object).sort()) sorted[key] = object[key]
-  return sorted
-}
-
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
   main()
-}

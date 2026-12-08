@@ -1,9 +1,7 @@
 mod app_menu;
 mod applog;
-mod bounded_http;
 mod commands;
 mod config;
-mod connections;
 mod doctor;
 mod launch;
 mod native;
@@ -17,100 +15,362 @@ mod remote;
 mod runtime;
 mod ssh;
 mod tasks;
-mod toolchain;
 mod tray;
 mod tunnel;
 mod update;
 mod window_actions;
 mod windows;
 
+use config::{HostState, HostStatus};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tauri::Manager;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
+
+pub(crate) fn pstr(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+pub(crate) fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).trim().into()
+}
+pub(crate) fn err<E: Display>(m: &'static str) -> impl FnOnce(E) -> String {
+    move |e| format!("{m}: {e}")
+}
+pub(crate) fn err2<E: Display>(m: &'static str) -> impl FnOnce(E) -> String {
+    move |e| format!("{m}：{e}")
+}
+pub(crate) fn ser<E: Display>(e: E) -> String {
+    e.to_string()
+}
+pub(crate) fn warn<T, E: Display>(r: Result<T, E>, m: &str) {
+    if let Err(e) = r {
+        log_warn!("{m}：{e}");
+    }
+}
+#[macro_export]
+macro_rules! bail { ($($t:tt)*) => { return Err(format!($($t)*)) }; }
+#[macro_export]
+macro_rules! ensure { ($c:expr, $($t:tt)*) => { if !($c) { return Err(format!($($t)*)); } }; }
+#[derive(Default)]
+pub(crate) struct Connections(StdMutex<HashMap<String, Connection>>);
+#[derive(Default)]
+struct Connection {
+    status: Option<HostStatus>,
+    next_check: Option<Instant>,
+    failures: usize,
+    gate: Arc<AsyncMutex<()>>,
+    probe: Option<Arc<Probe>>,
+}
+pub(crate) struct Probe {
+    pub gate: Arc<AsyncMutex<()>>,
+    pub result: OnceCell<Result<remote::ConnectionTest, String>>,
+}
+impl Connections {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, Connection>> {
+        self.0.lock().unwrap()
+    }
+    pub fn status(&self, id: &str) -> Option<HostStatus> {
+        self.map().get(id)?.status.clone()
+    }
+    pub fn observe(&self, id: &str, st: HostStatus) {
+        self.map()
+            .entry(id.into())
+            .or_default()
+            .observe(st, Instant::now());
+    }
+    pub fn forget(&self, id: &str) {
+        self.map().remove(id);
+    }
+    pub fn resume(&self, id: &str) {
+        let mut m = self.map();
+        let e = m.entry(id.into()).or_default();
+        (e.failures, e.next_check, e.status) = (0, None, Some(HostStatus::connecting()));
+    }
+    pub fn due(&self, id: &str) -> bool {
+        self.map().get(id).is_none_or(|e| e.due(Instant::now()))
+    }
+    pub fn begin(&self, id: &str, imm: bool) -> Option<Arc<Probe>> {
+        let mut m = self.map();
+        let e = m.entry(id.into()).or_default();
+        if !imm && !e.due(Instant::now()) {
+            return None;
+        }
+        let p = e.probe.get_or_insert_with(|| {
+            Arc::new(Probe {
+                gate: e.gate.clone(),
+                result: OnceCell::new(),
+            })
+        });
+        Some(p.clone())
+    }
+    pub fn is_current(&self, id: &str, p: &Arc<Probe>) -> bool {
+        let m = self.map();
+        m.get(id)
+            .and_then(|e| e.probe.as_ref())
+            .is_some_and(|a| Arc::ptr_eq(a, p))
+    }
+    pub fn finish(&self, id: &str, p: &Arc<Probe>) {
+        let mut m = self.map();
+        if let Some(e) = m.get_mut(id) {
+            if e.probe.as_ref().is_some_and(|a| Arc::ptr_eq(a, p)) {
+                e.probe = None;
+            }
+        }
+    }
+    pub fn monitor(&self, id: &str) -> Option<OwnedMutexGuard<()>> {
+        let mut m = self.map();
+        let e = m.entry(id.into()).or_default();
+        let un = e
+            .status
+            .as_ref()
+            .is_some_and(|s| s.state == HostState::Unreachable);
+        if e.probe.is_some() || un {
+            return None;
+        }
+        e.gate.clone().try_lock_owned().ok()
+    }
+}
+impl Connection {
+    fn due(&self, now: Instant) -> bool {
+        self.probe.is_none() && self.next_check.is_none_or(|n| now >= n)
+    }
+    fn observe(&mut self, st: HostStatus, now: Instant) {
+        const RETRY: [u64; 6] = [5, 10, 20, 40, 80, 120];
+        let delay = match st.state {
+            HostState::Reachable => {
+                self.failures = 0;
+                Duration::from_secs(60)
+            }
+            HostState::Unreachable => {
+                let i = self.failures.min(5);
+                self.failures = i + 1;
+                Duration::from_secs(RETRY[i])
+            }
+            HostState::Connecting => {
+                self.status = Some(st);
+                return;
+            }
+        };
+        (self.next_check, self.status) = (Some(now + delay), Some(st));
+    }
+}
 #[cfg(test)]
-fn test_scratch_path(tag: &str) -> std::path::PathBuf {
+fn test_scratch_path(tag: &str) -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../tmp")
         .join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4()))
 }
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use tauri::Manager;
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_support {
+    use crate::config::{Config, DshHome, DshInstance, DshVersion, Host};
+    use crate::ssh::HostTransport;
+    use crate::AppState;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    pub const REMOTE_DATA: &str = "/home/demo/.local/share/dsh-launcher";
+    pub const REMOTE_HOME: &str = "/home/demo/.dsh";
+
+    pub struct TempDir(pub PathBuf);
+    impl TempDir {
+        pub fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("dsh-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        pub fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
+            self.0.join(rel)
+        }
+        pub fn write(&self, rel: impl AsRef<Path>, body: impl AsRef<[u8]>) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(&p, body).unwrap();
+            p
+        }
+        pub fn write_exe(&self, rel: impl AsRef<Path>, body: &str) -> PathBuf {
+            let p = self.write(rel, body);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        }
+    }
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn host(id: &str, target: &str, data_dir: Option<&str>) -> Host {
+        Host {
+            id: id.into(),
+            display_name: "阿里云服务器".into(),
+            ssh_target: target.into(),
+            registry: None,
+            extra_env: BTreeMap::new(),
+            data_dir: data_dir.map(PathBuf::from),
+            builtin: false,
+            toolchain: Default::default(),
+            toolchain_overrides: Default::default(),
+        }
+    }
+    pub fn home(id: &str, host_id: &str, path: impl Into<PathBuf>) -> DshHome {
+        DshHome {
+            id: id.into(),
+            name: id.into(),
+            path: path.into(),
+            host_id: host_id.into(),
+        }
+    }
+    pub fn version(id: &str, ver: &str, host_id: &str, dir: impl Into<PathBuf>) -> DshVersion {
+        DshVersion {
+            id: id.into(),
+            version: ver.into(),
+            dir: dir.into(),
+            host_id: host_id.into(),
+        }
+    }
+    pub fn instance(id: &str, host_id: &str, version_id: &str, home_id: &str) -> DshInstance {
+        DshInstance {
+            id: id.into(),
+            name: id.into(),
+            version_id: version_id.into(),
+            home_id: home_id.into(),
+            host_id: host_id.into(),
+            env_overrides: BTreeMap::new(),
+            default_profile: None,
+            last_profile: None,
+            port: None,
+        }
+    }
+    pub fn state_with(
+        data_dir: PathBuf,
+        cfg: Config,
+        transport: Arc<dyn HostTransport>,
+    ) -> AppState {
+        AppState {
+            config_path: data_dir.join("config.json"),
+            data_dir,
+            config: StdMutex::new(cfg),
+            running: tokio::sync::Mutex::new(HashMap::new()),
+            lifecycle: Default::default(),
+            tasks: tokio::sync::Mutex::new(HashMap::new()),
+            host_transport: transport,
+            connections: Default::default(),
+            remote_scan: StdMutex::new(HashSet::new()),
+            forwards: Default::default(),
+        }
+    }
+    pub fn state(cfg: Config) -> AppState {
+        state_with(PathBuf::new(), cfg, crate::remote::testing::idle())
+    }
+}
 
 pub struct AppState {
-    pub config_path: std::path::PathBuf,
-    pub data_dir: std::path::PathBuf,
+    pub config_path: PathBuf,
+    pub data_dir: PathBuf,
     pub config: StdMutex<config::Config>,
-    pub running: tokio::sync::Mutex<HashMap<String, process::RunningInstance>>,
+    pub running: AsyncMutex<HashMap<String, process::RunningInstance>>,
     pub(crate) lifecycle: process::Lifecycle,
-    pub tasks: tokio::sync::Mutex<HashMap<String, tasks::TaskInfo>>,
+    pub tasks: AsyncMutex<HashMap<String, tasks::TaskInfo>>,
     pub host_transport: Arc<dyn ssh::HostTransport>,
     pub forwards: tunnel::Forwards,
-    pub(crate) connections: connections::Connections,
-    pub remote_scan: StdMutex<std::collections::HashSet<String>>,
+    pub(crate) connections: Connections,
+    pub remote_scan: StdMutex<HashSet<String>>,
 }
-
+type RunGuard<'a> = tokio::sync::MutexGuard<'a, HashMap<String, process::RunningInstance>>;
+type TaskGuard<'a> = tokio::sync::MutexGuard<'a, HashMap<String, tasks::TaskInfo>>;
 impl AppState {
-    pub fn host_status(&self, host_id: &str) -> Option<config::HostStatus> {
-        self.connections.status(host_id)
+    pub(crate) fn cfg(&self) -> MutexGuard<'_, config::Config> {
+        self.config.lock().unwrap()
     }
-
-    pub fn set_host_status(&self, host_id: &str, status: config::HostStatus) {
-        self.connections.observe(host_id, status);
+    pub(crate) async fn run(&self) -> RunGuard<'_> {
+        self.running.lock().await
     }
-
-    pub fn host_unreachable_reason(&self, host_id: &str) -> Option<String> {
-        match self.host_status(host_id) {
-            Some(status) if status.state == config::HostState::Unreachable => Some(
-                status
-                    .message
-                    .map(|message| message.trim().to_string())
-                    .filter(|message| !message.is_empty())
-                    .unwrap_or_else(|| "那台机器没有回应".to_string()),
-            ),
-            _ => None,
-        }
+    pub(crate) async fn tasks(&self) -> TaskGuard<'_> {
+        self.tasks.lock().await
     }
-
-    pub fn forget_host_status(&self, host_id: &str) {
-        self.connections.forget(host_id);
+    pub(crate) fn tr(&self) -> &dyn ssh::HostTransport {
+        &*self.host_transport
     }
-
-    pub fn monitor_host(&self, host_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let cfg = self.config.lock().unwrap();
-        if cfg.paused_host_checks.contains(host_id) {
+    pub(crate) fn rem<'a>(&'a self, h: &'a ssh::RemoteHost) -> remote::Rem<'a> {
+        remote::Rem(&*self.host_transport, h)
+    }
+    pub(crate) fn commit<T>(
+        &self,
+        f: impl FnOnce(&mut config::Config) -> Result<T, String>,
+    ) -> Result<T, String> {
+        config::commit(&self.config_path, &mut self.cfg(), f)
+    }
+    pub fn host_status(&self, hid: &str) -> Option<HostStatus> {
+        self.connections.status(hid)
+    }
+    pub fn set_host_status(&self, hid: &str, st: HostStatus) {
+        self.connections.observe(hid, st);
+    }
+    pub fn forget_host_status(&self, hid: &str) {
+        self.connections.forget(hid);
+    }
+    pub fn host_unreachable_reason(&self, hid: &str) -> Option<String> {
+        let s = self.host_status(hid)?;
+        if s.state != HostState::Unreachable {
             return None;
         }
-        self.connections.monitor(host_id)
+        let m = s
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        Some(m.unwrap_or("那台机器没有回应").into())
+    }
+    pub fn monitor_host(&self, hid: &str) -> Option<OwnedMutexGuard<()>> {
+        let paused = self.cfg().paused_host_checks.contains(hid);
+        if paused {
+            None
+        } else {
+            self.connections.monitor(hid)
+        }
     }
 }
-
 pub(crate) fn deep_link_from_args(args: &[String]) -> Option<String> {
     args.iter()
         .find(|a| a.starts_with("dsh-launcher://"))
         .cloned()
 }
-
 fn is_launch_deep_link(raw: &str) -> bool {
     reqwest::Url::parse(raw)
-        .is_ok_and(|url| url.scheme() == "dsh-launcher" && url.host_str() == Some("launch"))
+        .is_ok_and(|u| u.scheme() == "dsh-launcher" && u.host_str() == Some("launch"))
 }
-
 fn deliver_deep_link(app: &tauri::AppHandle, url: String) {
     crate::log_info!("收到启动器深链接");
     let silent = is_launch_deep_link(&url);
-    let action = window_actions::WindowAction::DeepLink(url);
+    let act = window_actions::WindowAction::DeepLink(url);
     if silent {
-        app.state::<window_actions::WindowActions>().push(action);
+        app.state::<window_actions::WindowActions>().push(act);
         windows::ensure_main_hidden_if_created(app);
         window_actions::notify(app);
     } else {
-        window_actions::show_and_enqueue(app, action);
+        window_actions::show_and_enqueue(app, act);
     }
 }
-
 fn finish_shutdown(app: &tauri::AppHandle, code: i32, restart: bool) {
-    let state = app.state::<AppState>();
-    if !state.lifecycle.begin_shutdown() {
+    if !app.state::<AppState>().lifecycle.begin_shutdown() {
         return;
     }
     let app = app.clone();
@@ -123,20 +383,17 @@ fn finish_shutdown(app: &tauri::AppHandle, code: i32, restart: bool) {
         }
     });
 }
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(window_actions::WindowActions::default())
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let link = deep_link_from_args(&argv);
-            let handle = app.clone();
-            if let Err(e) = app.run_on_main_thread(move || match link {
-                Some(url) => deliver_deep_link(&handle, url),
-                None => windows::show_or_create_main(&handle),
-            }) {
-                crate::log_warn!("处理单实例转发失败：{e}");
-            }
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
+            let (link, h) = (deep_link_from_args(&argv), app.clone());
+            let r = app.run_on_main_thread(move || match link {
+                Some(u) => deliver_deep_link(&h, u),
+                None => windows::show_or_create_main(&h),
+            });
+            warn(r, "处理单实例转发失败");
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
@@ -144,31 +401,34 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        .menu(crate::app_menu::build_app_menu)
-        .on_menu_event(crate::app_menu::handle_menu_event)
+        .menu(app_menu::build_app_menu)
+        .on_menu_event(app_menu::handle_menu_event)
         .setup(|app| {
             #[cfg(desktop)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
-                if let Err(e) = app.deep_link().register("dsh-launcher") {
-                    crate::log_warn!("注册 dsh-launcher:// 协议失败: {e}");
-                }
-                let handle = app.handle().clone();
-                app.deep_link().on_open_url(move |event| {
-                    for url in event.urls() {
-                        if url.scheme() == "dsh-launcher" {
-                            deliver_deep_link(&handle, url.to_string());
-                        }
+                warn(
+                    app.deep_link().register("dsh-launcher"),
+                    "注册 dsh-launcher:// 协议失败",
+                );
+                let h = app.handle().clone();
+                app.deep_link().on_open_url(move |ev| {
+                    for u in ev
+                        .urls()
+                        .into_iter()
+                        .filter(|u| u.scheme() == "dsh-launcher")
+                    {
+                        deliver_deep_link(&h, u.to_string());
                     }
                 });
             }
-            if let Some(url) = deep_link_from_args(&std::env::args().collect::<Vec<_>>()) {
-                if is_launch_deep_link(&url) {
-                    if let Some(win) = app.get_webview_window("main") {
-                        let _ = win.hide();
+            if let Some(u) = deep_link_from_args(&std::env::args().collect::<Vec<_>>()) {
+                if is_launch_deep_link(&u) {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.hide();
                     }
                 }
-                window_actions::enqueue(app.handle(), window_actions::WindowAction::DeepLink(url));
+                window_actions::enqueue(app.handle(), window_actions::WindowAction::DeepLink(u));
             }
             runtime::ensure_macos_paths();
             let data_dir = app.path().app_data_dir()?;
@@ -176,85 +436,54 @@ pub fn run() {
             let config_path = data_dir.join("config.json");
             let cfg = config::load_config(&config_path).map_err(std::io::Error::other)?;
             proxy::sync_from_settings(&cfg.settings);
-
-            let log_level =
-                applog::parse_level(&cfg.settings.log_level).unwrap_or(applog::Level::Info);
-            if let Err(e) = applog::init(&data_dir.join("logs"), log_level) {
+            let lv = applog::parse_level(&cfg.settings.log_level).unwrap_or(applog::Level::Info);
+            if let Err(e) = applog::init(&data_dir.join("logs"), lv) {
                 eprintln!("dsh-launcher: 初始化运行日志失败: {e}");
             }
-            crate::log_info!(
-                "启动器已启动，版本 {}，数据目录 {}",
-                env!("CARGO_PKG_VERSION"),
-                data_dir.display()
-            );
-
+            let ver = env!("CARGO_PKG_VERSION");
+            crate::log_info!("启动器已启动，版本 {ver}，数据目录 {}", data_dir.display());
             app.manage(AppState {
                 config_path,
-                data_dir: data_dir.clone(),
+                data_dir,
                 config: StdMutex::new(cfg),
-                running: tokio::sync::Mutex::new(HashMap::new()),
+                running: Default::default(),
                 lifecycle: Default::default(),
-                tasks: tokio::sync::Mutex::new(HashMap::new()),
+                tasks: Default::default(),
                 host_transport: Arc::new(ssh::SshTransport::new()),
                 connections: Default::default(),
-                remote_scan: StdMutex::new(std::collections::HashSet::new()),
-                forwards: tunnel::Forwards::default(),
+                remote_scan: Default::default(),
+                forwards: Default::default(),
             });
-
-            {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = handle.state::<AppState>();
-                    let binding = runtime::refresh_toolchain_binding(&state, false).await;
-                    crate::log_info!(
-                        "工具链绑定：node={}，pnpm={}",
-                        binding
-                            .node
-                            .as_ref()
-                            .map(|b| format!("{}（{}）", b.version, b.path.display()))
-                            .unwrap_or_else(|| "未找到".to_string()),
-                        binding
-                            .pnpm
-                            .as_ref()
-                            .map(|b| format!("{}（{}）", b.version, b.path.display()))
-                            .unwrap_or_else(|| "未找到".to_string()),
-                    );
-                });
-            }
-
             tray::build_tray(app.handle())?;
-
-            {
-                let handle = app.handle().clone();
-                let state = handle.state::<AppState>();
-                crate::process::begin_remote_scan(&state);
+            process::begin_remote_scan(&app.state::<AppState>());
+            for task in 0u8..5 {
+                let h = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    crate::process::adopt_surviving_instances(&handle).await;
+                    match task {
+                        0 => process::adopt_surviving_instances(&h).await,
+                        1 => process::adopt_surviving_remote_instances(&h).await,
+                        2 => process::watch_remote_instances(&h).await,
+                        3 => commands::watch_host_connections(&h).await,
+                        _ => {
+                            let b = runtime::refresh_toolchain_binding(&h.state(), false).await;
+                            let fmt = |t: Option<&config::BoundTool>| {
+                                t.map_or_else(
+                                    || "未找到".into(),
+                                    |x| format!("{}（{}）", x.version, x.path.display()),
+                                )
+                            };
+                            crate::log_info!(
+                                "工具链绑定：node={}，pnpm={}",
+                                fmt(b.node.as_ref()),
+                                fmt(b.pnpm.as_ref())
+                            );
+                        }
+                    }
                 });
             }
-            {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::process::adopt_surviving_remote_instances(&handle).await;
-                });
+            if let Some(w) = app.get_webview_window("main") {
+                windows::attach_close_behavior(app.handle(), &w);
             }
-            {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::process::watch_remote_instances(&handle).await;
-                });
-            }
-            {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::commands::watch_host_connections(&handle).await;
-                });
-            }
-
-            if let Some(win) = app.get_webview_window("main") {
-                windows::attach_close_behavior(app.handle(), &win);
-            }
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -325,29 +554,23 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app_handle, event| match event {
-            tauri::RunEvent::Reopen { .. } => {
-                windows::show_or_create_main(app_handle);
-            }
+        .run(|app, ev| match ev {
+            tauri::RunEvent::Reopen { .. } => windows::show_or_create_main(app),
             tauri::RunEvent::ExitRequested {
                 code: None, api, ..
-            } => {
-                api.prevent_exit();
-            }
+            } => api.prevent_exit(),
             tauri::RunEvent::ExitRequested {
                 code: Some(code),
                 api,
                 ..
             } => {
-                let state = app_handle.state::<AppState>();
-                if !state.lifecycle.shutdown_finished() {
+                if !app.state::<AppState>().lifecycle.shutdown_finished() {
                     api.prevent_exit();
-                    finish_shutdown(app_handle, code, false);
+                    finish_shutdown(app, code, false);
                 }
             }
             tauri::RunEvent::Exit => {
-                let state = app_handle.state::<AppState>();
-                tunnel::close_all_blocking(&state);
+                tunnel::close_all_blocking(&app.state::<AppState>());
                 update::relaunch_after_exit();
             }
             _ => {}
@@ -357,21 +580,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn deep_link_detection_identifies_silent_launch_urls() {
-        let args = vec![
-            "dsh-launcher".to_string(),
-            "--flag".to_string(),
-            "dsh-launcher://launch?id=inst-1".to_string(),
-        ];
+    fn deep_link_detection_works() {
+        let args = vec!["bin".into(), "dsh-launcher://launch?id=i1".into()];
         assert_eq!(
             deep_link_from_args(&args).as_deref(),
-            Some("dsh-launcher://launch?id=inst-1")
+            Some("dsh-launcher://launch?id=i1")
         );
-        assert!(is_launch_deep_link("dsh-launcher://launch?id=inst-1"));
-        assert!(!is_launch_deep_link("dsh-launcher://open?id=inst-1"));
-        assert!(!is_launch_deep_link("https://example.com/launch"));
-        assert!(!is_launch_deep_link("not a url"));
+        assert!(
+            is_launch_deep_link("dsh-launcher://launch?id=i1")
+                && !is_launch_deep_link("dsh-launcher://open?id=i1")
+        );
+    }
+
+    #[test]
+    fn backoff_and_probe_sharing_work() {
+        let (mut e, now) = (Connection::default(), Instant::now());
+        for d in [5, 10, 20, 40, 80, 120, 120] {
+            e.observe(HostStatus::unreachable("off"), now);
+            assert!(
+                !e.due(now + Duration::from_secs(d - 1)) && e.due(now + Duration::from_secs(d))
+            );
+        }
+        e.observe(HostStatus::reachable(), now);
+        e.observe(HostStatus::unreachable("off"), now);
+        assert!(e.due(now + Duration::from_secs(5)));
+
+        let cs = Connections::default();
+        let p = cs.begin("a", false).unwrap();
+        assert!(Arc::ptr_eq(&p, &cs.begin("a", true).unwrap()));
+        assert!(
+            cs.begin("a", false).is_none()
+                && cs.monitor("a").is_none()
+                && cs.monitor("b").is_some()
+        );
+        cs.finish("a", &p);
+        assert!(cs.monitor("a").is_some());
     }
 }

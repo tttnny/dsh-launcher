@@ -1,859 +1,430 @@
-@use './tokens.scss';
-
-body {
-  --primary-1: 235, 242, 255;
-  --primary-2: 219, 233, 255;
-  --primary-3: 191, 218, 255;
-  --primary-4: 158, 200, 255;
-  --primary-5: 92, 174, 255;
-  --primary-6: 0, 122, 255;
-  --primary-7: 0, 99, 209;
-  --primary-8: 0, 82, 173;
-  --primary-9: 0, 64, 135;
-  --primary-10: 0, 48, 102;
-
-  --color-text-1: var(--dl-ink);
-  --color-text-2: var(--dl-ink-2);
-  --color-text-3: var(--dl-ink-3);
-  --color-text-4: var(--dl-ink-4);
-  --color-border: var(--dl-line);
-  --color-fill-1: var(--dl-surface-2);
-  --color-fill-2: var(--dl-surface-3);
-  --color-fill-3: var(--dl-surface-3);
-  --color-bg-1: var(--dl-surface);
-  --color-bg-2: var(--dl-surface);
-  --color-bg-3: var(--dl-surface);
-  --color-bg-4: var(--dl-surface);
-  --color-bg-5: var(--dl-surface);
-  --color-bg-popup: var(--dl-surface);
-  --border-radius-small: var(--dl-r-ctl);
-  --border-radius-medium: var(--dl-r-card);
-  --border-radius-large: var(--dl-r-panel);
+@use 'sass:list';
+$ease: cubic-bezier(0.25, 0.1, 0.25, 1);
+$sf: var(--dl-surface);
+$sf2: var(--dl-surface-2);
+$sf3: var(--dl-surface-3);
+$ln: var(--dl-line);
+$lns: var(--dl-line-strong);
+$i1: var(--dl-ink);
+$i2: var(--dl-ink-2);
+$i3: var(--dl-ink-3);
+$i4: var(--dl-ink-4);
+$ac: var(--dl-accent);
+$aci: var(--dl-accent-ink);
+$acs: var(--dl-accent-soft);
+$acl: var(--dl-accent-line);
+$rn: var(--dl-run);
+$wn: var(--dl-warn);
+$dg: var(--dl-danger);
+$fui: var(--dl-font-ui);
+$bdl: 1px solid $ln;
+$theme: (
+  bg #f5f5f7 #1c1c1e,
+  surface #fff #2c2c2e,
+  surface-2 #f5f5f7 #3a3a3c,
+  surface-3 #e8e8ed #48484a,
+  line rgba(0, 0, 0, 0.08) rgba(255, 255, 255, 0.1),
+  line-strong rgba(0, 0, 0, 0.14) rgba(255, 255, 255, 0.18),
+  rail rgba(236, 236, 239, 0.92) rgba(21, 21, 23, 0.94),
+  rail-ink #1d1d1f #f5f5f7,
+  rail-dim #6e6e73 #98989d,
+  rail-hover rgba(0, 0, 0, 0.04) rgba(255, 255, 255, 0.06),
+  rail-active rgba(0, 0, 0, 0.07) rgba(255, 255, 255, 0.1),
+  ink #1d1d1f #f5f5f7,
+  ink-2 #3a3a3c #d1d1d6,
+  ink-3 #6e6e73 #98989d,
+  ink-4 #8e8e93 #7c7c80,
+  accent #007aff #0a84ff,
+  accent-ink #0063d1 #409cff,
+  accent-soft rgba(0, 122, 255, 0.12) rgba(10, 132, 255, 0.18),
+  accent-line rgba(0, 122, 255, 0.3) rgba(10, 132, 255, 0.45),
+  run #248a3d #30d158,
+  run-soft rgba(52, 199, 89, 0.12) rgba(48, 209, 88, 0.16),
+  warn #b25000 #ff9f0a,
+  warn-soft rgba(255, 149, 0, 0.12) rgba(255, 159, 10, 0.16),
+  danger #d70015 #ff453a,
+  danger-soft rgba(255, 59, 48, 0.1) rgba(255, 69, 58, 0.16),
+  live-wash rgba(52, 199, 89, 0.045) rgba(48, 209, 88, 0.06),
+  lift-1 (0 0 0 0.5px rgba(0, 0, 0, 0.04))
+    (0 0 0 0.5px rgba(255, 255, 255, 0.04)),
+  lift-2
+    (0 10px 30px -10px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.05))
+    (
+      0 10px 30px -10px rgba(0, 0, 0, 0.6),
+      0 0 0 0.5px rgba(255, 255, 255, 0.06)
+    ),
+  lift-3
+    (0 20px 50px -14px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(0, 0, 0, 0.06))
+    (
+      0 20px 50px -14px rgba(0, 0, 0, 0.7),
+      0 0 0 0.5px rgba(255, 255, 255, 0.08)
+    )
+);
+:root {
+  @each $k, $l, $d in $theme {
+    --dl-#{$k}: #{$l};
+  }
+  --dl-focus: rgba(0, 122, 255, 0.4);
+  --dl-font-ui:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', system-ui,
+    sans-serif;
+  --dl-font-mono: 'SF Mono', ui-monospace, Menlo, 'PingFang SC', monospace;
 }
-
-* {
-  box-sizing: border-box;
-}
-
-html,
-body,
-#app {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
-body {
-  font-family: var(--dl-font-ui);
-  font-size: var(--dl-text-md);
-  line-height: 1.5;
-  background: var(--dl-bg);
-  color: var(--dl-ink);
-  letter-spacing: -0.006em;
-}
-
-::selection {
-  background: var(--dl-accent-soft);
-  color: var(--dl-ink);
-}
-
-button,
-input,
-textarea,
-select {
-  font-family: inherit;
-}
-
-a {
-  color: var(--dl-accent-ink);
-  text-decoration: none;
-}
-
-a:hover {
-  text-decoration: underline;
-}
-
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
-::-webkit-scrollbar-thumb {
-  border: 3px solid transparent;
-  border-radius: 6px;
-  background: var(--dl-line-strong);
-  background-clip: padding-box;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.page {
-  width: 100%;
-  max-width: var(--dl-content);
-  margin: 0 auto;
-  padding: 36px 48px 64px;
-}
-
-.page-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  margin-bottom: 24px;
-}
-
-.page-head-main {
-  min-width: 0;
-}
-
-.page-title {
-  margin: 0;
-  font-family: var(--dl-font-display);
-  font-size: var(--dl-text-2xl);
-  font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: -0.022em;
-  color: var(--dl-ink);
-}
-
-.page-desc {
-  display: none;
-}
-
-.page-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.page-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin: 0 0 8px -2px;
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--dl-accent);
-  font-family: inherit;
-  font-size: var(--dl-text-md);
-  cursor: pointer;
-
-  &:hover {
-    color: var(--dl-accent-ink);
+body[arco-theme='dark'] {
+  @each $k, $l, $d in $theme {
+    --dl-#{$k}: #{$d};
   }
 }
-
-.section {
-  margin-top: 28px;
-
-  &:first-child {
-    margin-top: 0;
+$rules: (
+  '*' box-sizing border-box,
+  '::selection' color $i1 background $acs,
+  'body' --primary-6 (0, 122, 255) --color-border $ln --color-fill-1 $sf2
+    --color-fill-2 $sf3 --color-fill-3 $sf3 --color-bg-popup $sf
+    --border-radius-small 7px --border-radius-medium 10px --border-radius-large
+    12px --color-bg-1 $sf --color-bg-2 $sf --color-bg-3 $sf --color-bg-4 $sf
+    --color-bg-5 $sf --color-text-1 $i1 --color-text-2 $i2 --color-text-3 $i3
+    --color-text-4 $i4 font (400 13px/1.5 $fui) background var(--dl-bg) color
+    $i1 letter-spacing -0.006em,
+  'html,body,#app' height 100% -webkit-font-smoothing antialiased,
+  'html,body,#app,.page-title,.empty-title,.install-log,.reading,.loading-row,.loading-state,.section:first-child,.instance-group:first-of-type,.field:last-child'
+    margin 0,
+  'html,body,#app,.page-back,.icon-btn' padding 0,
+  'button,input,textarea,select' font-family inherit,
+  'a' text-decoration none,
+  'a:hover' text-decoration underline,
+  '::-webkit-scrollbar' width 10px height 10px,
+  '::-webkit-scrollbar-thumb' border (3px solid transparent) background $lns
+    border-radius 6px background-clip padding-box,
+  '.app-shell,.app-main,.detail-body,.dir-pane,.profile-pane,.rail,.app-boot,.empty,.app-titlebar,.rail-brand,.rail-item,.rail-nav,.dir-list,.page-head,.section-head,.reading,.loading-row,.loading-state,.update-result,.row-main,.env-col,.list-row,.fda-app,.field,.proxy-field,.picker-list,.field-row,.field-value,.env-line,.board-toolbar,.detail-id,.detail-name-row,.instance-row,.row-meta,.detail-meta,.dir-item,.skipped-row,.test-fact,.install-block,.proxy-body,.proxy-grid,.danger-card,.danger-zone,.save-bar,.startup-note,.notice,.fda-status,.search-box,.resource-card,.page-actions,.section-actions,.row-actions,.inline,.dialog-footer,.btn-row,.manual-actions,.alias-row,.install-head,.group-head,.row-title,.cmd-row,.empty-actions,.pane-head,.picker-item'
+    display flex,
+  '.page-back,.btn,.icon-btn,.empty-glyph,.tool-state,.tag,.pill,.pill-i,.status-badge,.menu-danger'
+    display inline-flex,
+  '.data-split,.test-facts,.resource-grid' display grid,
+  '.app-main,.detail-body,.dir-pane,.profile-pane,.rail,.app-boot,.empty,.rail-nav,.dir-list,.row-main,.env-col,.field,.proxy-field,.picker-list,.install-block,.proxy-body,.resource-card,.env-field'
+    flex-direction column,
+  '.app-titlebar,.rail-brand,.rail-item,.page-head,.section-head,.reading,.loading-row,.loading-state,.update-result,.list-row,.fda-app,.field-row,.field-value,.env-line,.board-toolbar,.detail-id,.detail-name-row,.instance-row,.row-meta,.detail-meta,.dir-item,.danger-card,.danger-zone,.save-bar,.startup-note,.search-box,.page-back,.btn,.icon-btn,.empty-glyph,.tool-state,.tag,.pill,.pill-i,.status-badge,.menu-danger,.page-actions,.section-actions,.row-actions,.inline,.dialog-footer,.btn-row,.manual-actions,.alias-row,.install-head,.group-head,.row-title,.cmd-row,.empty-actions,.pane-head,.picker-item,.app-boot,.empty'
+    align-items center,
+  '.app-boot,.empty,.btn,.icon-btn,.empty-glyph,.tool-state' justify-content
+    center,
+  '.page-head,.save-bar,.danger-card,.danger-zone' justify-content space-between,
+  '.app-titlebar,.field-value,.env-line,.dialog-footer' justify-content flex-end,
+  '.app-boot,.app-shell,.app-main,.fill,.rail' height 100%,
+  '.app-boot,.app-shell,.rail-item,.input,.page,.env-line,.fda-app,.fill,.plugin-panel .group-head'
+    width 100%,
+  '.rail-item,.input,.btn,.search-box' height 32px,
+  '.app-shell,.surface,.track,.data-split,.ellipsis' overflow hidden,
+  '.app-scroll,.dir-list' overflow-y auto,
+  '.app-titlebar,.rail' user-select none,
+  '.rail-item,.page-back,.pill-i,.search-input,.plugin-panel .group-head,.resource-card'
+    border none,
+  '.btn,.icon-btn' border (1px solid transparent),
+  '.surface,.save-bar,.data-split,.notice,.fda-status,.empty-glyph,.dl-avatar,.install-log,.picker-item'
+    border $bdl,
+  '.rail-item,.btn,.icon-btn,.tool-state,.cmd,.dir-item,.input,.search-box,.install-log,.picker-item'
+    border-radius 7px,
+  '.surface,.save-bar,.data-split,.notice,.fda-status,.fda-app' border-radius
+    10px,
+  '.empty-glyph,.status-dot,.bundle-dot,.host-dot,.fda-dot,.spinner'
+    border-radius 50%,
+  '.rail-item,.btn,.icon-btn,.pill-i,.search-input,.resource-card' background
+    transparent,
+  '.surface,.save-bar,.data-split,.bq,.input,.search-box,.instance-row,.picker-item'
+    background $sf,
+  '.dir-pane,.fda-app,.tabs,.notice,.fda-status,.empty-glyph,.dl-avatar,.plugin-panel .group-head,.install-log,.tool-state.is-pending'
+    background $sf2,
+  '.pill,.cmd,.track' background $sf3,
+  '.input,.search-input,.picker-item,.resource-card' color $i1,
+  '.notice,.fda-status,.bundle-row.is-shipped .bundle-name,.conn-value,.test-value,.group-title,.install-head,.install-log,.update-result,.btn'
+    color $i2,
+  '.row-meta,.detail-meta,.empty-text,.reading,.loading-row,.loading-state,.muted,.save-hint,.section-title,.pane-title,.test-label,.empty-glyph,.status-badge,.search-box,.icon-btn,.pill-i,.plugin-panel .group-head,.tool-state.is-pending'
+    color $i3,
+  '.input::placeholder,.search-input::placeholder,.dim,.meta-sep,.group-count,.group-empty'
+    color $i4,
+  '.rail-item.is-active svg,a,.bg,.page-back' color $ac,
+  '.update-result.is-ok,.addr,.status-badge.is-run' color $rn,
+  '.menu-danger,.btn--danger,.status-badge.is-danger,.error-text' color $dg,
+  '.rail-item,.input,.tab' font-size 13px,
+  '.sm,.save-hint,.test-fact,.install-head,.row-meta,.detail-meta,.bs,.cmd,.update-result,.error-text,.group-empty,.input.mono'
+    font-size 12px,
+  '.rail-count,.group-count,.alias-row .chip' font-size 11px,
+  '.section-title,.pane-title,.plugin-panel .group-head' font
+    (600 12px/1.4 $fui),
+  '.pill-i,.status-badge' font (500 12px/1 $fui),
+  '.row-title,.version-name,.empty-title' font (600 15px/1.4 $fui),
+  '.rail-item,.plugin-panel .group-head,.fda-app,.resource-card' text-align left,
+  '.rail-count,.field-value,.env-col' text-align right,
+  '.rail-name,.btn,.tag,.pill-i,.status-badge,.ellipsis' white-space nowrap,
+  '.rail-item,.pill-i,.input' padding (0 10px),
+  '.pad,.danger-card,.danger-zone' padding 16px,
+  '.save-bar,.startup-note,.update-result,.group-empty' padding (12px 16px),
+  '.rail-nav,.dir-list,.pill' gap 2px,
+  '.row-main,.env-col,.resource-card' gap 3px,
+  '.row-meta,.detail-meta,.dir-item,.app-boot,.empty,.btn,.field,.proxy-field,.picker-list,.field-value,.env-line,.pill-i,.status-badge,.menu-danger,.plugin-panel .group-head'
+    gap 6px,
+  '.app-titlebar,.page-actions,.section-actions,.row-actions,.inline,.dialog-footer,.btn-row,.manual-actions,.alias-row,.install-head,.group-head,.row-title,.cmd-row,.empty-actions,.pane-head,.picker-item,.skipped-row,.test-fact,.test-facts,.install-block,.env-field'
+    gap 8px,
+  '.rail-brand,.rail-item' gap 9px,
+  '.section-head,.reading,.loading-row,.loading-state,.update-result,.notice,.fda-status,.profile-edit'
+    gap 10px,
+  '.board-toolbar,.detail-id,.detail-name-row,.instance-row,.bundle-row' gap
+    12px,
+  '.list-row,.fda-app,.proxy-body,.proxy-grid' gap 14px,
+  '.save-bar,.startup-note' gap 16px,
+  '.field-row,.danger-card,.danger-zone' gap 20px,
+  '.app-boot,.app-shell' background var(--dl-bg),
+  '.app-boot-mark' width 48px height 48px border-radius 12px margin-bottom 8px,
+  '.app-boot-title' font (600 20px/1.3 $fui),
+  '.app-titlebar' height 52px padding-inline 24px,
+  '.app-scroll' min-height 0 flex 1,
+  '.titlebar-action' position relative,
+  '.titlebar-update,.notice--info' color $aci background $acs border-color $acl,
+  '.titlebar-update' width 108px height 30px border-radius 8px,
+  '.titlebar-update:disabled' opacity 1 color $i2 background $sf2 border-color
+    $ln,
+  '.titlebar-progress' position absolute inset (auto 8px 3px) width
+    (calc(100% - 16px)) height 2px accent-color $ac pointer-events none,
+  '.rail' width 216px padding (0 10px 12px) border-right $bdl color
+    var(--dl-rail-ink) background var(--dl-rail) backdrop-filter
+    (saturate(180%) blur(20px)) -webkit-backdrop-filter
+    (saturate(180%) blur(20px)),
+  '.rail-drag' height 44px,
+  '.rail-brand' padding (6px 10px 22px),
+  '.rail-mark,.tool-state' width 26px height 26px,
+  '.rail-name' font (600 14px/1.4 $fui),
+  '.rail-settings' margin-top 8px,
+  '.rail-item' color var(--dl-rail-ink),
+  '.rail-item:hover,.dir-item:hover' background var(--dl-rail-hover),
+  '.rail-item.is-active' background var(--dl-rail-active),
+  '.rail-item.is-active,.bundle-row.is-shipped .bundle-name' font-weight 500,
+  '.rail-count' min-width 16px color var(--dl-rail-dim),
+  '.page' max-width 1000px margin (0 auto) padding (36px 48px 64px),
+  '.page-head' margin-bottom 24px gap 24px,
+  '.page-title' font (600 28px/1.2 $fui) letter-spacing -0.022em,
+  '.page-back' margin (0 0 8px -2px) background none gap 5px,
+  '.page-back:hover,.dir-item.is-selected .dir-name,.save-bar.is-dirty .save-hint'
+    color $aci,
+  '.section' margin-top 28px,
+  '.section-head' margin-bottom 8px,
+  '.section-actions' margin-left auto,
+  '.surface' box-shadow (0 0 0 0.5px rgba(0, 0, 0, 0.02)),
+  '.list-row' min-height 62px padding (12px 16px),
+  '.btn' padding (0 13px) font (550 13px/1 $fui),
+  '.btn:focus-visible' outline (2px solid var(--dl-focus)) outline-offset 1px,
+  '.btn:disabled' opacity 0.42 pointer-events none,
+  '.btn:disabled,.icon-btn:disabled' cursor default,
+  '.icon-btn' width 28px height 28px,
+  '.icon-btn:disabled' opacity 0.4,
+  '.icon-btn:hover:not(:disabled),.bq:hover:not(:disabled)' color $i1 background
+    $sf2,
+  '.bs,.chip,.seg-item' height 26px,
+  '.bs,.alias-row .chip' padding (0 9px),
+  '.bg' padding (0 8px),
+  '.bq' border-color $lns,
+  '.bds' color #fff background $dg border-color $dg,
+  '.bds:hover:not(:disabled)' background #99322c,
+  '.btn--danger:hover:not(:disabled)' background var(--dl-danger-soft),
+  '.titlebar-update:is(:hover:not(:disabled),.is-ready),.btn--primary,.br' color
+    #fff background $ac border-color $ac,
+  '.btn--primary:hover:not(:disabled),.br:hover:not(:disabled)' color #fff
+    background #0071e3 border-color #0071e3,
+  '.field,.host-bar,.machine-bar' margin-bottom 16px,
+  '.field-row' min-height 48px padding (10px 14px),
+  '.field-label' font-weight 550,
+  '.field-hint' display none,
+  '.field-value' max-width 62%,
+  '.input,.search-box' border (1px solid $lns),
+  '.input,.search-input' outline none,
+  '.input.is-err' border-color $dg,
+  '.input:disabled' color $i3 background $sf2,
+  '.input:disabled,.fda-app:disabled' cursor not-allowed,
+  '.input:focus,.search-box:focus-within' border-color $acl box-shadow
+    (0 0 0 3px $acs),
+  'textarea.input' height auto min-height 84px padding (8px 10px) resize
+    vertical,
+  '.tag' height 18px padding (0 6px) border-radius 4px font (500 11px/1 $fui)
+    color $i3 background $sf3 gap 4px,
+  '.tr,.tool-state.is-on' color $rn background var(--dl-run-soft),
+  '.tw,.startup-note' color $wn background var(--dl-warn-soft),
+  '.td,.tool-state.is-off' color $dg background var(--dl-danger-soft),
+  '.ta,.bg:hover:not(:disabled)' color $aci background $acs,
+  '.pill' border-radius 8px padding 3px,
+  '.pill-i' border-radius 6px,
+  '.pill-i:hover,.plugin-panel .group-head.is-toggle:hover' color $i1,
+  '.pill-i.is-active' color $i1 background $sf box-shadow var(--dl-lift-1),
+  '.tabs' margin-bottom 20px,
+  '.tab' height auto padding (4px 14px),
+  '.alias-row .chip' height 24px,
+  '.notice,.fda-status' padding (11px 14px) font (12px/1.55 $fui) align-items
+    flex-start,
+  '.notice-title' font-weight 650,
+  '.notice--warn' color $wn background var(--dl-warn-soft) border-color
+    rgba(169, 106, 18, 0.28),
+  '.notice--danger' color $dg background var(--dl-danger-soft),
+  '.notice--danger,.danger-zone' border-color rgba(174, 59, 52, 0.28),
+  '.notice--ok,.fda-status.is-granted' background var(--dl-run-soft)
+    border-color rgba(47, 125, 82, 0.28),
+  '.notice--ok' color $rn,
+  '.empty' padding (56px 24px) text-align center,
+  '.empty-glyph' width 48px height 48px margin-bottom 14px,
+  '.empty-text' max-width 46ch margin (6px 0 0),
+  '.empty-actions' margin-top 18px,
+  '.dl-avatar' object-fit cover border-radius 8px,
+  '.status-badge:is(.is-warn,.is-busy)' color $wn,
+  '.status-dot' width 6px height 6px background currentColor,
+  '.status-dot.is-pulse' animation (dl-pulse 1.2s ease-in-out infinite),
+  '.bundle-dot,.host-dot,.fda-dot' width 8px height 8px background $i4,
+  '.is-spinning' animation (dl-spin 700ms linear infinite) transform-origin
+    (50% 50%),
+  '.instance-row,.bundle-row' min-height 58px,
+  '.instance-row' padding (10px 14px) transition (background 0.12s $ease),
+  '.instance-row.is-live' background var(--dl-live-wash),
+  '.instance-row.is-focus' animation (dl-flash 1.6s $ease),
+  '.instance-row .row-actions' gap 4px,
+  '.board-toolbar' margin-bottom 10px,
+  '.search-box' width 280px padding (0 9px) gap 7px,
+  '.search-clear' width 20px height 20px,
+  '.instance-group' margin-top 24px,
+  '.instance-group .group-head' margin (0 2px 8px),
+  '.group-title' font (650 12px/1.4 $fui),
+  '.detail-head,.env-row,.resource-card' align-items flex-start,
+  '.env-field' align-items flex-end max-width none,
+  '.env-error' flex-basis 100%,
+  '.env-key' width 200px,
+  '.port-input' width 140px,
+  '.avail-search' width 172px,
+  '.name-input,.env-value' width 260px,
+  '.path' max-width 460px,
+  '.conn-value' max-width 62ch,
+  '.addr' max-width 420px,
+  '.save-bar' position sticky bottom 0 box-shadow var(--dl-lift-2),
+  '.save-bar,.plugin-panel .notice+.section-head,.plugin-panel .notice+.surface'
+    margin-top 16px,
+  '.save-bar.is-dirty .save-hint,.dir-name' font-weight 600,
+  '.plugin-panel .notice+.notice,.mt-12' margin-top 12px,
+  '.plugin-panel .group-head' padding (9px 16px) border-top $bdl,
+  '.plugin-panel .group-head:first-child' border-top none,
+  '.group-chev' transition (transform 0.25s $ease),
+  '.group-chev.is-open' transform rotate(180deg),
+  '.skipped-row,.test-fact' align-items baseline,
+  '.skipped-row+.skipped-row' margin-top 6px,
+  '.install-block' padding (0 16px 14px),
+  '.track' height 6px,
+  '.track,.fill' border-radius 999px,
+  '.fill' transition (width 0.25s $ease),
+  '.cmd' padding (9px 11px) user-select text,
+  '.cmd,.install-log' white-space pre-wrap word-break break-all,
+  '.install-log' max-height 180px overflow auto padding (10px 12px) font
+    (11px/1.6 var(--dl-font-mono)),
+  '.data-split' grid-template-columns (300px minmax(0, 1fr)) min-height 380px,
+  '.pane-head' min-height 44px padding (8px 12px 8px 14px),
+  '.pane-head,.startup-note' border-bottom $bdl,
+  '.dir-list' max-height 520px padding 6px,
+  '.dir-item' padding (8px 8px 8px 10px),
+  '.profile-edit .input' max-width 320px flex 1,
+  '.test-facts' margin-top 10px,
+  '.test-label' width 62px,
+  '.conn-value,.test-value' overflow-wrap anywhere,
+  '.resource-grid' grid-template-columns (repeat(3, minmax(0, 1fr))),
+  '.resource-card' padding (16px 18px),
+  '.resource-card+.resource-card' border-left $bdl,
+  '.resource-num' font (600 28px/1.1 $fui),
+  '.proxy-body' padding (14px 16px),
+  '.fda-app' padding (12px 14px) border (1px dashed $lns) color inherit,
+  '.fda-app:disabled' opacity 0.65,
+  '.picker-item' height 38px padding (0 12px),
+  '.ellipsis' text-overflow ellipsis,
+  '.tnum,.titlebar-update' font-variant-numeric tabular-nums,
+  '.mb-14' margin-bottom 14px,
+  '.ai-c' align-items center,
+  '.loading-row,.loading-state' padding (24px 16px),
+  '.mono' font-family var(--dl-font-mono) font-variant-ligatures none,
+  '.spinner' width 12px height 12px border (2px solid currentColor)
+    border-right-color transparent animation (dl-spin 0.7s linear infinite),
+  '.dir-item.is-selected,.fda-app:hover:not(:disabled),.picker-item:hover:not(:disabled)'
+    background $acs,
+  '.save-bar.is-dirty,.fda-app:hover:not(:disabled),.picker-item:hover:not(:disabled)'
+    border-color $acl,
+  '.instance-row:hover,.machine-row:hover,.resource-card:hover' background $sf2,
+  '.fda-status.is-granted .fda-dot,.fill,.bundle-dot.is-on,.host-dot.is-ok,.fda-dot.is-ok'
+    background $rn,
+  '.bundle-dot.is-bad,.host-dot.is-unreachable,.host-dot.is-starting' background
+    $wn,
+  '.group-empty,.proxy-body,.update-result,.list-row+.list-row,.field-row+.field-row,.instance-row+.instance-row,.install-item+.install-item'
+    border-top $bdl,
+  '.rail-item,.page-back,.btn,.icon-btn,.pill-i,.instance-row,.machine-row,.dir-item,.picker-item,.fda-app,.resource-card,.plugin-panel .group-head.is-toggle'
+    cursor pointer,
+  '.pill,.btn-row,.alias-row,.avail-toolbar,.row-meta,.detail-meta,.field-value'
+    flex-wrap wrap,
+  '.page-actions,.row-actions,.app-titlebar,.rail,.rail-drag,.rail-mark,.dl-avatar,.group-chev,.test-label,.tool-state,.bundle-dot,.host-dot,.fda-dot'
+    flex-shrink 0,
+  '.spacer,.env-field,.app-main,.row-main,.notice-body,.page-head-main,.rail-label,.cmd,.search-input,.field-row>.field-label'
+    flex 1,
+  '.detail-body,.dir-pane,.profile-pane,.detail-id,.detail-name-row,.proxy-field,.row-title,.version-name,.empty-title,.row-meta,.detail-meta,.field-value,.conn-value,.test-value,.app-main,.row-main,.notice-body,.page-head-main,.rail-label,.cmd,.search-input,.field-row>.field-label,.profile-edit'
+    min-width 0
+);
+$arco: (
+  '.arco-select-view' border-color $lns,
+  '.arco-select-view,.arco-btn,.arco-message' border-radius 7px,
+  '.arco-select-focused .arco-select-view' border-color $acl box-shadow
+    (0 0 0 3px $acs),
+  '.arco-select-popup,.arco-popconfirm,.arco-dropdown-menu' border $bdl
+    box-shadow var(--dl-lift-2),
+  '.arco-message' box-shadow var(--dl-lift-2),
+  '.arco-select-option-selected' background $acs color $aci,
+  '.arco-switch' background $lns,
+  '.arco-switch.arco-switch-checked' background $rn,
+  '.arco-modal,.arco-modal-simple' box-shadow var(--dl-lift-3),
+  '.arco-modal-header' border-bottom none padding (20px 22px 0),
+  '.arco-modal-title' font (600 20px/1.3 $fui),
+  '.arco-modal-body' padding (14px 22px 8px),
+  '.arco-modal-footer' border-top $bdl padding (12px 22px),
+  '.arco-btn' font-family inherit,
+  '.arco-btn-primary' background $i1 border-color $i1,
+  '.arco-btn-status-danger' background $dg border-color $dg
+);
+@mixin emit($list, $imp: '') {
+  @each $r in $list {
+    #{list.nth($r, 1)} {
+      @for $i from 2 through list.length($r) {
+        @if $i % 2 == 0 {
+          #{list.nth($r, $i)}: list.nth($r, $i + 1) #{$imp};
+        }
+      }
+    }
   }
 }
-
-.section-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-
-.section-title {
-  font-size: var(--dl-text-sm);
-  font-weight: 600;
-  color: var(--dl-ink-3);
-}
-
-.section-hint {
-  display: none;
-}
-
-.section-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-
-.section-rule {
-  display: none;
-}
-
-.surface {
-  border: 1px solid var(--dl-line);
-  border-radius: var(--dl-r-card);
-  background: var(--dl-surface);
-  overflow: hidden;
-  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.02);
-}
-
-.surface--pad {
-  padding: 16px;
-}
-
-.list-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-height: 62px;
-  padding: 12px 16px;
-
-  & + & {
-    border-top: 1px solid var(--dl-line);
+@include emit($rules);
+@include emit($arco, '!important');
+@media (prefers-reduced-motion: reduce) {
+  .is-spinning {
+    animation: none;
   }
 }
-
-.row-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.row-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: var(--dl-text-lg);
-  font-weight: 600;
-  color: var(--dl-ink);
-}
-
-.row-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-}
-
-.row-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 13px;
-  border: 1px solid transparent;
-  border-radius: var(--dl-r-ctl);
-  background: transparent;
-  color: var(--dl-ink-2);
-  font-family: inherit;
-  font-size: var(--dl-text-md);
-  font-weight: 550;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--dl-fast) var(--dl-ease),
-    border-color var(--dl-fast) var(--dl-ease),
-    color var(--dl-fast) var(--dl-ease),
-    opacity var(--dl-fast) var(--dl-ease);
-
-  &:focus-visible {
-    outline: 2px solid var(--dl-focus);
-    outline-offset: 1px;
+@media (max-width: 900px) {
+  .data-split {
+    grid-template-columns: 1fr;
+    min-height: 0;
   }
-
-  &:disabled {
-    opacity: 0.42;
-    cursor: default;
-    pointer-events: none;
+  .dir-pane {
+    border-right: none;
+    border-bottom: $bdl;
+  }
+  .dir-list {
+    max-height: 220px;
   }
 }
-
-.btn--primary {
-  background: var(--dl-accent);
-  border-color: var(--dl-accent);
-  color: #fff;
-
-  &:hover:not(:disabled) {
-    background: #0071e3;
-    border-color: #0071e3;
-  }
-}
-
-.btn--run {
-  background: var(--dl-accent);
-  border-color: var(--dl-accent);
-  color: #fff;
-
-  &:hover:not(:disabled) {
-    background: #0071e3;
-    border-color: #0071e3;
-  }
-}
-
-.btn--quiet {
-  border-color: var(--dl-line-strong);
-  background: var(--dl-surface);
-  color: var(--dl-ink-2);
-
-  &:hover:not(:disabled) {
-    background: var(--dl-surface-2);
-    color: var(--dl-ink);
-  }
-}
-
-.btn--ghost {
-  padding: 0 8px;
-  color: var(--dl-accent);
-
-  &:hover:not(:disabled) {
-    background: var(--dl-accent-soft);
-    color: var(--dl-accent-ink);
-  }
-}
-
-.btn--danger {
-  border-color: transparent;
-  color: var(--dl-danger);
-  background: transparent;
-
-  &:hover:not(:disabled) {
-    background: var(--dl-danger-soft);
-  }
-}
-
-.btn--danger-solid {
-  border-color: var(--dl-danger);
-  background: var(--dl-danger);
-  color: #fff;
-
-  &:hover:not(:disabled) {
-    background: #99322c;
-  }
-}
-
-.btn--sm {
-  height: 26px;
-  padding: 0 9px;
-  font-size: var(--dl-text-sm);
-}
-
-.btn--block {
-  width: 100%;
-}
-
-.icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--dl-r-ctl);
-  background: transparent;
-  color: var(--dl-ink-3);
-  cursor: pointer;
-  transition:
-    background-color var(--dl-fast) var(--dl-ease),
-    color var(--dl-fast) var(--dl-ease);
-
-  &:hover:not(:disabled) {
-    background: var(--dl-surface-2);
-    color: var(--dl-ink);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--dl-focus);
-    outline-offset: 1px;
-  }
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-}
-
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 16px;
-
-  &:last-child {
-    margin-bottom: 0;
-  }
-}
-
-.field-row {
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  min-height: 48px;
-  padding: 10px 14px;
-
-  & + .field-row {
-    border-top: 1px solid var(--dl-line);
-  }
-}
-
-.field-row-info {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.field-label {
-  font-size: var(--dl-text-md);
-  font-weight: 550;
-  color: var(--dl-ink);
-}
-
-.field-hint {
-  display: none;
-}
-
-.input {
-  width: 100%;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--dl-line-strong);
-  border-radius: var(--dl-r-ctl);
-  background: var(--dl-surface);
-  color: var(--dl-ink);
-  font-family: inherit;
-  font-size: var(--dl-text-md);
-  outline: none;
-  transition:
-    border-color var(--dl-fast) var(--dl-ease),
-    box-shadow var(--dl-fast) var(--dl-ease);
-
-  &::placeholder {
-    color: var(--dl-ink-4);
-  }
-
-  &:focus {
-    border-color: var(--dl-accent-line);
-    box-shadow: 0 0 0 3px var(--dl-accent-soft);
-  }
-
-  &:disabled {
-    background: var(--dl-surface-2);
-    color: var(--dl-ink-3);
-    cursor: not-allowed;
-  }
-}
-
-.input--mono {
-  font-family: var(--dl-font-mono);
-  font-size: var(--dl-text-sm);
-}
-
-.input--error {
-  border-color: var(--dl-danger);
-}
-
-textarea.input {
-  height: auto;
-  min-height: 84px;
-  padding: 8px 10px;
-  line-height: 1.55;
-  resize: vertical;
-}
-
-.tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: 4px;
-  background: var(--dl-surface-3);
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-xs);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.tag--run {
-  background: var(--dl-run-soft);
-  color: var(--dl-run);
-}
-
-.tag--warn {
-  background: var(--dl-warn-soft);
-  color: var(--dl-warn);
-}
-
-.tag--danger {
-  background: var(--dl-danger-soft);
-  color: var(--dl-danger);
-}
-
-.tag--muted {
-  background: var(--dl-surface-3);
-  color: var(--dl-ink-3);
-}
-
-.tag--accent {
-  background: var(--dl-accent-soft);
-  color: var(--dl-accent-ink);
-}
-
-.chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--dl-fast) var(--dl-ease),
-    color var(--dl-fast) var(--dl-ease);
-
-  &:hover {
-    color: var(--dl-ink);
-  }
-
-  &.is-active {
-    background: var(--dl-surface);
-    color: var(--dl-ink);
-    box-shadow: var(--dl-lift-1);
-  }
-}
-
-.chip-count {
-  font-family: var(--dl-font-mono);
-  font-size: var(--dl-text-xs);
-  opacity: 0.72;
-}
-
-.tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-bottom: 20px;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--dl-surface-2);
-}
-
-.tab {
-  padding: 4px 14px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--dl-ink-3);
-  font-family: inherit;
-  font-size: var(--dl-text-md);
-  font-weight: 500;
-  cursor: pointer;
-
-  &:hover {
-    color: var(--dl-ink);
-  }
-
-  &.is-active {
-    background: var(--dl-surface);
-    color: var(--dl-ink);
-    box-shadow: var(--dl-lift-1);
-  }
-}
-
-.notice {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 11px 14px;
-  border: 1px solid var(--dl-line);
-  border-radius: var(--dl-r-card);
-  background: var(--dl-surface-2);
-  color: var(--dl-ink-2);
-  font-size: var(--dl-text-sm);
-  line-height: 1.55;
-}
-
-.notice--warn {
-  border-color: rgba(169, 106, 18, 0.28);
-  background: var(--dl-warn-soft);
-  color: var(--dl-warn);
-}
-
-.notice--danger {
-  border-color: rgba(174, 59, 52, 0.28);
-  background: var(--dl-danger-soft);
-  color: var(--dl-danger);
-}
-
-.notice--ok {
-  border-color: rgba(47, 125, 82, 0.28);
-  background: var(--dl-run-soft);
-  color: var(--dl-run);
-}
-
-.notice--info {
-  border-color: var(--dl-accent-line);
-  background: var(--dl-accent-soft);
-  color: var(--dl-accent-ink);
-}
-
-.notice-title {
-  font-weight: 650;
-}
-
-.notice-body {
-  flex: 1;
-  min-width: 0;
-}
-
-.empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 56px 24px;
-  text-align: center;
-}
-
-.empty-glyph {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 48px;
-  height: 48px;
-  margin-bottom: 14px;
-  border: 1px solid var(--dl-line);
-  border-radius: 50%;
-  color: var(--dl-ink-3);
-  background: var(--dl-surface-2);
-}
-
-.empty-title {
-  margin: 0;
-  font-size: var(--dl-text-lg);
-  font-weight: 600;
-  color: var(--dl-ink);
-}
-
-.empty-text {
-  max-width: 46ch;
-  margin: 6px 0 0;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-md);
-  line-height: 1.6;
-}
-
-.empty-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 18px;
-}
-
-.muted {
-  color: var(--dl-ink-3);
-}
-
-.dim {
-  color: var(--dl-ink-4);
-}
-
-.mono {
-  font-family: var(--dl-font-mono);
-  font-variant-ligatures: none;
-}
-
-.tnum {
-  font-variant-numeric: tabular-nums;
-}
-
-.spacer {
-  flex: 1;
-}
-
-.stack {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.inline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.wrap {
-  flex-wrap: wrap;
-}
-
-.error-text {
-  color: var(--dl-danger);
-  font-size: var(--dl-text-sm);
-}
-
-.spinner {
-  width: 12px;
-  height: 12px;
-  border: 2px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  animation: dl-spin 0.7s linear infinite;
-}
-
 @keyframes dl-spin {
   to {
     transform: rotate(360deg);
   }
 }
-
-.arco-select-view {
-  border-color: var(--dl-line-strong) !important;
-  border-radius: var(--dl-r-ctl) !important;
-  background: var(--dl-surface) !important;
-  color: var(--dl-ink) !important;
-  font-size: var(--dl-text-md) !important;
+@keyframes dl-pulse {
+  50% {
+    opacity: 0.32;
+  }
 }
-
-.arco-select-view:hover {
-  border-color: var(--dl-line-strong) !important;
-  background: var(--dl-surface) !important;
-}
-
-.arco-select-focused .arco-select-view {
-  border-color: var(--dl-accent-line) !important;
-  box-shadow: 0 0 0 3px var(--dl-accent-soft) !important;
-}
-
-.arco-select-size-small .arco-select-view {
-  height: 28px;
-  line-height: 26px;
-}
-
-.arco-select-popup {
-  border: 1px solid var(--dl-line) !important;
-  border-radius: var(--dl-r-card) !important;
-  background: var(--dl-surface) !important;
-  box-shadow: var(--dl-lift-2) !important;
-}
-
-.arco-select-option {
-  color: var(--dl-ink-2) !important;
-  font-size: var(--dl-text-md) !important;
-}
-
-.arco-select-option-hover {
-  background: var(--dl-surface-2) !important;
-}
-
-.arco-select-option-selected {
-  background: var(--dl-accent-soft) !important;
-  color: var(--dl-accent-ink) !important;
-}
-
-.arco-switch {
-  background: var(--dl-line-strong) !important;
-}
-
-.arco-switch-checked {
-  background: var(--dl-run) !important;
-}
-
-.arco-modal,
-.arco-modal-simple {
-  border-radius: var(--dl-r-panel) !important;
-  background: var(--dl-surface) !important;
-  box-shadow: var(--dl-lift-3) !important;
-}
-
-.arco-modal-header {
-  border-bottom: none !important;
-  padding: 20px 22px 0 !important;
-}
-
-.arco-modal-title {
-  font-family: var(--dl-font-display) !important;
-  font-size: 20px !important;
-  font-weight: 600 !important;
-  color: var(--dl-ink) !important;
-}
-
-.arco-modal-body {
-  padding: 14px 22px 8px !important;
-  color: var(--dl-ink-2) !important;
-}
-
-.arco-modal-footer {
-  border-top: 1px solid var(--dl-line) !important;
-  padding: 12px 22px !important;
-}
-
-.arco-btn {
-  border-radius: var(--dl-r-ctl) !important;
-  font-family: inherit !important;
-}
-
-.arco-btn-primary {
-  background: var(--dl-ink) !important;
-  border-color: var(--dl-ink) !important;
-}
-
-.arco-btn-primary:hover {
-  background: #343936 !important;
-}
-
-.arco-btn-status-danger {
-  background: var(--dl-danger) !important;
-  border-color: var(--dl-danger) !important;
-}
-
-.arco-popconfirm,
-.arco-dropdown-menu {
-  border: 1px solid var(--dl-line) !important;
-  border-radius: var(--dl-r-card) !important;
-  background: var(--dl-surface) !important;
-  box-shadow: var(--dl-lift-2) !important;
-}
-
-.arco-dropdown-option {
-  color: var(--dl-ink-2) !important;
-  font-size: var(--dl-text-md) !important;
-}
-
-.arco-dropdown-option:hover {
-  background: var(--dl-surface-2) !important;
-  color: var(--dl-ink) !important;
-}
-
-.arco-message {
-  border-radius: var(--dl-r-ctl) !important;
-  box-shadow: var(--dl-lift-2) !important;
-}
-
-.arco-progress-line {
-  background: var(--dl-surface-3) !important;
-}
-
-.arco-progress-line-inner {
-  background: var(--dl-run) !important;
+@keyframes dl-flash {
+  from {
+    background-color: $acs;
+  }
 }

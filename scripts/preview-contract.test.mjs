@@ -1,285 +1,213 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
-const read = (path) =>
-  readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
-const parse = (path) =>
-  ts.createSourceFile(path, read(path), ts.ScriptTarget.Latest, true)
-
-function findNodes(node, predicate) {
-  const matches = []
-  function visit(child) {
-    if (predicate(child)) matches.push(child)
-    ts.forEachChild(child, visit)
-  }
-  visit(node)
-  return matches
-}
-
-const rust = read('src-tauri/src/lib.rs')
-const registration = rust.match(/tauri::generate_handler!\[([^\]]+)\]/)?.[1]
-assert.ok(registration, 'Tauri command registration must be present')
-const registered = [...registration.matchAll(/(\w+)::(\w+)\s*,/g)]
-const commandNames = registered.map(([, , name]) => name).sort()
-const modules = [...new Set(registered.map(([, module]) => module))]
-const rustModules = new Map(
-  modules.map((module) => [module, read(`src-tauri/src/${module}.rs`)]),
+const { ok, equal: eq, deepEqual: deq, match, throws, rejects } = assert
+const read = (p) => fs.readFileSync(new URL(`../${p}`, import.meta.url), 'utf8')
+const parse = (p) =>
+  ts.createSourceFile(p, read(p), ts.ScriptTarget.Latest, true)
+const walk = (n, p, o = []) => (
+  p(n) && o.push(n),
+  ts.forEachChild(n, (c) => void walk(c, p, o)),
+  o
 )
-const frontend = parse('src/api/index.ts')
-const preview = parse('src/api/mock.ts')
-const calls = findNodes(
-  frontend,
-  (node) => ts.isCallExpression(node) && node.expression.getText() === 'call',
-).map((node) => {
-  assert.ok(ts.isStringLiteral(node.arguments[0]), 'Use a literal command name')
-  return { name: node.arguments[0].text, args: node.arguments[1] }
-})
+const reg = read('src-tauri/src/lib.rs').match(
+  /tauri::generate_handler!\[([^\]]+)\]/,
+)?.[1]
+ok(reg)
+const registered = [...reg.matchAll(/(\w+)::(\w+)\s*,/g)]
+const cmds = registered.map(([, , n]) => n).sort()
+const mods = new Map(
+  [...new Set(registered.map(([, m]) => m))].map((m) => [
+    m,
+    read(`src-tauri/src/${m}.rs`),
+  ]),
+)
+const [fe, pv] = [parse('src/api/index.ts'), parse('src/api/mock.ts')]
+const calls = walk(
+  fe,
+  (n) => ts.isCallExpression(n) && n.expression.getText() === 'call',
+).map(
+  (n) => (
+    ok(ts.isStringLiteral(n.arguments[0])),
+    { name: n.arguments[0].text, args: n.arguments[1] }
+  ),
+)
+const INJ = ['State', 'AppHandle', 'tauri::AppHandle', 'tauri::WebviewWindow']
+const paramsOf = (src, name) => {
+  const re = new RegExp(
+    `(#\\[tauri::command[^\\]]*\\])\\s*pub(?:\\([^)]*\\))?\\s+(?:async\\s+)?fn\\s+${name}\\s*\\(([^)]*)\\)`,
+  )
+  const m = src.match(re)
+  ok(m, name)
+  const params = [...m[2].matchAll(/(\w+)\s*:\s*([^,\n]+)/g)]
+    .filter(([, , t]) => !INJ.some((p) => t.trim().startsWith(p)))
+    .map(([, key, t]) => ({ key, opt: t.trim().startsWith('Option<') }))
+  return { snake: m[1].includes('"snake_case"'), params }
+}
 
 test('desktop registration, frontend API and browser preview agree on commands', () => {
-  assert.deepEqual(
-    [...new Set(calls.map(({ name }) => name))].sort(),
-    commandNames,
+  deq([...new Set(calls.map((c) => c.name))].sort(), cmds)
+  const [sw] = walk(
+    pv,
+    (n) => ts.isSwitchStatement(n) && n.expression.getText() === 'cmd',
   )
-  const [dispatch] = findNodes(
-    preview,
-    (node) => ts.isSwitchStatement(node) && node.expression.getText() === 'cmd',
-  )
-  assert.ok(dispatch, 'Browser preview command dispatch must be present')
-  const previewCommands = dispatch.caseBlock.clauses
+  ok(sw)
+  const cs = sw.caseBlock.clauses
     .filter(ts.isCaseClause)
-    .map((clause) => clause.expression.text)
-
-  const frontendOnlyPreview = 'download_launcher_update'
-  assert.deepEqual(
-    previewCommands.sort(),
-    commandNames.filter((name) => name !== frontendOnlyPreview),
+    .map((c) => c.expression.text)
+  deq(
+    cs.sort(),
+    cmds.filter((n) => n !== 'download_launcher_update'),
   )
 })
-
 test('browser preview follows desktop command casing rules', () => {
-  const desktopSnakeCase = [...rustModules.values()]
-    .flatMap((source) =>
-      [
-        ...source.matchAll(
-          /#\[tauri::command\(rename_all = "snake_case"\)\]\s*pub (?:async )?fn (\w+)/g,
-        ),
-      ].map(([, name]) => name),
-    )
-    .filter((name) => commandNames.includes(name))
-  const [casing] = findNodes(
-    preview,
-    (node) =>
-      ts.isVariableDeclaration(node) &&
-      node.name.getText() === 'SNAKE_CASE_COMMANDS',
+  const re =
+    /#\[tauri::command\(rename_all = "snake_case"\)\]\s*pub (?:async )?fn (\w+)/g
+  const snake = [...mods.values()]
+    .flatMap((s) => [...s.matchAll(re)].map(([, n]) => n))
+    .filter((n) => cmds.includes(n))
+  const [v] = walk(
+    pv,
+    (n) =>
+      ts.isVariableDeclaration(n) && n.name.getText() === 'SNAKE_CASE_COMMANDS',
   )
-  const [commands] = casing.initializer.arguments
-  assert.deepEqual(
-    commands.elements.map((node) => node.text).sort(),
-    desktopSnakeCase.sort(),
+  deq(
+    v.initializer.arguments[0].elements.map((n) => n.text).sort(),
+    snake.sort(),
   )
 })
-
 test('every frontend API call sends the parameter keys declared by Rust', () => {
-  const serverInjected = [
-    'State',
-    'AppHandle',
-    'tauri::AppHandle',
-    'tauri::WebviewWindow',
-  ]
-  for (const [, module, name] of registered) {
-    const signature = rustModules
-      .get(module)
-      .match(
-        new RegExp(
-          `(#\\[tauri::command[^\\]]*\\])\\s*pub(?:\\([^)]*\\))?\\s+(?:async\\s+)?fn\\s+${name}\\s*\\(([^)]*)\\)`,
-        ),
+  for (const [, m, name] of registered) {
+    const { snake, params } = paramsOf(mods.get(m), name)
+    const mapped = params.map(({ key, opt }) => ({
+      key: snake ? key : key.replace(/_([a-z])/g, (_, l) => l.toUpperCase()),
+      opt,
+    }))
+    const [all, req] = [
+      mapped.map((p) => p.key),
+      mapped.filter((p) => !p.opt).map((p) => p.key),
+    ]
+    const hits = calls.filter((c) => c.name === name)
+    ok(hits.length > 0, name)
+    for (const { args } of hits) {
+      if (args) ok(ts.isObjectLiteralExpression(args), name)
+      const ks = args?.properties.map((p) => p.name.getText()) ?? []
+      deq(
+        ks.filter((k) => !all.includes(k)),
+        [],
+        `${name}: unknown`,
       )
-    assert.ok(signature, `Missing Rust signature for ${module}::${name}`)
-    const [, attribute, params] = signature
-    const rustParams = [...params.matchAll(/(\w+)\s*:\s*([^,\n]+)/g)]
-      .filter(
-        ([, , type]) =>
-          !serverInjected.some((prefix) => type.trim().startsWith(prefix)),
+      deq(
+        req.filter((k) => !ks.includes(k)),
+        [],
+        `${name}: missing`,
       )
-      .map(([, key, type]) => ({
-        key: attribute.includes('"snake_case"')
-          ? key
-          : key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()),
-        optional: type.trim().startsWith('Option<'),
-      }))
-    const allRustKeys = rustParams.map((param) => param.key)
-    const requiredRustKeys = rustParams
-      .filter((param) => !param.optional)
-      .map((param) => param.key)
-
-    const matchingCalls = calls.filter((call) => call.name === name)
-    assert.ok(matchingCalls.length > 0, `Missing frontend call for ${name}`)
-    for (const { args } of matchingCalls) {
-      if (args) assert.ok(ts.isObjectLiteralExpression(args), name)
-      const frontendKeys =
-        args?.properties.map((property) => property.name.getText()) ?? []
-      const unknownKeys = frontendKeys.filter(
-        (key) => !allRustKeys.includes(key),
-      )
-      const missingKeys = requiredRustKeys.filter(
-        (key) => !frontendKeys.includes(key),
-      )
-      assert.deepEqual(unknownKeys, [], `${name}: unknown keys`)
-      assert.deepEqual(missingKeys, [], `${name}: missing required keys`)
     }
   }
 })
-
 test('launcher update commands never accept URL, hash, or path parameters from the UI', () => {
-  const updateRust = read('src-tauri/src/update.rs')
-  const expected = {
-    download_launcher_update: ['on_progress', 'version'],
-    restart_launcher_update: [],
-  }
-  const serverInjected = [
-    'State',
-    'AppHandle',
-    'tauri::AppHandle',
-    'tauri::WebviewWindow',
+  const u = read('src-tauri/src/update.rs')
+  const exp = [
+    ['download_launcher_update', ['on_progress', 'version']],
+    ['restart_launcher_update', []],
   ]
-  for (const [name, allowed] of Object.entries(expected)) {
-    const signature = updateRust.match(
-      new RegExp(
-        `#\\[tauri::command[^\\]]*\\]\\s*pub(?:\\([^)]*\\))?\\s+(?:async\\s+)?fn\\s+${name}\\s*\\(([^)]*)\\)`,
-      ),
+  for (const [n, w] of exp)
+    deq(
+      paramsOf(u, n)
+        .params.map((p) => p.key)
+        .sort(),
+      w,
+      n,
     )
-    assert.ok(signature, `Missing Rust signature for ${name}`)
-    const keys = [...signature[1].matchAll(/(\w+)\s*:\s*([^,\n]+)/g)]
-      .filter(
-        ([, , type]) =>
-          !serverInjected.some((prefix) => type.trim().startsWith(prefix)),
-      )
-      .map(([, key]) => key)
-      .sort()
-    assert.deepEqual(keys, allowed, name)
-  }
 })
 
-function sourceModule(path, dependencies = {}) {
-  let { outputText } = ts.transpileModule(read(path), {
+const srcMod = (p, deps = {}) => {
+  const { outputText: o } = ts.transpileModule(read(p), {
     compilerOptions: { module: ts.ModuleKind.ESNext },
   })
-  for (const [specifier, url] of Object.entries(dependencies)) {
-    outputText = outputText.replace(`from '${specifier}'`, `from '${url}'`)
-  }
-  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+  const s = Object.entries(deps).reduce(
+    (a, [k, u]) => a.replace(`from '${k}'`, `from '${u}'`),
+    o,
+  )
+  return `data:text/javascript;base64,${Buffer.from(s).toString('base64')}`
 }
-
-const sshTargetModule = sourceModule('src/sshTarget.ts')
-const remoteCommandModule = sourceModule('src/remoteCommand.ts', {
-  './sshTarget': sshTargetModule,
-})
+const sshM = srcMod('src/sshTarget.ts')
+const remM = srcMod('src/remoteCommand.ts', { './sshTarget': sshM })
 
 test('the preview directory command lists paths with spaces and quotes', async (t) => {
-  const { directoryCommand } = await import(remoteCommandModule)
+  const { directoryCommand } = await import(remM)
   const tmp = fileURLToPath(new URL('../tmp/', import.meta.url))
-  mkdirSync(tmp, { recursive: true })
-  const home = mkdtempSync(join(tmp, 'preview-directory-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
-
-  const name = `O'Brien "draft notes"`
-  const folder = join(home, name)
-  mkdirSync(folder)
-  writeFileSync(join(folder, 'draft.txt'), '')
-  writeFileSync(join(home, 'home.txt'), '')
-  mkdirSync(join(home, '-draft'))
-  writeFileSync(join(home, '-draft', 'relative.txt'), '')
-
-  for (const [path, file] of [
-    [folder, 'draft.txt'],
-    [`~/${name}`, 'draft.txt'],
+  fs.mkdirSync(tmp, { recursive: true })
+  const home = fs.mkdtempSync(join(tmp, 'preview-directory-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const nm = `O'Brien "draft notes"`
+  const dir = join(home, nm)
+  for (const d of [dir, join(home, '-draft')]) fs.mkdirSync(d)
+  for (const f of [
+    join(dir, 'draft.txt'),
+    join(home, 'home.txt'),
+    join(home, '-draft', 'relative.txt'),
+  ])
+    fs.writeFileSync(f, '')
+  const cases = [
+    [dir, 'draft.txt'],
+    [`~/${nm}`, 'draft.txt'],
     ['~', 'home.txt'],
     ['-draft', 'relative.txt'],
-  ]) {
-    const command = directoryCommand('lab', path)
-    const result = spawnSync(
-      '/bin/sh',
-      [
-        '-c',
-        `ssh() { [ "$#" -eq 2 ] && [ "$1" = lab ] && /bin/sh -c "$2"; }\n${command}`,
-      ],
-      { cwd: home, env: { ...process.env, HOME: home }, encoding: 'utf8' },
-    )
-    assert.equal(result.status, 0, `${path}\n${result.stderr}`)
-    assert.ok(result.stdout.includes(file), `${path}\n${result.stdout}`)
+  ]
+  for (const [p, f] of cases) {
+    const sc = `ssh() { [ "$#" -eq 2 ] && [ "$1" = lab ] && /bin/sh -c "$2"; }\n${directoryCommand('lab', p)}`
+    const r = spawnSync('/bin/sh', ['-c', sc], {
+      cwd: home,
+      env: { ...process.env, HOME: home },
+      encoding: 'utf8',
+    })
+    eq(r.status, 0, `${p}\n${r.stderr}`)
+    ok(r.stdout.includes(f), `${p}\n${r.stdout}`)
   }
-  const withIpv6 = directoryCommand('dev@[2001:db8::1] -p 2222', '~')
-  assert.match(withIpv6, /^ssh dev@2001:db8::1 -p 2222 /)
-  assert.throws(
-    () => directoryCommand('fixture.invalid -S none', '~'),
-    /SSH 目标/,
+  match(
+    directoryCommand('dev@[2001:db8::1] -p 2222', '~'),
+    /^ssh dev@2001:db8::1 -p 2222 /,
   )
+  throws(() => directoryCommand('fixture.invalid -S none', '~'), /SSH 目标/)
 })
-
 test('preview host commands validate the same SSH targets as the host form', async (t) => {
-  const storage = new Map()
-  const originalStorage = Object.getOwnPropertyDescriptor(
-    globalThis,
-    'localStorage',
-  )
+  const st = new Map()
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const ls = {
+    getItem: (k) => st.get(k) ?? null,
+    setItem: (k, v) => st.set(k, v),
+  }
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
-    value: {
-      getItem: (key) => storage.get(key) ?? null,
-      setItem: (key, value) => storage.set(key, value),
-    },
+    value: ls,
   })
-  t.after(() => {
-    if (originalStorage) {
-      Object.defineProperty(globalThis, 'localStorage', originalStorage)
-    } else {
-      delete globalThis.localStorage
-    }
-  })
-  const { mockCall } = await import(
-    sourceModule('src/api/mock.ts', {
-      './types': sourceModule('src/api/types.ts'),
-      '../remoteCommand': remoteCommandModule,
-      '../sshTarget': sshTargetModule,
-    })
+  t.after(() =>
+    prev
+      ? Object.defineProperty(globalThis, 'localStorage', prev)
+      : delete globalThis.localStorage,
   )
-  const input = (ssh_target) => ({ display_name: 'Fixture', ssh_target })
-
-  await assert.rejects(
-    mockCall('create_host', { input: input('fixture.invalid -S none') }),
-    /SSH 目标.*-p 2222/,
-  )
-  const { id, ssh_target } = await mockCall('create_host', {
-    input: input('fixture-alias'),
-  })
-  assert.equal(ssh_target, 'fixture-alias')
-  await assert.rejects(
-    mockCall('update_host', {
-      id,
-      input: input('fixture.invalid -o ControlMaster=no'),
-    }),
-    /SSH 目标.*-p 2222/,
-  )
-  for (const target of [
-    'dev@fixture.invalid',
-    'dev@fixture.invalid -p 2222',
-    '-p 2222 dev@fixture.invalid',
-    'dev@fixture.invalid -p2222',
-    '-p2222 dev@fixture.invalid',
-    'dev@[2001:db8::1] -p 2222',
-  ]) {
-    const host = await mockCall('update_host', { id, input: input(target) })
-    assert.equal(host.ssh_target, target)
+  const deps = {
+    './types': srcMod('src/api/types.ts'),
+    '../remoteCommand': remM,
+    '../sshTarget': sshM,
   }
+  const { mockCall } = await import(srcMod('src/api/mock.ts', deps))
+  const inp = (ssh_target) => ({ display_name: 'Fixture', ssh_target })
+  const bad = (c, a) => rejects(mockCall(c, a), /SSH 目标.*-p 2222/)
+  await bad('create_host', { input: inp('fixture.invalid -S none') })
+  const created = await mockCall('create_host', { input: inp('fixture-alias') })
+  eq(created.ssh_target, 'fixture-alias')
+  const { id } = created
+  const badIn = inp('fixture.invalid -o ControlMaster=no')
+  await bad('update_host', { id, input: badIn })
+  const good =
+    'dev@fixture.invalid|dev@fixture.invalid -p 2222|-p 2222 dev@fixture.invalid|dev@fixture.invalid -p2222|-p2222 dev@fixture.invalid|dev@[2001:db8::1] -p 2222'
+  for (const t2 of good.split('|'))
+    eq((await mockCall('update_host', { id, input: inp(t2) })).ssh_target, t2)
 })

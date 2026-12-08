@@ -3,124 +3,76 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import ts from 'typescript'
 
-function importTs(rel) {
-  const source = readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
-  const { outputText } = ts.transpileModule(source, {
+const { equal: eq, deepEqual: deq } = assert
+const mod = (p) => {
+  const src = readFileSync(new URL(`../${p}`, import.meta.url), 'utf8')
+  const { outputText: o } = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext },
   })
   return import(
-    `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+    `data:text/javascript;base64,${Buffer.from(o).toString('base64')}`
   )
 }
 
 test('resolveMenuRoute maps current destinations and rejects legacy routes', async () => {
-  const { resolveMenuRoute } = await importTs('src/shortcuts.ts')
-  const cases = [
-    ['/', 'instances'],
-    ['instances', 'instances'],
-    ['/home', null],
-    ['/instances/abc', 'instances'],
-    ['install', 'install'],
-    ['/versions', null],
-    ['/tasks', null],
-    ['/library?tab=versions', null],
-    ['data', 'data'],
-    ['/homes', null],
-    ['/profiles', null],
-    ['/library', null],
-    ['/library?tab=homes', null],
-    ['machines', 'machines'],
-    ['/hosts', null],
-    ['settings', 'settings'],
+  const { resolveMenuRoute: go } = await mod('src/shortcuts.ts')
+  const ps =
+    '/|instances instances|instances /instances/abc|instances install|install data|data machines|machines settings|settings'
+  const ok = [
+    ...ps.split(' ').map((s) => s.split('|')),
     [{ route: 'machines' }, 'machines'],
     [{ name: '/install' }, 'install'],
-    ['unknown-route', null],
-    [123, null],
   ]
-  for (const [input, expected] of cases) {
-    assert.equal(resolveMenuRoute(input), expected, JSON.stringify(input))
-  }
+  const old =
+    '/home /versions /tasks /library?tab=versions /homes /profiles /library /library?tab=homes /hosts unknown-route'
+  for (const [i, e] of ok) eq(go(i), e, JSON.stringify(i))
+  for (const i of [...old.split(' '), 123]) eq(go(i), null, String(i))
 })
 
 test('handleAppKeydown dispatches shortcuts and respects Escape in editable fields', async () => {
-  const { handleAppKeydown } = await importTs('src/shortcuts.ts')
+  const { handleAppKeydown: on } = await mod('src/shortcuts.ts')
   const calls = []
-  const actions = {
-    go: (route) => calls.push(`go:${route}`),
+  const act = {
+    go: (r) => calls.push(`go:${r}`),
     refresh: () => calls.push('refresh'),
     back: () => calls.push('back'),
   }
-
-  class FakeHTMLElement {
+  class El {
     constructor(tagName, isContentEditable = false) {
-      this.tagName = tagName
-      this.isContentEditable = isContentEditable
-      this.blurred = false
+      Object.assign(this, { tagName, isContentEditable, blurred: false })
     }
     blur() {
       this.blurred = true
     }
   }
-  const previousHTMLElement = globalThis.HTMLElement
-  globalThis.HTMLElement = FakeHTMLElement
+  const prev = globalThis.HTMLElement
+  globalThis.HTMLElement = El
   try {
-    const keyEvent = (overrides) => ({
-      defaultPrevented: false,
-      isComposing: false,
-      keyCode: 0,
-      metaKey: true,
-      ctrlKey: false,
-      altKey: false,
-      shiftKey: false,
-      target: null,
-      ...overrides,
-    })
-
-    for (const [key, expected] of [
-      ['1', 'go:instances'],
-      ['2', 'go:install'],
-      ['3', 'go:data'],
-      ['4', 'go:machines'],
-      [',', 'go:settings'],
-      ['r', 'refresh'],
-      ['R', 'refresh'],
-    ]) {
+    const base = JSON.parse(
+      '{"defaultPrevented":false,"isComposing":false,"keyCode":0,"metaKey":true,"ctrlKey":false,"altKey":false,"shiftKey":false,"target":null}',
+    )
+    const ev = (o) => ({ ...base, ...o })
+    const ks =
+      '1|go:instances 2|go:install 3|go:data 4|go:machines ,|go:settings r|refresh R|refresh'
+    for (const [key, exp] of ks.split(' ').map((s) => s.split('|'))) {
       calls.length = 0
-      assert.equal(handleAppKeydown(keyEvent({ key }), actions), true, key)
-      assert.deepEqual(calls, [expected], key)
+      eq(on(ev({ key }), act), true, key)
+      deq(calls, [exp], key)
     }
-
     calls.length = 0
-    assert.equal(
-      handleAppKeydown(keyEvent({ key: '1', shiftKey: true }), actions),
-      false,
-    )
-    assert.deepEqual(calls, [])
-
-    const input = new FakeHTMLElement('INPUT')
-    calls.length = 0
-    assert.equal(
-      handleAppKeydown(
-        keyEvent({ key: 'Escape', metaKey: false, target: input }),
-        actions,
-      ),
-      true,
-    )
-    assert.equal(input.blurred, true)
-    assert.deepEqual(calls, [])
-
-    const div = new FakeHTMLElement('DIV')
-    calls.length = 0
-    assert.equal(
-      handleAppKeydown(
-        keyEvent({ key: 'Escape', metaKey: false, target: div }),
-        actions,
-      ),
-      true,
-    )
-    assert.deepEqual(calls, ['back'])
+    eq(on(ev({ key: '1', shiftKey: true }), act), false)
+    deq(calls, [])
+    const inp = new El('INPUT')
+    const esc = (target) =>
+      on(ev({ key: 'Escape', metaKey: false, target }), act)
+    eq(esc(inp), true)
+    eq(inp.blurred, true)
+    deq(calls, [])
+    eq(esc(new El('DIV')), true)
+    deq(calls, ['back'])
   } finally {
-    if (previousHTMLElement === undefined) delete globalThis.HTMLElement
-    else globalThis.HTMLElement = previousHTMLElement
+    prev === undefined
+      ? delete globalThis.HTMLElement
+      : (globalThis.HTMLElement = prev)
   }
 })

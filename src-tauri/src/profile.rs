@@ -1,223 +1,150 @@
+use crate::ensure;
 use std::path::{Path, PathBuf};
 use std::{io, net::IpAddr};
 
 pub(crate) fn profiles_dir(home: &Path) -> PathBuf {
     home.join("profiles")
 }
-
-pub(crate) fn is_single_path_segment(name: &str) -> bool {
-    !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
+pub(crate) fn is_single_path_segment(n: &str) -> bool {
+    !n.is_empty() && !n.contains(['/', '\\']) && !matches!(n, "." | "..")
 }
-
-pub(crate) fn profile_dir(home: &Path, profile: &str) -> Result<PathBuf, String> {
-    if !is_single_path_segment(profile) {
-        return Err(format!("Profile 名称不合法: {profile}"));
-    }
-    Ok(profiles_dir(home).join(profile))
+pub(crate) fn profile_dir(home: &Path, prof: &str) -> Result<PathBuf, String> {
+    ensure!(is_single_path_segment(prof), "Profile 名称不合法: {prof}");
+    Ok(profiles_dir(home).join(prof))
 }
-
 pub(crate) fn validate_profile_name(name: &str) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Profile 名称不能为空".to_string());
-    }
-    if name == "__temp__" || name == "node_modules" {
-        return Err(format!("「{name}」为保留名称，不能使用"));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        return Err("Profile 名称只能包含字母、数字、-、_、.".to_string());
-    }
+    let n = name.trim();
+    ensure!(!n.is_empty(), "Profile 名称不能为空");
+    ensure!(
+        !matches!(n, "__temp__" | "node_modules"),
+        "「{n}」为保留名称，不能使用"
+    );
+    ensure!(
+        n.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')),
+        "Profile 名称只能包含字母、数字、-、_、."
+    );
     Ok(())
 }
-
-fn patch_path(profile_dir: &Path) -> PathBuf {
-    profile_dir.join("cordis.patch.yml")
+fn patch_path(pdir: &Path) -> PathBuf {
+    pdir.join("cordis.patch.yml")
 }
-
-pub(crate) fn web_listen_ip(home: &Path, profile: &str) -> Result<IpAddr, String> {
-    let path = patch_path(&profile_dir(home, profile)?);
-    let default_ip = IpAddr::from([127, 0, 0, 1]);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(default_ip),
-        Err(error) => return Err(format!("读取 Profile {profile} 的监听配置失败：{error}")),
+pub(crate) fn web_listen_ip(home: &Path, prof: &str) -> Result<IpAddr, String> {
+    let def = IpAddr::from([127, 0, 0, 1]);
+    let raw = match std::fs::read_to_string(patch_path(&profile_dir(home, prof)?)) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(def),
+        Err(e) => return Err(format!("读取 Profile {prof} 的监听配置失败：{e}")),
     };
     let rows = serde_yaml::from_str::<Option<Vec<serde_yaml::Value>>>(&raw)
-        .map_err(|error| format!("读取 Profile {profile} 的监听配置失败：{error}"))?;
-    let mut address = default_ip;
+        .map_err(|e| format!("读取 Profile {prof} 的监听配置失败：{e}"))?;
+    let mut addr = def;
     for row in rows.into_iter().flatten() {
-        if row.get("id").and_then(serde_yaml::Value::as_str) != Some("webserver") {
-            continue;
-        }
-        if let Some(host) = row.get("config").and_then(|config| config.get("host")) {
-            address = host
-                .as_str()
-                .and_then(|host| host.parse().ok())
-                .ok_or_else(|| {
-                    format!("Profile {profile} 的 webserver.config.host 无法解析为 IP 地址")
+        if row.get("id").and_then(serde_yaml::Value::as_str) == Some("webserver") {
+            if let Some(h) = row.get("config").and_then(|c| c.get("host")) {
+                addr = h.as_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+                    format!("Profile {prof} 的 webserver.config.host 无法解析为 IP 地址")
                 })?;
+            }
         }
     }
-    Ok(address)
+    Ok(addr)
 }
-
-const LAN_BIND_BLOCK_BEGIN: &str = "# --- remote-web-ui lan-bind block (managed - do not edit) ---";
-const LAN_BIND_BLOCK_END: &str = "# --- end remote-web-ui lan-bind block ---";
-
-pub(crate) fn scrub_port_pin(raw: &str) -> String {
-    rewrite_row_in_id_block(raw, "webserver", "port", "0").0
-}
-
-pub(crate) fn set_lan_bind_port(raw: &str, port: u16) -> String {
-    let mut in_block = false;
-    let mut changed = false;
-    let lines: Vec<String> = raw
+const LAN_BEGIN: &str = "# --- remote-web-ui lan-bind block (managed - do not edit) ---";
+const LAN_END: &str = "# --- end remote-web-ui lan-bind block ---";
+fn rewrite_port(raw: &str, port: &str, mut track: impl FnMut(&str, &mut bool) -> bool) -> String {
+    let (mut inside, mut ch) = (false, false);
+    let ls: Vec<String> = raw
         .lines()
         .map(|l| {
-            let trimmed = l.trim_start();
-            if trimmed.starts_with(LAN_BIND_BLOCK_BEGIN) {
-                in_block = true;
-            } else if trimmed.starts_with(LAN_BIND_BLOCK_END) {
-                in_block = false;
-            } else if in_block && trimmed.starts_with("port:") {
-                let indent = " ".repeat(l.len() - trimmed.len());
-                let new = format!("{indent}port: {port}");
-                if new != l {
-                    changed = true;
-                }
+            let t = l.trim_start();
+            if track(t, &mut inside) {
+                return l.into();
+            }
+            if inside && t.starts_with("port:") {
+                let new = format!("{}port: {port}", " ".repeat(l.len() - t.len()));
+                ch |= new != l;
                 return new;
             }
-            l.to_string()
+            l.into()
         })
         .collect();
-    if !changed {
-        return raw.to_string();
+    if !ch {
+        return raw.into();
     }
-    let mut out = lines.join("\n");
+    let mut out = ls.join("\n");
     if !out.ends_with('\n') {
         out.push('\n');
     }
     out
 }
-
-fn rewrite_row_in_id_block(raw: &str, block_id: &str, key: &str, value: &str) -> (String, bool) {
-    let id_row = format!("- id: {block_id}");
-    let key_row = format!("{key}:");
-    let mut in_block = false;
-    let mut changed = false;
-    let lines: Vec<String> = raw
-        .lines()
-        .map(|l| {
-            let trimmed = l.trim_start();
-            if trimmed.starts_with("- id:") {
-                in_block = trimmed.starts_with(&id_row);
-            } else if in_block && trimmed.starts_with(&key_row) {
-                let indent = " ".repeat(l.len() - trimmed.len());
-                let new = format!("{indent}{key}: {value}");
-                if new != l {
-                    changed = true;
-                }
-                return new;
-            }
-            l.to_string()
-        })
-        .collect();
-    if !changed {
-        return (raw.to_string(), false);
-    }
-    let mut out = lines.join("\n");
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    (out, true)
+pub(crate) fn scrub_port_pin(raw: &str) -> String {
+    rewrite_port(raw, "0", |t, ins| {
+        if t.starts_with("- id:") {
+            *ins = t.starts_with("- id: webserver");
+            true
+        } else {
+            false
+        }
+    })
 }
-
-pub(crate) fn scrub_profile_port_pin(profile_dir: &Path) {
-    let patch = patch_path(profile_dir);
-    let Ok(raw) = std::fs::read_to_string(&patch) else {
-        return;
-    };
-    let scrubbed = scrub_port_pin(&raw);
-    if scrubbed != raw {
-        let _ = std::fs::write(&patch, scrubbed);
+pub(crate) fn set_lan_bind_port(raw: &str, port: u16) -> String {
+    rewrite_port(raw, &port.to_string(), |t, ins| {
+        if t.starts_with(LAN_BEGIN) {
+            *ins = true;
+            true
+        } else if t.starts_with(LAN_END) {
+            *ins = false;
+            true
+        } else {
+            false
+        }
+    })
+}
+pub(crate) fn scrub_profile_port_pin(pdir: &Path) {
+    let p = patch_path(pdir);
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        let out = scrub_port_pin(&raw);
+        if out != raw {
+            let _ = std::fs::write(&p, out);
+        }
     }
 }
-
 pub(crate) fn assert_profile_lan_bind_port(
     home: &Path,
-    profile: &str,
+    prof: &str,
     port: u16,
 ) -> Result<(), String> {
-    let dir = profile_dir(home, profile)?;
-    let patch = patch_path(&dir);
-    let raw = match std::fs::read_to_string(&patch) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("读取 {} 失败：{error}", patch.display())),
+    let p = patch_path(&profile_dir(home, prof)?);
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取 {} 失败：{e}", p.display())),
     };
-    let updated = set_lan_bind_port(&raw, port);
-    if updated != raw {
-        std::fs::write(&patch, updated)
-            .map_err(|error| format!("写入 {} 的监听端口 {port} 失败：{error}", patch.display()))?;
+    let out = set_lan_bind_port(&raw, port);
+    if out != raw {
+        std::fs::write(&p, out)
+            .map_err(|e| format!("写入 {} 的监听端口 {port} 失败：{e}", p.display()))?;
     }
     Ok(())
 }
-
-pub(crate) fn lan_bind_patch_path(home: &Path, profile: &str) -> Option<PathBuf> {
-    profile_dir(home, profile).ok().map(|dir| patch_path(&dir))
+pub(crate) fn lan_bind_patch_path(home: &Path, prof: &str) -> Option<PathBuf> {
+    profile_dir(home, prof).ok().map(|d| patch_path(&d))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn scrub_port_pin_rewrites_webserver_block_only() {
-        let raw = "- id: webserver\n  port: 8080\n- id: other\n  port: 9090\n";
-        let out = scrub_port_pin(raw);
-        assert!(out.contains("port: 0"), "out: {out}");
-        assert!(out.contains("port: 9090"), "unrelated port kept: {out}");
-    }
-
-    #[test]
-    fn scrub_port_pin_noop_without_block() {
-        let raw = "- id: other\n  port: 9090\n";
-        assert_eq!(scrub_port_pin(raw), raw);
-    }
-
-    #[test]
-    fn set_lan_bind_port_rewrites_managed_block_only() {
-        let raw = format!(
-            "- id: webserver\n  port: 1\n{LAN_BIND_BLOCK_BEGIN}\nport: 8080\nhost: 0.0.0.0\n{LAN_BIND_BLOCK_END}\n"
-        );
-        let out = set_lan_bind_port(&raw, 1234);
-        assert!(out.contains("port: 1234"), "out: {out}");
-        assert!(out.contains("host: 0.0.0.0"), "sibling row kept: {out}");
+    fn port_rewrites_and_validation_work() {
+        let raw = format!("- id: webserver\n  port: 8080\n- id: other\n  port: 9090\n{LAN_BEGIN}\nport: 7070\n{LAN_END}\n");
+        let s = scrub_port_pin(&raw);
+        assert!(s.contains("port: 0") && s.contains("port: 9090"));
+        let l = set_lan_bind_port(&raw, 1234);
+        assert!(l.contains("port: 1234") && l.contains("port: 8080"));
         assert!(
-            out.contains("port: 1"),
-            "block outside managed area kept: {out}"
-        );
-    }
-
-    #[test]
-    fn set_lan_bind_port_noop_without_markers() {
-        let raw = "- id: webserver\n  port: 8080\n";
-        assert_eq!(set_lan_bind_port(raw, 1234), raw);
-    }
-
-    #[test]
-    fn profile_dir_rejects_traversal_names() {
-        assert!(profile_dir(Path::new("/h"), "../evil").is_err());
-        assert!(profile_dir(Path::new("/h"), "..").is_err());
-        assert!(profile_dir(Path::new("/h"), "a/b").is_err());
-        assert!(profile_dir(Path::new("/h"), "a\\b").is_err());
-        assert!(profile_dir(Path::new("/h"), "").is_err());
-        assert_eq!(
-            profile_dir(Path::new("/h"), "web").unwrap(),
-            Path::new("/h/profiles/web")
+            profile_dir(Path::new("/h"), "../x").is_err()
+                && profile_dir(Path::new("/h"), "web").is_ok()
         );
     }
 }

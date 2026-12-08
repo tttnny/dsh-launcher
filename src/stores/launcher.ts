@@ -1,610 +1,424 @@
+import { computed as c, reactive, toRefs } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '@/api'
-import { LOCAL_HOST_ID } from '@/api/types'
-import type {
-  DshHome,
-  DshInstanceView,
-  DshVersion,
-  HostWithStatus,
-  InstanceStatus,
-  LauncherSettings,
-  RemoteVersion,
-  RuntimeStatus,
-  TaskInfo,
-  TaskProgress,
-} from '@/api/types'
+import { LOCAL_HOST_ID as LOCAL } from '@/api/types'
+import type * as T from '@/api/types'
 
-export function installKey(
-  hostId: string | undefined,
-  version: string,
-): string {
-  return `${hostId ?? LOCAL_HOST_ID}:${version}`
+type D<V> = Record<string, V>
+const BADGES: D<[string, string]> = {
+  reachable: ['ok', '可达'],
+  unreachable: ['unreachable', '主机不可达'],
+  connecting: ['starting', '连接中'],
 }
-
+export const installKey = (h: string | undefined, v: string) =>
+  `${h ?? LOCAL}:${v}`
+export const hostBadge = (h: T.HostWithStatus): [string, string] =>
+  h.auto_connect === false
+    ? ['idle', '已停用']
+    : h.builtin
+      ? ['ok', '正常']
+      : [...(BADGES[h.status?.state ?? ''] ?? ['idle', '未测试'])]
 let disposers: (() => void)[] = []
 let initRun: Promise<void> | null = null
-let taskRead = 0
-let hostRead = 0
-let hostStatusRead = 0
+let [taskRead, hostRead, hostStatusRead] = [0, 0, 0]
+const unavail = (h?: T.HostWithStatus) =>
+  h?.auto_connect === false
+    ? '机器已停用'
+    : h?.status?.state === 'unreachable'
+      ? h.status.message?.trim() || '主机不可达'
+      : h?.status?.state === 'connecting'
+        ? '正在测试机器连接'
+        : ''
+const regSrc = (h?: T.HostWithStatus) =>
+  h && !h.builtin && h.registry?.trim()
+    ? `remote:${h.id}`
+    : `local:${h?.registry?.trim() ?? ''}`
+const DEF = JSON.parse(
+  '{"s":{"minimize_to_tray":true,"autostart":false,"last_instance_id":null,"theme":"system","log_level":"info","terminal":"system","proxy_enabled":false,"proxy_url":"http://127.0.0.1","proxy_port":7890,"no_proxy":"127.0.0.1,localhost,::1","proxy_apply_dsh":false,"proxy_status":{"state":"disabled"}},"st":{"state":"stopped","url":null,"profile":null,"exit_code":null}}',
+) as { s: T.LauncherSettings; st: Omit<T.InstanceStatus, 'id'> }
+const del = (k: string, ...ms: D<unknown>[]) => ms.forEach((m) => delete m[k])
 
-function unavailableReason(host?: HostWithStatus): string {
-  if (host?.auto_connect === false) return '机器已停用'
-  if (host?.status?.state === 'unreachable')
-    return host.status.message?.trim() || '主机不可达'
-  if (host?.status?.state === 'connecting') return '正在测试机器连接'
-  return ''
-}
-
-function registrySource(host?: HostWithStatus): string {
-  const registry = host?.registry?.trim() ?? ''
-  return host && !host.builtin && registry
-    ? `remote:${host.id}`
-    : `local:${registry}`
-}
-
-interface LauncherState {
-  hosts: HostWithStatus[]
-  currentHostId: string
-  resourcePage: 'versions' | 'homes' | null
-  allHosts: boolean
-  homesByHost: Record<string, DshHome[]>
-  homeErrors: Record<string, string>
-  versionsByHost: Record<string, DshVersion[]>
-  versionErrors: Record<string, string>
-  homeReadsByHost: Record<string, number>
-  versionReadsByHost: Record<string, number>
-  instances: DshInstanceView[]
-  settings: LauncherSettings
-  statusById: Record<string, InstanceStatus>
-  installingVersions: Record<string, TaskInfo>
-  registryVersions: Record<string, RemoteVersion[]>
-  remoteErrors: Record<string, string>
-  registryReads: Record<string, number>
-  githubVersions: RemoteVersion[] | null
-  githubLoading: boolean
-  runtime: RuntimeStatus | null
-  loaded: boolean
-  initErrors: string[]
-}
-
-export const useLauncherStore = defineStore('launcher', {
-  state: (): LauncherState => ({
-    hosts: [],
-    currentHostId: LOCAL_HOST_ID,
-    resourcePage: null,
+export const useLauncherStore = defineStore('launcher', () => {
+  const s = reactive({
+    hosts: [] as T.HostWithStatus[],
+    currentHostId: LOCAL,
+    resourcePage: null as 'versions' | 'homes' | null,
     allHosts: true,
-    homesByHost: {},
-    homeErrors: {},
-    versionsByHost: {},
-    versionErrors: {},
-    homeReadsByHost: {},
-    versionReadsByHost: {},
-    instances: [],
-    settings: {
-      minimize_to_tray: true,
-      autostart: false,
-      last_instance_id: null,
-      theme: 'system',
-      log_level: 'info',
-      terminal: 'system',
-      proxy_enabled: false,
-      proxy_url: 'http://127.0.0.1',
-      proxy_port: 7890,
-      no_proxy: '127.0.0.1,localhost,::1',
-      proxy_apply_dsh: false,
-      proxy_status: { state: 'disabled' },
-    },
-    statusById: {},
-    installingVersions: {},
-    registryVersions: {},
-    remoteErrors: {},
-    registryReads: {},
-    githubVersions: null,
+    homesByHost: {} as D<T.DshHome[]>,
+    homeErrors: {} as D<string>,
+    versionsByHost: {} as D<T.DshVersion[]>,
+    versionErrors: {} as D<string>,
+    homeReadsByHost: {} as D<number>,
+    versionReadsByHost: {} as D<number>,
+    instances: [] as T.DshInstanceView[],
+    settings: { ...DEF.s },
+    statusById: {} as D<T.InstanceStatus>,
+    installingVersions: {} as D<T.TaskInfo>,
+    registryVersions: {} as D<T.RemoteVersion[]>,
+    remoteErrors: {} as D<string>,
+    registryReads: {} as D<number>,
+    githubVersions: null as T.RemoteVersion[] | null,
     githubLoading: false,
-    runtime: null,
+    runtime: null as T.RuntimeStatus | null,
     loaded: false,
-    initErrors: [],
-  }),
-
-  getters: {
-    currentHost: (s): HostWithStatus | null =>
-      s.hosts.find((h) => h.id === s.currentHostId) ?? s.hosts[0] ?? null,
-    enabledHosts: (s) => s.hosts.filter((host) => host.auto_connect !== false),
-    enabledInstances(): DshInstanceView[] {
-      const disabled = new Set(
-        this.hosts
-          .filter((host) => host.auto_connect === false)
-          .map((host) => host.id),
+    initErrors: [] as string[],
+  })
+  const hostById = (id?: string | null) =>
+    s.hosts.find((h) => h.id === id) ?? null
+  const hostUnavailable = (id: string) => unavail(hostById(id) ?? undefined)
+  const instanceById = (id: string) => s.instances.find((i) => i.id === id)
+  const enabledHosts = c(() => s.hosts.filter((h) => h.auto_connect !== false))
+  const currentRegistrySource = c(() =>
+    regSrc(hostById(s.currentHostId) ?? undefined),
+  )
+  function ensureEnabledHost() {
+    const en = enabledHosts.value
+    if (en.some((h) => h.id === s.currentHostId)) return false
+    s.currentHostId = en.find((h) => h.builtin)?.id ?? en[0]?.id ?? LOCAL
+    return true
+  }
+  const dropReg = (src: string) =>
+    del(src, s.registryReads, s.registryVersions, s.remoteErrors)
+  const dropHost = (id: string) => (
+    del(
+      id,
+      s.homeReadsByHost,
+      s.versionReadsByHost,
+      s.homesByHost,
+      s.versionsByHost,
+      s.homeErrors,
+      s.versionErrors,
+    ),
+    dropReg(`remote:${id}`)
+  )
+  async function refreshInstances() {
+    s.instances = await api.listInstances(null, true)
+    const ids = new Set(s.instances.map((i) => i.id))
+    for (const id in s.statusById) if (!ids.has(id)) delete s.statusById[id]
+  }
+  async function refreshInstallTasks() {
+    const [req, before] = [++taskRead, { ...s.installingVersions }]
+    const tasks = await api.listTasks()
+    if (req !== taskRead) return
+    const latest: D<T.TaskInfo> = {}
+    for (const t of tasks) {
+      if (t.kind !== 'install-version') continue
+      const k = installKey(t.host_id, t.version)
+      if (!latest[k] || latest[k].created_at < t.created_at) latest[k] = t
+    }
+    for (const [k, cur] of Object.entries(s.installingVersions)) {
+      const inc = latest[k]
+      const keep =
+        inc?.id === cur.id
+          ? (inc.state === 'running' && cur.state !== 'running') ||
+            (inc.state === cur.state && cur !== before[k])
+          : cur !== before[k] && (!inc || cur.created_at > inc.created_at)
+      if (keep) latest[k] = cur
+    }
+    s.installingVersions = latest
+  }
+  async function loadHostResources(
+    id: string,
+    force = false,
+    only?: 'homes' | 'versions',
+  ) {
+    const regOnly = !force && !!hostUnavailable(id)
+    const [hr, vr] = [s.homeReadsByHost, s.versionReadsByHost]
+    const readH =
+      only !== 'versions' && (!regOnly || (!s.homesByHost[id] && !hr[id]))
+    const readV = only !== 'homes' && !regOnly
+    if (!readH && !readV) return
+    const req = ++hostRead
+    if (readH) hr[id] = req
+    if (readV) vr[id] = req
+    const [hs, vs] = await Promise.allSettled([
+      readH ? api.listHomes(id, regOnly) : undefined,
+      readV ? api.listVersions(id) : undefined,
+    ])
+    const done = <V>(
+      r: PromiseSettledResult<V | undefined>,
+      rd: D<number>,
+      da: D<V>,
+      er: D<string>,
+    ) => {
+      if (rd[id] !== req) return
+      delete rd[id]
+      r.status === 'fulfilled'
+        ? r.value !== undefined && ((da[id] = r.value), delete er[id])
+        : (delete da[id], (er[id] = String(r.reason)))
+    }
+    done(hs, hr, s.homesByHost, s.homeErrors)
+    done(vs, vr, s.versionsByHost, s.versionErrors)
+  }
+  async function refreshRemoteVersions(force = false, hostId?: string) {
+    const hid = hostId ?? s.currentHostId
+    const src = regSrc(hostById(hid) ?? undefined)
+    const [rd, rv, re] = [s.registryReads, s.registryVersions, s.remoteErrors]
+    if (!s.githubLoading && (force || !s.githubVersions)) {
+      s.githubLoading = true
+      void api
+        .fetchGithubVersions()
+        .then(
+          (v) => (s.githubVersions = v),
+          () => {},
+        )
+        .finally(() => (s.githubLoading = false))
+    }
+    if (
+      (!force &&
+        ((src.startsWith('remote:') && hostUnavailable(hid)) || rv[src])) ||
+      rd[src]
+    )
+      return
+    const [req, had] = [++hostRead, !!hostById(hid)]
+    const ok = () => {
+      const h = hostById(hid)
+      return h ? regSrc(h) === src : !had
+    }
+    rd[src] = req
+    try {
+      const list = await api.fetchAvailableVersions(hid)
+      if (rd[src] === req && ok()) ((rv[src] = list), delete re[src])
+    } catch (e) {
+      if (rd[src] === req && ok()) (delete rv[src], (re[src] = String(e)))
+    } finally {
+      if (rd[src] === req) {
+        delete rd[src]
+        if (!ok() && currentRegistrySource.value === src)
+          void refreshRemoteVersions()
+      }
+    }
+  }
+  function setHosts(hosts: T.HostWithStatus[], verifiedId?: string) {
+    hostStatusRead++
+    let [stale, changed] = [false, hosts.length !== s.hosts.length]
+    const kept = new Set(hosts.map((h) => h.id))
+    const [reload, recovered] = [new Set<string>(), new Set<string>()]
+    for (const prev of s.hosts) {
+      if (kept.has(prev.id)) continue
+      dropHost(prev.id)
+      s.instances.forEach(
+        (i) => (i.host_id ?? LOCAL) === prev.id && delete s.statusById[i.id],
       )
-      return this.instances.filter(
-        (i) => !disabled.has(i.host_id ?? LOCAL_HOST_ID),
+      changed = true
+    }
+    for (const h of hosts) {
+      const prev = hostById(h.id)
+      if (!prev) {
+        changed = true
+        continue
+      }
+      if (h.auto_connect === false) {
+        if (prev.auto_connect !== false) dropHost(h.id)
+        continue
+      }
+      const [st, pst] = [h.status?.state, prev.status?.state]
+      if (st === 'unreachable' && pst !== 'unreachable') {
+        del(h.id, s.homeReadsByHost, s.versionReadsByHost, s.versionsByHost)
+        if (h.registry) dropReg(regSrc(h))
+        reload.add(h.id)
+      }
+      if (
+        st === 'reachable' &&
+        (pst !== 'reachable' ||
+          prev.auto_connect === false ||
+          h.id === verifiedId)
       )
-    },
-    hostById: (s) => (id?: string | null) =>
-      s.hosts.find((h) => h.id === id) ?? null,
-    hostUnavailable: (s) => (id: string) =>
-      unavailableReason(s.hosts.find((h) => h.id === id)),
-    instanceById: (s) => (id: string) => s.instances.find((i) => i.id === id),
-    versions: (s) => s.versionsByHost[s.currentHostId] ?? [],
-    homes: (s) => s.homesByHost[s.currentHostId] ?? [],
-    resourceReadsByHost: (s) => ({
+        recovered.add(h.id)
+      if (
+        prev.ssh_target === h.ssh_target &&
+        prev.data_dir === h.data_dir &&
+        prev.registry === h.registry
+      )
+        continue
+      dropHost(h.id)
+      if (h.builtin && regSrc(prev) !== regSrc(h))
+        [regSrc(prev), regSrc(h)].forEach(dropReg)
+      if (h.id === s.currentHostId) stale = true
+    }
+    s.hosts = hosts
+    if (ensureEnabledHost() || stale) reload.add(s.currentHostId)
+    for (const id of recovered) {
+      reload.delete(id)
+      dropHost(id)
+      if (id === s.currentHostId && s.resourcePage) {
+        void loadHostResources(id, false, s.resourcePage)
+        if (s.resourcePage === 'versions') void refreshRemoteVersions()
+      }
+    }
+    reload.forEach((id) => void loadHostResources(id))
+    if (changed) void refreshInstances()
+  }
+  async function refreshHosts(verifiedId?: string) {
+    const req = ++hostStatusRead
+    const hosts = await api.listHosts()
+    if (req === hostStatusRead) setHosts(hosts, verifiedId)
+  }
+  const dispose = () => (
+    taskRead++,
+    hostStatusRead++,
+    disposers.forEach((u) => u()),
+    (disposers = []),
+    (initRun = null)
+  )
+  async function startup() {
+    const pending: T.InstanceStatus[] = []
+    let live = false
+    const applySt = (st: T.InstanceStatus) => {
+      const prev = s.statusById[st.id]?.state
+      s.statusById[st.id] = st
+      if (
+        prev !== st.state &&
+        (prev === 'unreachable' || st.state === 'unreachable')
+      )
+        void refreshHosts().catch(() => {})
+      if (st.profile && (st.state === 'starting' || st.state === 'running')) {
+        const i = instanceById(st.id)
+        if (i) i.last_profile = st.profile
+      }
+    }
+    disposers.push(
+      await api.onInstanceStatus((x) => (live ? applySt(x) : pending.push(x))),
+      await api.onHostStatus(() => live && void refreshHosts().catch(() => {})),
+      await api.onTaskProgress(async (p) => {
+        const iv = s.installingVersions
+        const hit = Object.entries(iv).find(([, t]) => t.id === p.id)
+        if (hit && hit[1].state === 'running') iv[hit[0]] = { ...hit[1], ...p }
+        if (p.state === 'running') return
+        await refreshInstallTasks().catch(() => {})
+        if (p.instance_id) await refreshInstances().catch(() => {})
+        const task =
+          hit?.[1] ??
+          Object.values(s.installingVersions).find((t) => t.id === p.id)
+        const inst = p.instance_id ? instanceById(p.instance_id) : undefined
+        const hid = task?.host_id ?? (inst && (inst.host_id ?? LOCAL))
+        if (hid) await loadHostResources(hid)
+      }),
+      await api.onTaskLog(({ id, line }) => {
+        const h = Object.entries(s.installingVersions).find(
+          ([, t]) => t.id === id,
+        )
+        if (h)
+          s.installingVersions[h[0]] = {
+            ...h[1],
+            logs: [...h[1].logs.slice(-49), line],
+          }
+      }),
+    )
+    const jobs: [string, Promise<any>, (v: any) => void][] = [
+      [
+        '主机列表',
+        api.listHosts(),
+        (v) => ((s.hosts = v), ensureEnabledHost()),
+      ],
+      ['实例列表', api.listInstances(null, true), (v) => (s.instances = v)],
+      ['设置', api.getSettings(), (v) => (s.settings = v)],
+      [
+        '实例状态',
+        api.listInstanceStatus(),
+        (v: T.InstanceStatus[]) =>
+          (s.statusById = Object.fromEntries(v.map((x) => [x.id, x]))),
+      ],
+      ['运行环境', api.getRuntimeStatus(), (v) => (s.runtime = v)],
+      ['任务列表', refreshInstallTasks(), () => {}],
+    ]
+    const res = await Promise.allSettled(jobs.map((j) => j[1]))
+    s.initErrors = res.flatMap((r, i) =>
+      r.status === 'fulfilled'
+        ? (jobs[i][2](r.value), [])
+        : [`读取${jobs[i][0]}失败：${r.reason}`],
+    )
+    s.loaded = live = true
+    pending.forEach(applySt)
+    await loadHostResources(s.currentHostId)
+    enabledHosts.value.forEach(
+      (h) => h.id !== s.currentHostId && void loadHostResources(h.id),
+    )
+  }
+  return {
+    ...toRefs(s),
+    currentHost: c(() => hostById(s.currentHostId) ?? s.hosts[0] ?? null),
+    enabledHosts,
+    enabledInstances: c(() => {
+      const on = new Set(enabledHosts.value.map((h) => h.id))
+      return s.instances.filter((i) => on.has(i.host_id ?? LOCAL))
+    }),
+    versions: c(() => s.versionsByHost[s.currentHostId] ?? []),
+    homes: c(() => s.homesByHost[s.currentHostId] ?? []),
+    resourceReadsByHost: c(() => ({
       ...s.homeReadsByHost,
       ...s.versionReadsByHost,
-    }),
-    homeError: (s) => s.homeErrors[s.currentHostId] ?? '',
-    versionError(): string {
-      return (
-        this.versionErrors[this.currentHostId] ??
-        (this.versionsByHost[this.currentHostId]
+    })),
+    homeError: c(() => s.homeErrors[s.currentHostId] ?? ''),
+    versionError: c(
+      () =>
+        s.versionErrors[s.currentHostId] ??
+        (s.versionsByHost[s.currentHostId]
           ? ''
-          : this.hostUnavailable(this.currentHostId))
-      )
-    },
-    currentRegistrySource: (s) =>
-      registrySource(s.hosts.find((host) => host.id === s.currentHostId)),
-    remoteVersions(): RemoteVersion[] {
-      const registry = this.registryVersions[this.currentRegistrySource]
-      if (!registry) return []
-      const published = new Set(registry.map((version) => version.version))
+          : hostUnavailable(s.currentHostId)),
+    ),
+    currentRegistrySource,
+    remoteVersions: c(() => {
+      const reg = s.registryVersions[currentRegistrySource.value]
+      if (!reg) return []
+      const seen = new Set(reg.map((v) => v.version))
       return [
-        ...registry,
-        ...(this.githubVersions ?? []).filter(
-          (release) => !published.has(release.version),
-        ),
+        ...reg,
+        ...(s.githubVersions ?? []).filter((r) => !seen.has(r.version)),
       ]
-    },
-    remoteLoading(): boolean {
+    }),
+    remoteLoading: c(
+      () => !!s.registryReads[currentRegistrySource.value] || s.githubLoading,
+    ),
+    remoteError: c(() => {
+      const src = currentRegistrySource.value
       return (
-        !!this.registryReads[this.currentRegistrySource] || this.githubLoading
-      )
-    },
-    remoteError(): string {
-      const source = this.currentRegistrySource
-      return (
-        this.remoteErrors[source] ??
-        (source.startsWith('remote:') && !this.registryVersions[source]
-          ? this.hostUnavailable(this.currentHostId)
+        s.remoteErrors[src] ??
+        (src.startsWith('remote:') && !s.registryVersions[src]
+          ? hostUnavailable(s.currentHostId)
           : '')
       )
-    },
-    homeById: (s) => (id: string) =>
+    }),
+    hostById,
+    hostUnavailable,
+    instanceById,
+    homeById: (id: string) =>
       Object.values(s.homesByHost)
         .flat()
         .find((h) => h.id === id),
-    instancesOfHost: (s) => (hostId: string) =>
-      s.instances.filter((i) => (i.host_id ?? LOCAL_HOST_ID) === hostId),
-    visibleInstances: (s) =>
-      s.allHosts
-        ? s.instances
-        : s.instances.filter(
-            (i) => (i.host_id ?? LOCAL_HOST_ID) === s.currentHostId,
-          ),
-    instancesOfHome: (s) => (homeId: string) =>
-      s.instances.filter((i) => i.home_id === homeId),
-    instancesOfVersion: (s) => (versionId: string) =>
-      s.instances.filter((i) => i.version_id === versionId),
-    isHomeShared: (s) => (homeId: string) =>
-      s.instances.some((i) => i.home_id === homeId) &&
-      s.instances.filter((i) => i.home_id === homeId).length > 1,
-    statusOf:
-      (s) =>
-      (id: string): InstanceStatus =>
-        s.statusById[id] ?? {
-          id,
-          state: 'stopped',
-          url: null,
-          profile: null,
-          exit_code: null,
-        },
-  },
-
-  actions: {
-    async init(): Promise<void> {
-      if (!initRun) {
-        initRun = this.startup().catch((e) => {
-          this.dispose()
-          throw e
-        })
-      }
-      return initRun
-    },
-
-    dispose() {
-      taskRead += 1
-      hostStatusRead += 1
-      for (const un of disposers) un()
-      disposers = []
-      initRun = null
-    },
-
-    async startup() {
-      const pending: InstanceStatus[] = []
-      let live = false
-      const applyStatus = (st: InstanceStatus) => {
-        const before = this.statusById[st.id]?.state
-        this.statusById[st.id] = st
-        if (
-          before !== st.state &&
-          (before === 'unreachable' || st.state === 'unreachable')
-        ) {
-          void this.refreshHosts().catch(() => undefined)
-        }
-        if (st.profile && (st.state === 'starting' || st.state === 'running')) {
-          const instance = this.instanceById(st.id)
-          if (instance) instance.last_profile = st.profile
-        }
-      }
-      const unInstanceStatus = await api.onInstanceStatus((st) => {
-        if (live) applyStatus(st)
-        else pending.push(st)
-      })
-      disposers.push(unInstanceStatus)
-      const unHostStatus = await api.onHostStatus(() => {
-        if (live) void this.refreshHosts().catch(() => undefined)
-      })
-      disposers.push(unHostStatus)
-
-      const unTaskProgress = await api.onTaskProgress((progress) => {
-        void this.applyTaskProgress(progress)
-      })
-      disposers.push(unTaskProgress)
-      const unTaskLog = await api.onTaskLog(({ id, line }) => {
-        const entry = Object.entries(this.installingVersions).find(
-          ([, task]) => task.id === id,
-        )
-        if (!entry) return
-        const [key, task] = entry
-        this.installingVersions[key] = {
-          ...task,
-          logs: [...task.logs.slice(-49), line],
-        }
-      })
-      disposers.push(unTaskLog)
-
-      const [hosts, instances, settings, statuses, runtime, tasks] =
-        await Promise.allSettled([
-          api.listHosts(),
-          api.listInstances(null, true),
-          api.getSettings(),
-          api.listInstanceStatus(),
-          api.getRuntimeStatus(),
-          this.refreshInstallTasks(),
-        ])
-      const initErrors: string[] = []
-      if (hosts.status === 'fulfilled') {
-        this.hosts = hosts.value
-        if (!this.enabledHosts.some((h) => h.id === this.currentHostId)) {
-          this.currentHostId =
-            this.enabledHosts.find((h) => h.builtin)?.id ??
-            this.enabledHosts[0]?.id ??
-            LOCAL_HOST_ID
-        }
-      } else {
-        initErrors.push(`读取主机列表失败：${String(hosts.reason)}`)
-      }
-      if (instances.status === 'fulfilled') {
-        this.instances = instances.value
-      } else {
-        initErrors.push(`读取实例列表失败：${String(instances.reason)}`)
-      }
-      if (settings.status === 'fulfilled') {
-        this.settings = settings.value
-      } else {
-        initErrors.push(`读取设置失败：${String(settings.reason)}`)
-      }
-      if (statuses.status === 'fulfilled') {
-        this.statusById = Object.fromEntries(
-          statuses.value.map((st) => [st.id, st]),
-        )
-      } else {
-        initErrors.push(`读取实例状态失败：${String(statuses.reason)}`)
-      }
-      if (runtime.status === 'fulfilled') {
-        this.runtime = runtime.value
-      } else {
-        initErrors.push(`读取运行环境失败：${String(runtime.reason)}`)
-      }
-      if (tasks.status === 'rejected') {
-        initErrors.push(`读取任务列表失败：${String(tasks.reason)}`)
-      }
-      this.initErrors = initErrors
-      this.loaded = true
-      live = true
-      pending.forEach(applyStatus)
-
-      await this.loadHostResources(this.currentHostId)
-      for (const host of this.enabledHosts) {
-        if (host.id !== this.currentHostId) void this.loadHostResources(host.id)
-      }
-    },
-
-    async applyTaskProgress(progress: TaskProgress) {
-      const entry = Object.entries(this.installingVersions).find(
-        ([, task]) => task.id === progress.id,
-      )
-      if (entry) {
-        const [key, task] = entry
-        if (task.state === 'running') {
-          this.installingVersions[key] = { ...task, ...progress }
-        }
-      }
-      if (progress.state === 'running') return
-      await this.refreshInstallTasks().catch(() => undefined)
-      if (progress.instance_id) {
-        await this.refreshInstances().catch(() => undefined)
-      }
-      const task =
-        entry?.[1] ??
-        Object.values(this.installingVersions).find(
-          (candidate) => candidate.id === progress.id,
-        )
-      const instance = progress.instance_id
-        ? this.instanceById(progress.instance_id)
-        : undefined
-      const hostId =
-        task?.host_id ?? (instance && (instance.host_id ?? LOCAL_HOST_ID))
-      if (hostId) await this.loadHostResources(hostId)
-    },
-
-    async loadHostResources(
-      hostId: string,
-      force = false,
-      only?: 'homes' | 'versions',
-    ) {
-      const registeredOnly = !force && !!this.hostUnavailable(hostId)
-      const readHomes =
-        only !== 'versions' &&
-        (!registeredOnly ||
-          (!this.homesByHost[hostId] && !this.homeReadsByHost[hostId]))
-      const readVersions = only !== 'homes' && !registeredOnly
-      if (!readHomes && !readVersions) return
-      const request = ++hostRead
-      if (readHomes) this.homeReadsByHost[hostId] = request
-      if (readVersions) this.versionReadsByHost[hostId] = request
-      const [homes, versions] = await Promise.allSettled([
-        readHomes ? api.listHomes(hostId, registeredOnly) : undefined,
-        readVersions ? api.listVersions(hostId) : undefined,
-      ])
-      if (this.homeReadsByHost[hostId] === request) {
-        delete this.homeReadsByHost[hostId]
-        if (homes.status === 'fulfilled' && homes.value !== undefined) {
-          this.homesByHost[hostId] = homes.value
-          delete this.homeErrors[hostId]
-        } else if (homes.status === 'rejected') {
-          delete this.homesByHost[hostId]
-          this.homeErrors[hostId] = String(homes.reason)
-        }
-      }
-      if (this.versionReadsByHost[hostId] !== request) return
-      delete this.versionReadsByHost[hostId]
-      if (versions.status === 'fulfilled') {
-        if (versions.value === undefined) return
-        this.versionsByHost[hostId] = versions.value
-        delete this.versionErrors[hostId]
-      } else {
-        delete this.versionsByHost[hostId]
-        this.versionErrors[hostId] = String(versions.reason)
-      }
-    },
-
-    async selectHost(hostId: string, only?: 'homes' | 'versions') {
-      if (this.hostById(hostId)?.auto_connect === false) return
-      this.currentHostId = hostId
-      if (only !== 'homes') void this.refreshRemoteVersions()
+    instancesOfHost: (id: string) =>
+      s.instances.filter((i) => (i.host_id ?? LOCAL) === id),
+    instancesOfHome: (id: string) =>
+      s.instances.filter((i) => i.home_id === id),
+    instancesOfVersion: (id: string) =>
+      s.instances.filter((i) => i.version_id === id),
+    statusOf: (id: string): T.InstanceStatus =>
+      s.statusById[id] ?? { id, ...DEF.st },
+    init: () =>
+      (initRun ??= startup().catch((e) => (dispose(), Promise.reject(e)))),
+    dispose,
+    loadHostResources,
+    async selectHost(id: string, only?: 'homes' | 'versions') {
+      if (hostById(id)?.auto_connect === false) return
+      s.currentHostId = id
+      if (only !== 'homes') void refreshRemoteVersions()
+      const miss = (rd: D<number>, da: D<unknown>) => !rd[id] && !da[id]
       if (
-        (only !== 'homes' &&
-          !this.versionReadsByHost[hostId] &&
-          !this.versionsByHost[hostId]) ||
-        (only !== 'versions' &&
-          !this.homeReadsByHost[hostId] &&
-          !this.homesByHost[hostId])
-      ) {
-        await this.loadHostResources(hostId, false, only)
-      }
-    },
-
-    setAllHosts(value: boolean) {
-      this.allHosts = value
-    },
-
-    dropHostCache(hostId: string) {
-      delete this.homeReadsByHost[hostId]
-      delete this.versionReadsByHost[hostId]
-      delete this.homesByHost[hostId]
-      delete this.versionsByHost[hostId]
-      delete this.homeErrors[hostId]
-      delete this.versionErrors[hostId]
-      this.dropRegistryCache(`remote:${hostId}`)
-    },
-
-    dropRegistryCache(source: string) {
-      delete this.registryReads[source]
-      delete this.registryVersions[source]
-      delete this.remoteErrors[source]
-    },
-
-    async refreshHosts(verifiedHostId?: string) {
-      const request = ++hostStatusRead
-      const hosts = await api.listHosts()
-      if (request === hostStatusRead) this.setHosts(hosts, verifiedHostId)
-    },
-
-    setHosts(hosts: HostWithStatus[], verifiedHostId?: string) {
-      hostStatusRead += 1
-      let currentWentStale = false
-      let hostListChanged = hosts.length !== this.hosts.length
-      const kept = new Set(hosts.map((h) => h.id))
-      const reload = new Set<string>()
-      const recovered = new Set<string>()
-      for (const before of this.hosts) {
-        if (kept.has(before.id)) continue
-        this.dropHostCache(before.id)
-        for (const inst of this.instances) {
-          if ((inst.host_id ?? LOCAL_HOST_ID) === before.id) {
-            delete this.statusById[inst.id]
-          }
-        }
-        hostListChanged = true
-      }
-      for (const host of hosts) {
-        const before = this.hosts.find((h) => h.id === host.id)
-        if (!before) {
-          hostListChanged = true
-          continue
-        }
-        if (host.auto_connect === false) {
-          if (before.auto_connect !== false) this.dropHostCache(host.id)
-          continue
-        }
-        if (
-          host.status?.state === 'unreachable' &&
-          before.status?.state !== 'unreachable'
-        ) {
-          delete this.homeReadsByHost[host.id]
-          delete this.versionReadsByHost[host.id]
-          delete this.versionsByHost[host.id]
-          if (host.registry) this.dropRegistryCache(registrySource(host))
-          reload.add(host.id)
-        }
-        if (
-          host.status?.state === 'reachable' &&
-          (before.status?.state !== 'reachable' ||
-            before.auto_connect === false ||
-            host.id === verifiedHostId)
-        ) {
-          recovered.add(host.id)
-        }
-        const changed =
-          before.ssh_target !== host.ssh_target ||
-          before.data_dir !== host.data_dir ||
-          before.registry !== host.registry
-        if (!changed) continue
-        this.dropHostCache(host.id)
-        if (host.builtin && registrySource(before) !== registrySource(host)) {
-          this.dropRegistryCache(registrySource(before))
-          this.dropRegistryCache(registrySource(host))
-        }
-        if (host.id === this.currentHostId) currentWentStale = true
-      }
-      this.hosts = hosts
-      if (!this.enabledHosts.some((h) => h.id === this.currentHostId)) {
-        this.currentHostId =
-          this.enabledHosts.find((h) => h.builtin)?.id ??
-          this.enabledHosts[0]?.id ??
-          LOCAL_HOST_ID
-        currentWentStale = true
-      }
-      if (currentWentStale) reload.add(this.currentHostId)
-      for (const hostId of recovered) {
-        reload.delete(hostId)
-        this.dropHostCache(hostId)
-        if (hostId === this.currentHostId && this.resourcePage) {
-          void this.loadHostResources(hostId, false, this.resourcePage)
-          if (this.resourcePage === 'versions')
-            void this.refreshRemoteVersions()
-        }
-      }
-      for (const hostId of reload) void this.loadHostResources(hostId)
-      if (hostListChanged) void this.refreshInstances()
-    },
-
-    async refreshInstances() {
-      this.instances = await api.listInstances(null, true)
-      const ids = new Set(this.instances.map((i) => i.id))
-      for (const id of Object.keys(this.statusById)) {
-        if (!ids.has(id)) delete this.statusById[id]
-      }
-    },
-    async refreshVersions(hostId?: string) {
-      await this.loadHostResources(hostId ?? this.currentHostId)
-    },
-    async refreshHomes(hostId?: string) {
-      await this.loadHostResources(hostId ?? this.currentHostId, true)
-    },
-    async refreshInstallTasks() {
-      const request = ++taskRead
-      const before = { ...this.installingVersions }
-      const tasks = await api.listTasks()
-      if (request !== taskRead) return
-      const latest: Record<string, TaskInfo> = {}
-      for (const task of tasks) {
-        if (task.kind !== 'install-version') continue
-        const key = installKey(task.host_id, task.version)
-        if (!latest[key] || latest[key].created_at < task.created_at)
-          latest[key] = task
-      }
-      for (const [key, current] of Object.entries(this.installingVersions)) {
-        const incoming = latest[key]
-        if (incoming?.id === current.id) {
-          if (
-            (incoming.state === 'running' && current.state !== 'running') ||
-            (incoming.state === current.state && current !== before[key])
-          )
-            latest[key] = current
-        } else if (
-          current !== before[key] &&
-          (!incoming || current.created_at > incoming.created_at)
-        ) {
-          latest[key] = current
-        }
-      }
-      this.installingVersions = latest
-    },
-
-    async checkRuntime(force = false) {
-      this.runtime = await api.getRuntimeStatus(force)
-    },
-
-    async refreshRemoteVersions(force = false, requestedHostId?: string) {
-      const hostId = requestedHostId ?? this.currentHostId
-      const source = registrySource(this.hostById(hostId) ?? undefined)
-      void this.refreshGithubVersions(force)
-      if (
-        !force &&
-        source.startsWith('remote:') &&
-        this.hostUnavailable(hostId)
+        (only !== 'homes' && miss(s.versionReadsByHost, s.versionsByHost)) ||
+        (only !== 'versions' && miss(s.homeReadsByHost, s.homesByHost))
       )
-        return
-      if (!force && this.registryVersions[source]) return
-      if (this.registryReads[source]) return
-      const request = ++hostRead
-      const hasHost = !!this.hostById(hostId)
-      const sourceStillMatches = () => {
-        const host = this.hostById(hostId)
-        return host ? registrySource(host) === source : !hasHost
-      }
-      this.registryReads[source] = request
-      try {
-        const list = await api.fetchAvailableVersions(hostId)
-        if (this.registryReads[source] !== request || !sourceStillMatches())
-          return
-        this.registryVersions[source] = list
-        delete this.remoteErrors[source]
-      } catch (e) {
-        if (this.registryReads[source] !== request || !sourceStillMatches())
-          return
-        delete this.registryVersions[source]
-        this.remoteErrors[source] = String(e)
-      } finally {
-        if (this.registryReads[source] === request) {
-          delete this.registryReads[source]
-          if (!sourceStillMatches() && this.currentRegistrySource === source) {
-            void this.refreshRemoteVersions()
-          }
-        }
-      }
+        await loadHostResources(id, false, only)
     },
-
-    async refreshGithubVersions(force: boolean) {
-      if (this.githubLoading || (!force && this.githubVersions)) return
-      this.githubLoading = true
-      try {
-        this.githubVersions = await api.fetchGithubVersions()
-      } catch {
-        return
-      } finally {
-        this.githubLoading = false
-      }
-    },
-  },
+    setAllHosts: (v: boolean) => (s.allHosts = v),
+    refreshHosts,
+    setHosts,
+    refreshInstances,
+    refreshVersions: (id?: string) => loadHostResources(id ?? s.currentHostId),
+    refreshHomes: (id?: string) =>
+      loadHostResources(id ?? s.currentHostId, true),
+    refreshInstallTasks,
+    checkRuntime: async (force = false) =>
+      (s.runtime = await api.getRuntimeStatus(force)),
+    refreshRemoteVersions,
+  }
 })

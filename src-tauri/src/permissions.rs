@@ -1,146 +1,134 @@
-use serde::Serialize;
+use crate::pstr;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Serialize)]
-pub struct FullDiskAccessStatus {
-    pub supported: bool,
-    pub granted: bool,
-    pub app_path: Option<String>,
-    pub error: Option<String>,
-}
-
+type Res<T> = Result<T, String>;
 fn app_bundle_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    exe.ancestors()
-        .find(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    std::env::current_exe()
+        .ok()?
+        .ancestors()
+        .find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
         })
         .map(Path::to_path_buf)
 }
-
 #[cfg(target_os = "macos")]
-fn probe_full_disk_access() -> (bool, Option<String>) {
+fn probe_fda() -> (bool, Option<String>) {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return (false, Some("找不到当前用户的主目录".to_string()));
+        return (false, Some("找不到当前用户的主目录".into()));
     };
-    let probes = [
-        home.join("Library/Application Support/com.apple.TCC/TCC.db"),
-        home.join("Library/Safari/History.db"),
-        home.join("Library/Messages/chat.db"),
-    ];
-    let mut denied = false;
-    let mut missing = 0usize;
-    let mut unexpected = None;
-    for path in probes {
-        match std::fs::File::open(&path) {
+    let (mut denied, mut missing, mut unexp) = (false, 0usize, None);
+    for rel in [
+        "Library/Application Support/com.apple.TCC/TCC.db",
+        "Library/Safari/History.db",
+        "Library/Messages/chat.db",
+    ] {
+        match std::fs::File::open(home.join(rel)) {
             Ok(_) => return (true, None),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::PermissionDenied
-                    || err.raw_os_error() == Some(libc::EPERM) =>
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(libc::EPERM) =>
             {
-                denied = true;
+                denied = true
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => missing += 1,
-            Err(err) => {
-                unexpected = Some(format!("检测完全磁盘访问失败：{err}"));
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing += 1,
+            Err(e) => unexp = Some(format!("检测完全磁盘访问失败：{e}")),
         }
     }
-    if denied {
-        (false, None)
-    } else if missing == 3 {
-        (
-            false,
-            Some("找不到可以用来判断权限的受保护文件".to_string()),
-        )
-    } else {
-        (false, unexpected)
+    match (denied, missing) {
+        (true, _) => (false, None),
+        (_, 3) => (false, Some("找不到可以用来判断权限的受保护文件".into())),
+        _ => (false, unexp),
     }
 }
-
 #[cfg(not(target_os = "macos"))]
-fn probe_full_disk_access() -> (bool, Option<String>) {
-    (false, Some("仅 macOS 需要完全磁盘访问权限".to_string()))
+fn probe_fda() -> (bool, Option<String>) {
+    (false, Some("仅 macOS 需要完全磁盘访问权限".into()))
 }
-
 #[tauri::command]
-pub fn full_disk_access_status() -> FullDiskAccessStatus {
-    let app_path = app_bundle_path();
-    let (granted, error) = probe_full_disk_access();
-    FullDiskAccessStatus {
-        supported: cfg!(target_os = "macos"),
-        granted,
-        app_path: app_path.map(|path| path.to_string_lossy().to_string()),
-        error,
-    }
+pub fn full_disk_access_status() -> Value {
+    let (granted, error) = probe_fda();
+    json!({
+        "supported": cfg!(target_os = "macos"), "granted": granted,
+        "app_path": app_bundle_path().map(|p| pstr(&p)), "error": error,
+    })
 }
-
-const SETTINGS_PANES: [&str; 2] = [
-    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-];
-
-fn settings_pane_urls() -> [&'static str; 2] {
-    let major = std::process::Command::new("/usr/bin/sw_vers")
+#[tauri::command]
+pub fn open_full_disk_access_settings() -> Res<()> {
+    let panes = [
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+    ];
+    let maj = std::process::Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
         .output()
         .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|version| version.trim().split('.').next()?.parse::<u32>().ok());
-    match major {
-        Some(major) if major < 13 => [SETTINGS_PANES[1], SETTINGS_PANES[0]],
-        _ => SETTINGS_PANES,
-    }
-}
-
-#[tauri::command]
-pub fn open_full_disk_access_settings() -> Result<(), String> {
-    for url in settings_pane_urls() {
-        if open::that(url).is_ok() {
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|v| v.trim().split('.').next()?.parse::<u32>().ok());
+    let urls = if matches!(maj, Some(m) if m < 13) {
+        [panes[1], panes[0]]
+    } else {
+        panes
+    };
+    for u in urls {
+        if open::that(u).is_ok() {
             crate::log_info!("打开系统设置的完全磁盘访问页面");
             return Ok(());
         }
     }
-    Err("打开系统设置失败，请从「系统设置 › 隐私与安全性 › 完全磁盘访问」进入".to_string())
+    Err("打开系统设置失败，请从「系统设置 › 隐私与安全性 › 完全磁盘访问」进入".into())
 }
-
-fn bundle_for_action() -> Result<PathBuf, String> {
+fn bundle_for_action() -> Res<PathBuf> {
     app_bundle_path().ok_or_else(|| {
-        "当前不是从安装后的 .app 运行，没有可以拖动的应用包；请使用安装后的启动器操作".to_string()
+        "当前不是从安装后的 .app 运行，没有可以拖动的应用包；请使用安装后的启动器操作".into()
     })
 }
-
+#[cfg(target_os = "macos")]
+async fn on_main(
+    app: tauri::AppHandle,
+    se: &str,
+    re: &str,
+    f: impl FnOnce() -> Res<()> + Send + 'static,
+) -> Res<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .map_err(|e| format!("{se}：{e}"))?;
+    rx.await.map_err(|_| re.to_string())?
+}
 #[tauri::command]
-pub async fn show_full_disk_access_drag_panel(app: tauri::AppHandle) -> Result<(), String> {
-    let bundle = bundle_for_action()?;
+pub async fn show_full_disk_access_drag_panel(app: tauri::AppHandle) -> Res<()> {
+    let b = bundle_for_action()?;
     #[cfg(target_os = "macos")]
     {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = sender.send(macos::show_drag_panel(&bundle));
-        })
-        .map_err(|err| format!("无法打开拖动面板：{err}"))?;
-        receiver.await.map_err(|_| "拖动面板没有回应".to_string())?
+        on_main(
+            app,
+            "无法打开拖动面板",
+            "拖动面板没有回应",
+            move || macos::show_drag_panel(&b),
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, bundle);
-        Err("仅 macOS 支持完全磁盘访问权限".to_string())
+        let _ = (app, b);
+        Err("仅 macOS 支持完全磁盘访问权限".into())
     }
 }
-
 #[tauri::command]
-pub async fn close_full_disk_access_drag_panel(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn close_full_disk_access_drag_panel(app: tauri::AppHandle) -> Res<()> {
     #[cfg(target_os = "macos")]
     {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = sender.send(macos::close_drag_panel());
-        })
-        .map_err(|err| format!("无法关闭拖动面板：{err}"))?;
-        receiver.await.map_err(|_| "拖动面板没有回应".to_string())?
+        on_main(
+            app,
+            "无法关闭拖动面板",
+            "拖动面板没有回应",
+            macos::close_drag_panel,
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -148,26 +136,25 @@ pub async fn close_full_disk_access_drag_panel(app: tauri::AppHandle) -> Result<
         Ok(())
     }
 }
-
 #[tauri::command]
-pub async fn reveal_app_bundle(app: tauri::AppHandle) -> Result<(), String> {
-    let bundle = bundle_for_action()?;
+pub async fn reveal_app_bundle(app: tauri::AppHandle) -> Res<()> {
+    let b = bundle_for_action()?;
     #[cfg(target_os = "macos")]
     {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = sender.send(macos::reveal(&bundle));
-        })
-        .map_err(|err| format!("无法在访达中显示：{err}"))?;
-        receiver.await.map_err(|_| "访达没有回应".to_string())?
+        on_main(
+            app,
+            "无法在访达中显示",
+            "访达没有回应",
+            move || macos::reveal(&b),
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, bundle);
-        Err("仅 macOS 支持完全磁盘访问权限".to_string())
+        let _ = (app, b);
+        Err("仅 macOS 支持完全磁盘访问权限".into())
     }
 }
-
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -182,176 +169,123 @@ mod macos {
     };
     use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
     use std::cell::RefCell;
-
     thread_local! {
         static PANEL: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
         static DRAG_URL: RefCell<Option<Retained<NSURL>>> = const { RefCell::new(None) };
     }
-
     define_class!(
         #[unsafe(super(NSImageView))]
         #[thread_kind = MainThreadOnly]
         #[name = "DSHFullDiskAccessDragIcon"]
         struct DragIcon;
-
         unsafe impl NSObjectProtocol for DragIcon {}
-
         impl DragIcon {
             #[unsafe(method(acceptsFirstMouse:))]
-            fn accepts_first_mouse(&self, _event: Option<&objc2_app_kit::NSEvent>) -> bool {
-                true
-            }
-
+            fn accepts_first_mouse(&self, _e: Option<&objc2_app_kit::NSEvent>) -> bool { true }
             #[unsafe(method(mouseDown:))]
-            fn mouse_down(&self, _event: &objc2_app_kit::NSEvent) {}
-
+            fn mouse_down(&self, _e: &objc2_app_kit::NSEvent) {}
             #[unsafe(method(mouseDragged:))]
             fn mouse_dragged(&self, event: &objc2_app_kit::NSEvent) {
-                let Some(url) = DRAG_URL.with(|slot| slot.borrow().clone()) else {
-                    return;
-                };
-                let Some(image) = self.image() else {
-                    return;
-                };
-                let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&*url);
-                let item =
-                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
-                let contents = unsafe { &*(&*image as *const NSImage as *const AnyObject) };
-                unsafe {
-                    item.setDraggingFrame_contents(self.bounds(), Some(contents));
-                }
+                let (Some(url), Some(img)) = (DRAG_URL.with(|s| s.borrow().clone()), self.image()) else { return };
+                let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&*url));
+                let contents = unsafe { &*(&*img as *const NSImage as *const AnyObject) };
+                unsafe { item.setDraggingFrame_contents(self.bounds(), Some(contents)); }
                 let items = NSArray::from_retained_slice(&[item]);
-                let source = ProtocolObject::<dyn NSDraggingSource>::from_ref(self);
-                self.beginDraggingSessionWithItems_event_source(&items, event, source);
+                self.beginDraggingSessionWithItems_event_source(&items, event, ProtocolObject::<dyn NSDraggingSource>::from_ref(self));
             }
         }
-
         unsafe impl NSDraggingSource for DragIcon {
             #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
-            fn operation_mask(
-                &self,
-                _session: &NSDraggingSession,
-                _context: NSDraggingContext,
-            ) -> NSDragOperation {
-                NSDragOperation::Copy
-            }
+            fn operation_mask(&self, _s: &NSDraggingSession, _c: NSDraggingContext) -> NSDragOperation { NSDragOperation::Copy }
         }
     );
-
-    fn make_label(
-        text: &str,
-        font: Retained<NSFont>,
-        color: Retained<NSColor>,
-        frame: NSRect,
-    ) -> Retained<NSTextField> {
-        let mtm = MainThreadMarker::new().expect("AppKit 只能在主线程使用");
-        let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-        label.setFrame(frame);
-        label.setFont(Some(&font));
-        label.setTextColor(Some(&color));
-        label
+    fn mk_rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
     }
-
     #[allow(deprecated)]
-    pub fn show_drag_panel(bundle: &Path) -> Result<(), String> {
-        let mtm = MainThreadMarker::new().ok_or("拖动面板只能在主线程打开")?;
-        let app = NSApplication::sharedApplication(mtm);
-        app.activateIgnoringOtherApps(true);
-
-        let already_open = PANEL.with(|slot| match slot.borrow().as_ref() {
-            Some(window) => {
-                window.makeKeyAndOrderFront(None);
+    pub fn show_drag_panel(bundle: &Path) -> Res<()> {
+        let m = MainThreadMarker::new().ok_or("拖动面板只能在主线程打开")?;
+        NSApplication::sharedApplication(m).activateIgnoringOtherApps(true);
+        if PANEL.with(|s| {
+            s.borrow().as_ref().is_some_and(|w| {
+                w.makeKeyAndOrderFront(None);
                 true
-            }
-            None => false,
-        });
-        if already_open {
+            })
+        }) {
             return Ok(());
         }
-
-        let path = bundle.to_string_lossy().to_string();
-        let ns_path = NSString::from_str(&path);
-        let url = NSURL::fileURLWithPath(&ns_path);
-        DRAG_URL.with(|slot| *slot.borrow_mut() = Some(url));
-
-        let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(360.0, 118.0));
-        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
-        let window = unsafe {
+        let nsp = NSString::from_str(&pstr(bundle));
+        DRAG_URL.with(|s| *s.borrow_mut() = Some(NSURL::fileURLWithPath(&nsp)));
+        let r = mk_rect(0.0, 0.0, 360.0, 118.0);
+        let mask = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        let win = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
-                mtm.alloc::<NSWindow>(),
-                content_rect,
-                style,
+                m.alloc::<NSWindow>(),
+                r,
+                mask,
                 NSBackingStoreType::Buffered,
                 false,
             )
         };
-        window.setTitle(&NSString::from_str("完全磁盘访问权限"));
+        win.setTitle(&NSString::from_str("完全磁盘访问权限"));
         unsafe {
-            window.setReleasedWhenClosed(false);
+            win.setReleasedWhenClosed(false);
         }
-        window.setLevel(NSFloatingWindowLevel);
-
-        let container = NSView::initWithFrame(mtm.alloc::<NSView>(), content_rect);
-        let workspace = NSWorkspace::sharedWorkspace();
-        let icon = workspace.iconForFile(&ns_path);
-        let icon_view: Retained<DragIcon> = unsafe {
-            msg_send![
-                mtm.alloc::<DragIcon>(),
-                initWithFrame: NSRect::new(NSPoint::new(18.0, 27.0), NSSize::new(64.0, 64.0))
-            ]
+        win.setLevel(NSFloatingWindowLevel);
+        let bv = NSView::initWithFrame(m.alloc::<NSView>(), r);
+        let iv: Retained<DragIcon> = unsafe {
+            msg_send![m.alloc::<DragIcon>(), initWithFrame: mk_rect(18.0, 27.0, 64.0, 64.0)]
         };
-        icon_view.setImage(Some(&icon));
-        icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-
-        let title = make_label(
-            "把图标拖到列表里",
-            NSFont::boldSystemFontOfSize(13.0),
-            NSColor::labelColor(),
-            NSRect::new(NSPoint::new(98.0, 66.0), NSSize::new(240.0, 20.0)),
-        );
-        let hint = make_label(
-            "系统设置 › 隐私与安全性 › 完全磁盘访问",
-            NSFont::systemFontOfSize(12.0),
-            NSColor::secondaryLabelColor(),
-            NSRect::new(NSPoint::new(98.0, 23.0), NSSize::new(240.0, 38.0)),
-        );
-
-        container.addSubview(&icon_view);
-        container.addSubview(&title);
-        container.addSubview(&hint);
-        window.setContentView(Some(&container));
-
-        if let Some(screen) = NSScreen::mainScreen(mtm) {
-            let visible = screen.visibleFrame();
-            let frame = window.frame();
-            window.setFrameOrigin(NSPoint::new(
-                visible.origin.x + visible.size.width - frame.size.width - 24.0,
-                visible.origin.y + visible.size.height - frame.size.height - 24.0,
+        iv.setImage(Some(&NSWorkspace::sharedWorkspace().iconForFile(&nsp)));
+        iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        bv.addSubview(&iv);
+        for (t, f, c, r) in [
+            (
+                "把图标拖到列表里",
+                NSFont::boldSystemFontOfSize(13.0),
+                NSColor::labelColor(),
+                mk_rect(98.0, 66.0, 240.0, 20.0),
+            ),
+            (
+                "系统设置 › 隐私与安全性 › 完全磁盘访问",
+                NSFont::systemFontOfSize(12.0),
+                NSColor::secondaryLabelColor(),
+                mk_rect(98.0, 23.0, 240.0, 38.0),
+            ),
+        ] {
+            let l = NSTextField::wrappingLabelWithString(&NSString::from_str(t), m);
+            l.setFrame(r);
+            l.setFont(Some(&f));
+            l.setTextColor(Some(&c));
+            bv.addSubview(&l);
+        }
+        win.setContentView(Some(&bv));
+        if let Some(scr) = NSScreen::mainScreen(m) {
+            let (v, f) = (scr.visibleFrame(), win.frame());
+            win.setFrameOrigin(NSPoint::new(
+                v.origin.x + v.size.width - f.size.width - 24.0,
+                v.origin.y + v.size.height - f.size.height - 24.0,
             ));
         }
-
-        window.makeKeyAndOrderFront(None);
-        PANEL.with(|slot| *slot.borrow_mut() = Some(window));
+        win.makeKeyAndOrderFront(None);
+        PANEL.with(|s| *s.borrow_mut() = Some(win));
         crate::log_info!("已打开完全磁盘访问拖动面板");
         Ok(())
     }
-
-    pub fn close_drag_panel() -> Result<(), String> {
+    pub fn close_drag_panel() -> Res<()> {
         MainThreadMarker::new().ok_or("拖动面板只能在主线程关闭")?;
-        let window = PANEL.with(|slot| slot.borrow_mut().take());
-        DRAG_URL.with(|slot| *slot.borrow_mut() = None);
-        if let Some(window) = window {
-            window.close();
+        DRAG_URL.with(|s| *s.borrow_mut() = None);
+        if let Some(w) = PANEL.with(|s| s.borrow_mut().take()) {
+            w.close();
             crate::log_info!("已关闭完全磁盘访问拖动面板");
         }
         Ok(())
     }
-
-    pub fn reveal(bundle: &Path) -> Result<(), String> {
+    pub fn reveal(bundle: &Path) -> Res<()> {
         MainThreadMarker::new().ok_or("访达只能在主线程打开")?;
-        let path = NSString::from_str(&bundle.to_string_lossy());
-        let url = NSURL::fileURLWithPath(&path);
-        let urls = NSArray::from_retained_slice(&[url]);
+        let urls = NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(
+            &pstr(bundle),
+        ))]);
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
         Ok(())
     }

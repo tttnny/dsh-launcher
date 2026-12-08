@@ -1,25 +1,19 @@
 import { readFileSync } from 'node:fs'
 
-const pkgVersion = JSON.parse(readFileSync('package.json', 'utf8')).version
-const cargoVersion = readFileSync('src-tauri/Cargo.toml', 'utf8').match(
-  /^version = "([^"]+)"/m,
-)?.[1]
-const tauriVersion = JSON.parse(
-  readFileSync('src-tauri/tauri.conf.json', 'utf8'),
-).version
-
-const errors = []
-if (cargoVersion !== pkgVersion)
-  errors.push(
-    `src-tauri/Cargo.toml version ${cargoVersion} != package.json ${pkgVersion}`,
-  )
-if (tauriVersion !== pkgVersion)
-  errors.push(
-    `src-tauri/tauri.conf.json version ${tauriVersion} != package.json ${pkgVersion}`,
-  )
-
-if (errors.length > 0) {
-  console.error(errors.join('\n'))
-  process.exit(1)
-}
-console.log(`versions in sync: ${pkgVersion}`)
+const read = (p) => readFileSync(p, 'utf8')
+const pkg = JSON.parse(read('package.json')).version
+const checks = [
+  [
+    'src-tauri/Cargo.toml',
+    read('src-tauri/Cargo.toml').match(/^version = "([^"]+)"/m)?.[1],
+  ],
+  [
+    'src-tauri/tauri.conf.json',
+    JSON.parse(read('src-tauri/tauri.conf.json')).version,
+  ],
+]
+const errs = checks
+  .filter(([, v]) => v !== pkg)
+  .map(([f, v]) => `${f} version ${v} != package.json ${pkg}`)
+if (errs.length) (console.error(errs.join('\n')), process.exit(1))
+console.log(`versions in sync: ${pkg}`)

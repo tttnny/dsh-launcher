@@ -1,18 +1,15 @@
 import { sshDestination, sshTargetError } from './sshTarget'
 
-function word(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`
-}
+const q = (v: string) => `'${v.replace(/'/g, "'\\''")}'`
 
 export function directoryCommand(target: string, path: string): string {
-  const error = sshTargetError(target)
-  if (error) throw new Error(error)
-  const destination = (target.match(/[^\p{White_Space}]+/gu) ?? [])
+  const err = sshTargetError(target)
+  if (err) throw new Error(err)
+  const dest = (target.match(/[^\p{White_Space}]+/gu) ?? [])
     .map(sshDestination)
-    .map((part) => (/^[a-z0-9_.+@:%-]+$/i.test(part) ? part : word(part)))
+    .map((p) => (/^[a-z0-9_.+@:%-]+$/i.test(p) ? p : q(p)))
     .join(' ')
   const script =
     'case "$1" in "~") set -- "$HOME" ;; "~/"*) set -- "$HOME/${1:2}" ;; esac; ls -la -- "$1"'
-  const remote = `/bin/bash -ilc ${word(script)} bash ${word(path)}`
-  return `ssh ${destination} ${word(remote)}`
+  return `ssh ${dest} ${q(`/bin/bash -ilc ${q(script)} bash ${q(path)}`)}`
 }

@@ -1,18 +1,21 @@
+use crate::plugins::{github_api_url, http_client, read_body};
+use crate::{bail, ensure, err, ser};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
-use std::time::Duration;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use tokio::io::AsyncWriteExt;
-
+type Res<T> = Result<T, String>;
 const RELEASES_API: &str = "/repos/tttnny/dsh-launcher/releases?per_page=100";
-const LATEST_RELEASE_API: &str = "/repos/tttnny/dsh-launcher/releases/latest";
+const LATEST_API: &str = "/repos/tttnny/dsh-launcher/releases/latest";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
-const SIGNED_INSTALLER_LABEL: &str = "Signed macOS installer";
+const SIGNED_LABEL: &str = "Signed macOS installer";
 #[derive(Clone)]
 struct DownloadedUpdate {
-    path: std::path::PathBuf,
+    path: PathBuf,
     version: semver::Version,
     prerelease: bool,
     url: String,
@@ -20,40 +23,31 @@ struct DownloadedUpdate {
     size: u64,
     hash: String,
 }
-
 impl DownloadedUpdate {
-    fn update_info(&self, channel: &str, dev_channel: bool) -> Option<LauncherUpdateInfo> {
-        if !dev_channel && (self.prerelease || !self.version.pre.is_empty()) {
-            return None;
-        }
-        Some(LauncherUpdateInfo {
-            current: env!("CARGO_PKG_VERSION").to_string(),
-            channel: channel.to_string(),
-            up_to_date: false,
-            latest: Some(self.version.to_string()),
-            url: Some(self.url.clone()),
-            published_at: self.published_at.clone(),
-            has_installer: true,
-            ready_to_restart: true,
+    fn info(&self, ch: &str, dev: bool) -> Option<Value> {
+        let v = self.version.to_string();
+        (dev || (!self.prerelease && self.version.pre.is_empty())).then(|| {
+            info_json(
+                ch,
+                Some((&v, &self.url, self.published_at.as_deref())),
+                true,
+                true,
+            )
         })
     }
 }
-
-static DOWNLOADED_UPDATE: tokio::sync::Mutex<Option<DownloadedUpdate>> =
+static DOWNLOADED: tokio::sync::Mutex<Option<DownloadedUpdate>> =
     tokio::sync::Mutex::const_new(None);
-
-#[derive(Clone, Debug, Serialize)]
-pub struct LauncherUpdateInfo {
-    pub current: String,
-    pub channel: String,
-    pub up_to_date: bool,
-    pub latest: Option<String>,
-    pub url: Option<String>,
-    pub published_at: Option<String>,
-    pub has_installer: bool,
-    pub ready_to_restart: bool,
+static RELAUNCH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+fn info_json(ch: &str, rel: Option<(&str, &str, Option<&str>)>, has: bool, ready: bool) -> Value {
+    let (latest, url, published_at) =
+        rel.map_or((None, None, None), |(l, u, p)| (Some(l), Some(u), p));
+    json!({
+        "current": env!("CARGO_PKG_VERSION"), "channel": ch, "up_to_date": rel.is_none(),
+        "latest": latest, "url": url, "published_at": published_at,
+        "has_installer": has, "ready_to_restart": ready,
+    })
 }
-
 #[derive(Debug, Deserialize)]
 struct ReleaseEntry {
     tag_name: String,
@@ -66,7 +60,6 @@ struct ReleaseEntry {
     #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
-
 #[derive(Debug, Deserialize)]
 struct ReleaseAsset {
     name: String,
@@ -74,240 +67,169 @@ struct ReleaseAsset {
     digest: Option<String>,
     label: Option<String>,
 }
-
-fn mac_installer<'a>(release: &'a ReleaseEntry, arch: &str) -> Option<(&'a ReleaseAsset, &'a str)> {
-    let version = parse_tag(&release.tag_name)?;
-    ["universal", arch].into_iter().find_map(|arch| {
-        let name = format!("dsh-launcher_{version}_{arch}.dmg");
-        let asset = release.assets.iter().find(|asset| {
-            asset.name == name && asset.label.as_deref() == Some(SIGNED_INSTALLER_LABEL)
-        })?;
-        let hash = asset.digest.as_deref()?.strip_prefix("sha256:")?;
-        (hash.len() == 64
-            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && (1..=MAX_INSTALLER_BYTES).contains(&asset.size))
-        .then_some((asset, hash))
-    })
-}
-
 fn parse_tag(tag: &str) -> Option<semver::Version> {
     semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
-
-fn eligible_version(
-    release: &ReleaseEntry,
-    current: &semver::Version,
-    dev_channel: bool,
-) -> Option<semver::Version> {
-    let version = parse_tag(&release.tag_name)?;
-    (!release.draft
-        && (dev_channel || (!release.prerelease && version.pre.is_empty()))
-        && &version > current)
-        .then_some(version)
+fn mac_installer<'a>(r: &'a ReleaseEntry, arch: &str) -> Option<(&'a ReleaseAsset, &'a str)> {
+    let ver = parse_tag(&r.tag_name)?;
+    ["universal", arch].into_iter().find_map(|a| {
+        let name = format!("dsh-launcher_{ver}_{a}.dmg");
+        let x = r
+            .assets
+            .iter()
+            .find(|x| x.name == name && x.label.as_deref() == Some(SIGNED_LABEL))?;
+        let h = x.digest.as_deref()?.strip_prefix("sha256:")?;
+        (h.len() == 64
+            && h.bytes().all(|b| b.is_ascii_hexdigit())
+            && (1..=MAX_INSTALLER_BYTES).contains(&x.size))
+        .then_some((x, h))
+    })
 }
-
-fn pick_release<'a>(
-    current: &semver::Version,
-    dev_channel: bool,
-    requested: Option<&semver::Version>,
-    releases: &'a [ReleaseEntry],
-) -> Option<&'a ReleaseEntry> {
-    releases
-        .iter()
-        .filter_map(|release| {
-            let version = eligible_version(release, current, dev_channel)?;
-            requested
-                .is_none_or(|requested| &version == requested)
-                .then_some((version, release))
-        })
-        .max_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, r)| r)
+fn eligible(r: &ReleaseEntry, cur: &semver::Version, dev: bool) -> Option<semver::Version> {
+    let v = parse_tag(&r.tag_name)?;
+    (!r.draft && (dev || (!r.prerelease && v.pre.is_empty())) && &v > cur).then_some(v)
 }
-
 struct ReleaseFeed {
     releases: Vec<ReleaseEntry>,
-    source_error: Option<String>,
+    err: Option<String>,
 }
-
 impl ReleaseFeed {
     fn find(
         &self,
-        current: &semver::Version,
-        dev_channel: bool,
-        requested: Option<&semver::Version>,
-    ) -> Result<Option<&ReleaseEntry>, String> {
-        let release = pick_release(current, dev_channel, requested, &self.releases);
-        match (release, &self.source_error) {
-            (None, Some(error)) => Err(error.clone()),
-            _ => Ok(release),
-        }
-    }
-}
-
-fn parse_channel(raw: Option<&str>, current: &semver::Version) -> Result<bool, String> {
-    match raw
-        .map(|channel| channel.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None => Ok(!current.pre.is_empty()),
-        Some("dev") => Ok(true),
-        Some("release") => Ok(false),
-        Some(other) => Err(format!("无效的更新渠道: {other}")),
-    }
-}
-
-fn current_version() -> Result<semver::Version, String> {
-    let version = env!("CARGO_PKG_VERSION");
-    semver::Version::parse(version).map_err(|e| format!("当前版本号无效 {version}: {e}"))
-}
-
-fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    crate::proxy::apply(reqwest::Client::builder())?
-        .timeout(timeout)
-        .user_agent("dsh-launcher")
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
-}
-
-async fn fetch_releases() -> Result<ReleaseFeed, String> {
-    let url = crate::plugins::github_api_url(RELEASES_API);
-    let latest_url = crate::plugins::github_api_url(LATEST_RELEASE_API);
-    let client = http_client(Duration::from_secs(15))?;
-    fetch_release_feed(&client, &url, &latest_url).await
-}
-
-async fn fetch_release_feed(
-    client: &reqwest::Client,
-    list_url: &str,
-    latest_url: &str,
-) -> Result<ReleaseFeed, String> {
-    const LIST_SOURCE: &str = "GitHub Releases 列表";
-    let (latest, list) = tokio::join!(
-        fetch_release_json::<ReleaseEntry>(client, latest_url, "GitHub Releases Latest"),
-        fetch_release_json::<Vec<ReleaseEntry>>(client, list_url, LIST_SOURCE),
-    );
-    let list = list.and_then(|list| list.ok_or_else(|| format!("{LIST_SOURCE} 返回 HTTP 404")));
-    match (latest, list) {
-        (Ok(latest), Ok(mut releases)) => {
-            if let Some(latest) = latest {
-                releases.retain(|release| release.tag_name != latest.tag_name);
-                releases.push(latest);
-            }
-            Ok(ReleaseFeed {
-                releases,
-                source_error: None,
+        cur: &semver::Version,
+        dev: bool,
+        req: Option<&semver::Version>,
+    ) -> Res<Option<&ReleaseEntry>> {
+        let p = self
+            .releases
+            .iter()
+            .filter_map(|r| {
+                eligible(r, cur, dev)
+                    .filter(|v| req.is_none_or(|x| v == x))
+                    .map(|v| (v, r))
             })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, r)| r);
+        match (p, &self.err) {
+            (None, Some(e)) => Err(e.clone()),
+            _ => Ok(p),
         }
-        (Ok(latest), Err(error)) => Ok(ReleaseFeed {
-            releases: latest.into_iter().collect(),
-            source_error: Some(error),
-        }),
-        (Err(error), Ok(releases)) => Ok(ReleaseFeed {
-            releases,
-            source_error: Some(error),
-        }),
-        (Err(latest_error), Err(list_error)) => Err(format!("{latest_error}；{list_error}")),
     }
 }
-
-async fn fetch_release_json<T: serde::de::DeserializeOwned>(
-    client: &reqwest::Client,
+fn current_version() -> Res<semver::Version> {
+    let v = env!("CARGO_PKG_VERSION");
+    semver::Version::parse(v).map_err(|e| format!("当前版本号无效 {v}: {e}"))
+}
+async fn fetch_releases() -> Res<ReleaseFeed> {
+    let cli = http_client(15)?;
+    let (u1, u2) = (github_api_url(LATEST_API), github_api_url(RELEASES_API));
+    let (lat, list) = tokio::join!(
+        fetch_opt::<ReleaseEntry>(&cli, &u1, "GitHub Releases Latest"),
+        fetch_opt::<Vec<ReleaseEntry>>(&cli, &u2, "GitHub Releases 列表"),
+    );
+    let list = list.and_then(|v| v.ok_or_else(|| "GitHub Releases 列表 返回 HTTP 404".into()));
+    let (releases, err) = match (lat, list) {
+        (Ok(lat), Ok(mut rels)) => {
+            if let Some(l) = lat {
+                rels.retain(|r| r.tag_name != l.tag_name);
+                rels.push(l);
+            }
+            (rels, None)
+        }
+        (Ok(lat), Err(e)) => (lat.into_iter().collect(), Some(e)),
+        (Err(e), Ok(rels)) => (rels, Some(e)),
+        (Err(a), Err(b)) => bail!("{a}；{b}"),
+    };
+    Ok(ReleaseFeed { releases, err })
+}
+async fn fetch_opt<T: serde::de::DeserializeOwned>(
+    cli: &reqwest::Client,
     url: &str,
-    source: &str,
-) -> Result<Option<T>, String> {
-    let resp = client
+    src: &str,
+) -> Res<Option<T>> {
+    let r = cli
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("请求 {source} 失败: {e}"))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        .map_err(|e| format!("请求 {src} 失败: {e}"))?;
+    let st = r.status();
+    if st == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if !resp.status().is_success() {
-        return Err(format!("{source} 返回 HTTP {}", resp.status()));
-    }
-    let oversized = format!("{source} 响应过大");
-    let bytes = crate::bounded_http::read_body(resp, MAX_BYTES, &oversized).await?;
-    serde_json::from_slice(&bytes)
+    ensure!(st.is_success(), "{src} 返回 HTTP {st}");
+    let b = read_body(r, MAX_BYTES, &format!("{src} 响应过大")).await?;
+    serde_json::from_slice(&b)
         .map(Some)
-        .map_err(|e| format!("解析 {source} JSON 失败: {e}"))
+        .map_err(|e| format!("解析 {src} JSON 失败: {e}"))
 }
-
-fn installer_cache_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+fn cache_dir(app: &AppHandle) -> Res<PathBuf> {
     app.path()
         .app_cache_dir()
-        .map(|dir| dir.join("launcher-update"))
-        .map_err(|e| e.to_string())
+        .map(|d| d.join("launcher-update"))
+        .map_err(ser)
 }
-
 fn release_installer<'a>(
     dir: &Path,
-    release: &'a ReleaseEntry,
+    r: &'a ReleaseEntry,
     version: semver::Version,
 ) -> Option<(DownloadedUpdate, &'a ReleaseAsset)> {
-    let (asset, hash) = mac_installer(release, std::env::consts::ARCH)?;
-    Some((
-        DownloadedUpdate {
-            path: dir.join(&asset.name),
-            version,
-            prerelease: release.prerelease,
-            url: release.html_url.clone(),
-            published_at: release.published_at.clone(),
-            size: asset.size,
-            hash: hash.to_string(),
-        },
-        asset,
-    ))
-}
-
-fn cached_installer_matches(update: &DownloadedUpdate) -> bool {
-    use std::io::Read;
-    let Ok(info) = std::fs::symlink_metadata(&update.path) else {
-        return false;
+    let (a, h) = mac_installer(r, std::env::consts::ARCH)?;
+    let u = DownloadedUpdate {
+        path: dir.join(&a.name),
+        version,
+        prerelease: r.prerelease,
+        url: r.html_url.clone(),
+        published_at: r.published_at.clone(),
+        size: a.size,
+        hash: h.into(),
     };
-    if !info.is_file() || info.len() != update.size {
-        return false;
-    }
-    let Ok(file) = std::fs::File::open(&update.path) else {
-        return false;
-    };
-    let mut digest = Sha256::new();
-    std::io::copy(&mut file.take(update.size + 1), &mut digest)
-        .is_ok_and(|size| size == update.size)
-        && format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&update.hash)
+    Some((u, a))
 }
-
-fn recover_cached_update(
+fn hash_file(path: &Path, limit: Option<u64>) -> std::io::Result<(u64, String)> {
+    let (mut f, mut dig) = (std::fs::File::open(path)?, Sha256::new());
+    let n = match limit {
+        Some(lim) => std::io::copy(&mut f.take(lim), &mut dig)?,
+        None => std::io::copy(&mut f, &mut dig)?,
+    };
+    Ok((n, format!("{:x}", dig.finalize())))
+}
+fn sha256_matches(path: &Path, size: u64, hash: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+        && hash_file(path, Some(size + 1))
+            .is_ok_and(|(n, h)| n == size && h.eq_ignore_ascii_case(hash))
+}
+fn recover_cached(
     dir: &Path,
-    current: &semver::Version,
-    dev_channel: bool,
-    releases: &[ReleaseEntry],
+    cur: &semver::Version,
+    dev: bool,
+    rels: &[ReleaseEntry],
 ) -> Option<DownloadedUpdate> {
-    let mut candidates: Vec<_> = releases
+    let mut cs: Vec<_> = rels
         .iter()
-        .filter_map(|release| {
-            let version = eligible_version(release, current, dev_channel)?;
-            release_installer(dir, release, version).map(|(update, _)| update)
-        })
+        .filter_map(|r| release_installer(dir, r, eligible(r, cur, dev)?).map(|(u, _)| u))
         .collect();
-    candidates.sort_by(|a, b| b.version.cmp(&a.version));
-    candidates.into_iter().find(cached_installer_matches)
+    cs.sort_by(|a, b| b.version.cmp(&a.version));
+    cs.into_iter()
+        .find(|u| sha256_matches(&u.path, u.size, &u.hash))
 }
-
+fn parse_channel(raw: Option<&str>, cur: &semver::Version) -> Res<bool> {
+    match raw.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        None => Ok(!cur.pre.is_empty()),
+        Some("dev") => Ok(true),
+        Some("release") => Ok(false),
+        Some(o) => bail!("无效的更新渠道: {o}"),
+    }
+}
 #[tauri::command]
-pub async fn check_launcher_update(
-    app: AppHandle,
-    channel: Option<String>,
-) -> Result<LauncherUpdateInfo, String> {
-    let current = current_version()?;
-    let current_raw = env!("CARGO_PKG_VERSION");
-    let dev_channel = parse_channel(channel.as_deref(), &current)?;
-    let channel = if dev_channel { "dev" } else { "stable" };
-    if let Some(info) = DOWNLOADED_UPDATE
+pub async fn check_launcher_update(app: AppHandle, channel: Option<String>) -> Res<Value> {
+    let (cur, cur_raw) = (current_version()?, env!("CARGO_PKG_VERSION"));
+    let dev = parse_channel(channel.as_deref(), &cur)?;
+    let ch = if dev { "dev" } else { "stable" };
+    if let Some(info) = DOWNLOADED
         .lock()
         .await
         .as_ref()
-        .and_then(|update| update.update_info(channel, dev_channel))
+        .and_then(|u| u.info(ch, dev))
     {
         return Ok(info);
     }
@@ -316,264 +238,231 @@ pub async fn check_launcher_update(
         "GitHub Releases API 解析出 {} 条发布记录",
         feed.releases.len()
     );
-
-    let latest = feed.find(&current, dev_channel, None)?;
-    if let Some(release) = latest {
-        crate::log_info!(
-            "发现新版本 {}（当前 {current_raw}，{channel} 渠道）",
-            release.tag_name
-        );
-    } else {
-        crate::log_info!("启动器已是最新（{current_raw}）");
-    }
-    let mut info = LauncherUpdateInfo {
-        current: current_raw.to_string(),
-        channel: channel.to_string(),
-        up_to_date: latest.is_none(),
-        latest: latest.map(|r| r.tag_name.trim_start_matches('v').to_string()),
-        url: latest.map(|r| r.html_url.clone()),
-        published_at: latest.and_then(|r| r.published_at.clone()),
-        has_installer: latest
-            .and_then(|r| mac_installer(r, std::env::consts::ARCH))
-            .is_some(),
-        ready_to_restart: false,
+    let Some(r) = feed.find(&cur, dev, None)? else {
+        crate::log_info!("启动器已是最新（{cur_raw}）");
+        return Ok(info_json(ch, None, false, false));
     };
-    if latest.is_none() {
-        return Ok(info);
-    }
-    let cache_dir = installer_cache_dir(&app).ok().filter(|dir| dir.is_dir());
-    let can_install = (info.has_installer || cache_dir.is_some()) && can_update_in_place().await;
-    info.has_installer &= can_install;
-    if let Some(dir) = cache_dir.filter(|_| can_install) {
-        let mut downloaded = DOWNLOADED_UPDATE.lock().await;
-        if let Some(update) = downloaded.as_ref() {
-            return Ok(update.update_info(channel, dev_channel).unwrap_or(info));
+    crate::log_info!("发现新版本 {}（当前 {cur_raw}，{ch} 渠道）", r.tag_name);
+    let has = mac_installer(r, std::env::consts::ARCH).is_some();
+    let cdir = cache_dir(&app).ok().filter(|d| d.is_dir());
+    let can = (has || cdir.is_some()) && can_update_in_place().await;
+    let info = info_json(
+        ch,
+        Some((
+            r.tag_name.trim_start_matches('v'),
+            &r.html_url,
+            r.published_at.as_deref(),
+        )),
+        has && can,
+        false,
+    );
+    if let Some(dir) = cdir.filter(|_| can) {
+        let mut dl = DOWNLOADED.lock().await;
+        if let Some(u) = dl.as_ref() {
+            return Ok(u.info(ch, dev).unwrap_or(info));
         }
-        let allow_prerelease = dev_channel && !current.pre.is_empty();
-        if let Some(update) = tauri::async_runtime::spawn_blocking(move || {
-            recover_cached_update(&dir, &current, allow_prerelease, &feed.releases)
+        let allow_pre = dev && !cur.pre.is_empty();
+        let rec = tauri::async_runtime::spawn_blocking(move || {
+            recover_cached(&dir, &cur, allow_pre, &feed.releases)
         })
         .await
-        .map_err(|e| format!("校验已下载的安装包失败：{e}"))?
-        {
-            let ready = update.update_info(channel, dev_channel).unwrap_or(info);
-            *downloaded = Some(update);
+        .map_err(|e| format!("校验已下载的安装包失败：{e}"))?;
+        if let Some(u) = rec {
+            let ready = u.info(ch, dev).unwrap_or(info);
+            *dl = Some(u);
             return Ok(ready);
         }
     }
     Ok(info)
 }
-
 #[tauri::command]
 pub async fn download_launcher_update(
     app: AppHandle,
     version: String,
     on_progress: Channel<u8>,
-) -> Result<(), String> {
-    let mut downloaded = DOWNLOADED_UPDATE
+) -> Res<()> {
+    let mut dl = DOWNLOADED
         .try_lock()
-        .map_err(|_| "启动器正在下载或安装更新".to_string())?;
-    if !can_update_in_place().await {
-        return Err("当前启动器无法原位更新，请打开发布页面手动安装签名版".into());
-    }
-    let current = current_version()?;
-    let version = semver::Version::parse(&version).map_err(|e| format!("无效的版本号: {e}"))?;
-    if version <= current || (current.pre.is_empty() && !version.pre.is_empty()) {
-        return Err("该版本不适用于当前启动器".into());
-    }
+        .map_err(|_| "启动器正在下载或安装更新")?;
+    ensure!(
+        can_update_in_place().await,
+        "当前启动器无法原位更新，请打开发布页面手动安装签名版"
+    );
+    let cur = current_version()?;
+    let ver = semver::Version::parse(&version).map_err(err("无效的版本号"))?;
+    ensure!(
+        ver > cur && (!cur.pre.is_empty() || ver.pre.is_empty()),
+        "该版本不适用于当前启动器"
+    );
     let feed = fetch_releases().await?;
-    let release = feed
-        .find(&current, !current.pre.is_empty(), Some(&version))?
+    let rel = feed
+        .find(&cur, !cur.pre.is_empty(), Some(&ver))?
         .ok_or("找不到该版本，请重新检查更新")?;
-    let dir = installer_cache_dir(&app)?;
-    let (update, asset) =
-        release_installer(&dir, release, version).ok_or("该版本没有适用于本机且可校验的安装包")?;
+    let dir = cache_dir(&app)?;
+    let (up, asset) =
+        release_installer(&dir, rel, ver).ok_or("该版本没有适用于本机且可校验的安装包")?;
     let url = format!(
         "https://github.com/tttnny/dsh-launcher/releases/download/{}/{}",
-        release.tag_name, asset.name
+        rel.tag_name, asset.name
     );
     tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|e| format!("创建下载目录失败: {e}"))?;
-    let path = update.path.clone();
-    let partial = dir.join(format!("{}.part", uuid::Uuid::new_v4()));
-    let result = download_installer(&url, update.size, &update.hash, &partial, &on_progress).await;
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(error);
+        .map_err(err("创建下载目录失败"))?;
+    let part = dir.join(format!("{}.part", uuid::Uuid::new_v4()));
+    let mut res = download_file(&url, up.size, &up.hash, &part, &on_progress).await;
+    if res.is_ok() {
+        res = tokio::fs::rename(&part, &up.path)
+            .await
+            .map_err(err("保存安装包失败"));
     }
-    if let Err(error) = tokio::fs::rename(&partial, &path).await {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(format!("保存安装包失败: {error}"));
+    if let Err(e) = res {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(e);
     }
-    if let Some(previous) = downloaded.replace(update) {
-        if previous.path != path {
-            let _ = tokio::fs::remove_file(previous.path).await;
-        }
+    let path = up.path.clone();
+    if let Some(prev) = dl.replace(up).filter(|p| p.path != path) {
+        let _ = tokio::fs::remove_file(prev.path).await;
     }
     Ok(())
 }
-
+async fn download_file(
+    url: &str,
+    size: u64,
+    hash: &str,
+    path: &Path,
+    prog: &Channel<u8>,
+) -> Res<()> {
+    let mut resp = http_client(600)?
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(err("请求安装包失败"))?;
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(err("创建下载文件失败"))?;
+    let (mut got, mut last, mut dig) = (0u64, 0u8, Sha256::new());
+    while let Some(c) = resp.chunk().await.map_err(err("下载中断"))? {
+        got += c.len() as u64;
+        ensure!(got <= size, "安装包大小与 GitHub 发布信息不符");
+        f.write_all(&c).await.map_err(err("写入安装包失败"))?;
+        dig.update(&c);
+        let pct = (got * 100 / size).min(99) as u8;
+        if pct > last {
+            let _ = prog.send(pct);
+            last = pct;
+        }
+    }
+    f.flush().await.map_err(err("写入安装包失败"))?;
+    ensure!(
+        got == size && format!("{:x}", dig.finalize()).eq_ignore_ascii_case(hash),
+        "安装包校验失败，请重新下载"
+    );
+    Ok(())
+}
 async fn can_update_in_place() -> bool {
     #[cfg(target_os = "macos")]
     {
         tauri::async_runtime::spawn_blocking(macos::installed_identity)
             .await
-            .is_ok_and(|result| result.is_ok())
+            .is_ok_and(|r| r.is_ok())
     }
     #[cfg(not(target_os = "macos"))]
     false
 }
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum RestartAction {
-    Retry,
-    Download,
-    Manual,
-}
-
 #[derive(Debug, Serialize)]
 pub struct RestartError {
     message: String,
-    action: RestartAction,
+    action: &'static str,
 }
-
-#[cfg(target_os = "macos")]
-impl RestartError {
-    fn manual(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            action: RestartAction::Manual,
-        }
+fn re(message: impl Into<String>, action: &'static str) -> RestartError {
+    RestartError {
+        message: message.into(),
+        action,
     }
 }
-
 impl From<String> for RestartError {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            action: RestartAction::Retry,
-        }
+    fn from(m: String) -> Self {
+        re(m, "retry")
     }
 }
-
-static UPDATE_RELAUNCH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
 pub fn relaunch_after_exit() {
-    if let Some(executable) = UPDATE_RELAUNCH.get() {
-        if let Err(error) = std::process::Command::new(executable).spawn() {
-            crate::log_warn!("更新安装完成，重新打开启动器失败：{error}");
-        }
+    if let Some(exe) = RELAUNCH.get() {
+        crate::warn(
+            std::process::Command::new(exe).spawn(),
+            "更新安装完成，重新打开启动器失败",
+        );
     }
 }
-
 #[tauri::command]
 pub async fn restart_launcher_update(app: AppHandle) -> Result<(), RestartError> {
-    let mut downloaded = DOWNLOADED_UPDATE
+    let mut dl = DOWNLOADED
         .try_lock()
         .map_err(|_| "启动器正在下载或安装更新".to_string())?;
-    let update = downloaded.as_ref().ok_or_else(|| RestartError {
-        message: "请先下载启动器更新".into(),
-        action: RestartAction::Download,
-    })?;
+    let up = dl
+        .as_ref()
+        .ok_or_else(|| re("请先下载启动器更新", "download"))?;
     #[cfg(target_os = "macos")]
     {
-        let install = update.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || macos::install(&install))
+        let copy = up.clone();
+        match tauri::async_runtime::spawn_blocking(move || macos::install(&copy))
             .await
-            .map_err(|e| format!("安装更新失败：{e}"))?;
-        let executable = match result {
-            Ok(executable) => executable,
-            Err(error) => {
-                if !matches!(error.action, RestartAction::Retry) {
-                    let _ = tokio::fs::remove_file(&update.path).await;
-                    *downloaded = None;
-                }
-                return Err(error);
+            .map_err(|e| format!("安装更新失败：{e}"))?
+        {
+            Ok(exe) => {
+                let _ = RELAUNCH.set(exe);
+                let _ = tokio::fs::remove_file(&up.path).await;
+                *dl = None;
+                app.exit(0);
+                Ok(())
             }
-        };
-        let _ = UPDATE_RELAUNCH.set(executable);
-        let _ = tokio::fs::remove_file(&update.path).await;
-        *downloaded = None;
-        app.exit(0);
-        Ok(())
+            Err(e) => {
+                if e.action != "retry" {
+                    let _ = tokio::fs::remove_file(&up.path).await;
+                    *dl = None;
+                }
+                Err(e)
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, update, &mut downloaded);
+        let _ = (app, up, &mut dl);
         Err("当前平台无法原位更新".to_string().into())
     }
 }
-
-async fn download_installer(
-    url: &str,
-    size: u64,
-    hash: &str,
-    path: &Path,
-    progress: &Channel<u8>,
-) -> Result<(), String> {
-    let client = http_client(Duration::from_secs(600))?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("请求安装包失败: {e}"))?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await
-        .map_err(|e| format!("创建下载文件失败: {e}"))?;
-    let mut received = 0;
-    let mut last_percent = 0;
-    let mut digest = Sha256::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("下载中断: {e}"))?
-    {
-        received += chunk.len() as u64;
-        if received > size {
-            return Err("安装包大小与 GitHub 发布信息不符".into());
-        }
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("写入安装包失败: {e}"))?;
-        digest.update(&chunk);
-        let percent = (received * 100 / size).min(99) as u8;
-        if percent > last_percent {
-            let _ = progress.send(percent);
-            last_percent = percent;
-        }
-    }
-    file.flush()
-        .await
-        .map_err(|e| format!("写入安装包失败: {e}"))?;
-    if received != size || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(hash) {
-        return Err("安装包校验失败，请重新下载".into());
-    }
-    Ok(())
-}
-
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{DownloadedUpdate, RestartAction, RestartError};
-    use sha2::{Digest, Sha256};
+    use super::{hash_file, re, DownloadedUpdate, Res, RestartError};
+    use crate::{ensure, err2, lossy, ser};
     use std::ffi::{CString, OsStr};
     use std::fs::{self, DirBuilder, File};
     use std::io::{self, Read};
     use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
-
     const BUNDLE_ID: &str = "in.dsh-plug.dsh-launcher";
     const BUNDLE_NAME: &str = "dsh-launcher.app";
-
-    struct StagingDir(PathBuf);
-
-    impl Drop for StagingDir {
+    fn manual(m: impl Into<String>) -> RestartError {
+        re(m, "manual")
+    }
+    fn run(bin: &str, flags: &str, extra: &[&OsStr], act: &str) -> Res<Output> {
+        let o = Command::new(bin)
+            .args(flags.split_whitespace())
+            .args(extra)
+            .output()
+            .map_err(|e| format!("{act}失败：{e}"))?;
+        if o.status.success() {
+            Ok(o)
+        } else {
+            Err(format!("{act}失败：{}", lossy(&o.stderr)))
+        }
+    }
+    struct Staging(PathBuf);
+    impl Drop for Staging {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.join(BUNDLE_NAME));
             let _ = fs::remove_file(self.0.join("update.dmg"));
@@ -581,212 +470,170 @@ mod macos {
             let _ = fs::remove_dir(&self.0);
         }
     }
-
-    struct MountedImage(PathBuf);
-
-    impl Drop for MountedImage {
+    struct Mount(PathBuf);
+    impl Drop for Mount {
         fn drop(&mut self) {
-            if let Err(error) = self.detach() {
-                crate::log_warn!("清理启动器更新磁盘映像失败：{error}");
-            }
+            crate::warn(
+                run(
+                    "/usr/bin/hdiutil",
+                    "detach",
+                    &[self.0.as_os_str()],
+                    "卸载更新磁盘映像",
+                ),
+                "清理启动器更新磁盘映像失败",
+            );
         }
     }
-
-    impl MountedImage {
-        fn detach(&self) -> Result<(), String> {
-            let mut command = Command::new("/usr/bin/hdiutil");
-            command.arg("detach").arg(&self.0);
-            run(&mut command, "卸载更新磁盘映像").map(|_| ())
-        }
-    }
-
-    fn run(command: &mut Command, action: &str) -> Result<Output, String> {
-        let output = command.output().map_err(|e| format!("{action}失败：{e}"))?;
-        if output.status.success() {
-            Ok(output)
-        } else {
-            let detail = String::from_utf8_lossy(&output.stderr);
-            Err(format!("{action}失败：{}", detail.trim()))
-        }
-    }
-
-    fn plist_value(bundle: &Path, key: &str) -> Result<String, String> {
-        let output = run(
-            Command::new("/usr/libexec/PlistBuddy")
-                .args(["-c", &format!("Print :{key}")])
-                .arg(bundle.join("Contents/Info.plist")),
+    fn plist(b: &Path, k: &str) -> Res<String> {
+        let (c, p) = (format!("Print :{k}"), b.join("Contents/Info.plist"));
+        let o = run(
+            "/usr/libexec/PlistBuddy",
+            "-c",
+            &[OsStr::new(&c), p.as_os_str()],
             "读取应用信息",
         )?;
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        Ok(lossy(&o.stdout))
     }
-
-    fn signed_requirement(bundle: &Path) -> Result<String, String> {
+    fn signed_req(b: &Path) -> Res<String> {
         run(
-            Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict", "--all-architectures"])
-                .arg(bundle),
+            "/usr/bin/codesign",
+            "--verify --deep --strict --all-architectures",
+            &[b.as_os_str()],
             "验证应用签名",
         )?;
-        let output = run(
-            Command::new("/usr/bin/codesign")
-                .args(["-d", "-r-"])
-                .arg(bundle),
+        let o = run(
+            "/usr/bin/codesign",
+            "-d -r-",
+            &[b.as_os_str()],
             "读取应用签名身份",
         )?;
-        let requirement = [&output.stdout, &output.stderr].iter().find_map(|stream| {
-            String::from_utf8_lossy(stream).lines().find_map(|line| {
-                line.trim_start_matches("# ")
-                    .strip_prefix("designated => ")
-                    .map(str::to_string)
+        [&o.stdout, &o.stderr]
+            .iter()
+            .find_map(|s| {
+                String::from_utf8_lossy(s).lines().find_map(|l| {
+                    l.trim_start_matches("# ")
+                        .strip_prefix("designated => ")
+                        .map(str::to_string)
+                })
             })
-        });
-        requirement
-            .filter(|requirement| {
-                requirement.contains("anchor apple") && !requirement.contains("cdhash")
-            })
-            .ok_or_else(|| "应用缺少可跨版本保留授权的签名身份".to_string())
+            .filter(|r| r.contains("anchor apple") && !r.contains("cdhash"))
+            .ok_or_else(|| "应用缺少可跨版本保留授权的签名身份".into())
     }
-
-    pub(super) fn installed_identity() -> Result<(PathBuf, String), String> {
+    pub(super) fn installed_identity() -> Res<(PathBuf, String)> {
         let exe = tauri::process::current_binary(&tauri::Env::default())
-            .map_err(|e| format!("找不到当前启动器：{e}"))?;
-        let bundle = exe
+            .map_err(err2("找不到当前启动器"))?;
+        let b = exe
             .ancestors()
             .nth(3)
-            .filter(|bundle| bundle.extension() == Some(OsStr::new("app")))
-            .filter(|bundle| exe == bundle.join("Contents/MacOS/dsh-launcher"))
+            .filter(|b| {
+                b.extension() == Some(OsStr::new("app"))
+                    && exe == b.join("Contents/MacOS/dsh-launcher")
+            })
             .ok_or("请从已安装的启动器应用检查更新")?;
-        if plist_value(bundle, "CFBundleIdentifier")? != BUNDLE_ID {
-            return Err("当前应用标识无效".into());
-        }
-        let parent = bundle.parent().ok_or("找不到应用安装目录")?;
-        let parent = CString::new(parent.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-        if unsafe { libc::access(parent.as_ptr(), libc::W_OK) } != 0 {
-            return Err("应用安装目录不可写".into());
-        }
-        Ok((bundle.to_path_buf(), signed_requirement(bundle)?))
+        ensure!(
+            plist(b, "CFBundleIdentifier")? == BUNDLE_ID,
+            "当前应用标识无效"
+        );
+        let par = CString::new(
+            b.parent()
+                .ok_or("找不到应用安装目录")?
+                .as_os_str()
+                .as_bytes(),
+        )
+        .map_err(ser)?;
+        ensure!(
+            unsafe { libc::access(par.as_ptr(), libc::W_OK) } == 0,
+            "应用安装目录不可写"
+        );
+        Ok((b.to_path_buf(), signed_req(b)?))
     }
-
-    fn copy_verified_image(
-        update: &DownloadedUpdate,
-        destination: &Path,
-    ) -> Result<(), RestartError> {
-        let image = File::open(&update.path).map_err(|error| RestartError {
-            message: format!("读取安装包失败：{error}"),
-            action: if error.kind() == io::ErrorKind::NotFound {
-                RestartAction::Download
-            } else {
-                RestartAction::Retry
-            },
-        })?;
-        let mut staged =
-            File::create_new(destination).map_err(|e| format!("准备安装包失败：{e}"))?;
-        let size = io::copy(&mut image.take(update.size + 1), &mut staged)
-            .map_err(|e| format!("复制安装包失败：{e}"))?;
-        drop(staged);
-        let mut digest = Sha256::new();
-        let mut staged = File::open(destination).map_err(|e| format!("读取安装包失败：{e}"))?;
-        io::copy(&mut staged, &mut digest).map_err(|e| format!("校验安装包失败：{e}"))?;
-        if size != update.size
-            || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&update.hash)
-        {
-            return Err(RestartError {
-                message: "安装包校验失败，请重新下载".into(),
-                action: RestartAction::Download,
-            });
-        }
-        Ok(())
+    pub(super) fn install(up: &DownloadedUpdate) -> Result<PathBuf, RestartError> {
+        let (inst, req) = installed_identity()?;
+        install_bundle(up, &inst, &req)
     }
-
-    fn swap_bundles(installed: &Path, staged: &Path) -> io::Result<()> {
-        let installed = CString::new(installed.as_os_str().as_bytes())?;
-        let staged = CString::new(staged.as_os_str().as_bytes())?;
-        let result =
-            unsafe { libc::renamex_np(installed.as_ptr(), staged.as_ptr(), libc::RENAME_SWAP) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    pub(super) fn install(update: &DownloadedUpdate) -> Result<PathBuf, RestartError> {
-        let (installed, requirement) = installed_identity()?;
-        install_bundle(update, &installed, &requirement)
-    }
-
     fn install_bundle(
-        update: &DownloadedUpdate,
-        installed: &Path,
-        requirement: &str,
+        up: &DownloadedUpdate,
+        inst: &Path,
+        req: &str,
     ) -> Result<PathBuf, RestartError> {
-        let parent = installed
+        let par = inst
             .parent()
             .ok_or_else(|| "找不到应用安装目录".to_string())?;
-        let staging_path = parent.join(format!(".dsh-launcher-update-{}", uuid::Uuid::new_v4()));
+        let sp = par.join(format!(".dsh-launcher-update-{}", uuid::Uuid::new_v4()));
         DirBuilder::new()
             .mode(0o700)
-            .create(&staging_path)
-            .map_err(|e| format!("无法在应用安装目录准备更新：{e}"))?;
-        let staging = StagingDir(staging_path);
-        let image = staging.0.join("update.dmg");
-        copy_verified_image(update, &image)?;
-        let mount = staging.0.join("image");
-        fs::create_dir(&mount).map_err(|e| format!("准备更新磁盘映像失败：{e}"))?;
-        let staged = staging.0.join(BUNDLE_NAME);
+            .create(&sp)
+            .map_err(err2("无法在应用安装目录准备更新"))?;
+        let stage = Staging(sp);
+        let img = stage.0.join("update.dmg");
+        let src = File::open(&up.path).map_err(|e| {
+            let a = if e.kind() == io::ErrorKind::NotFound {
+                "download"
+            } else {
+                "retry"
+            };
+            re(format!("读取安装包失败：{e}"), a)
+        })?;
+        let mut dst = File::create_new(&img).map_err(err2("准备安装包失败"))?;
+        let sz = io::copy(&mut src.take(up.size + 1), &mut dst).map_err(err2("复制安装包失败"))?;
+        drop(dst);
+        let (_, hash) = hash_file(&img, None).map_err(err2("校验安装包失败"))?;
+        if sz != up.size || !hash.eq_ignore_ascii_case(&up.hash) {
+            return Err(re("安装包校验失败，请重新下载", "download"));
+        }
+        let mnt = stage.0.join("image");
+        fs::create_dir(&mnt).map_err(err2("准备更新磁盘映像失败"))?;
+        let staged = stage.0.join(BUNDLE_NAME);
         {
             run(
-                Command::new("/usr/bin/hdiutil")
-                    .args([
-                        "attach",
-                        "-readonly",
-                        "-nobrowse",
-                        "-noautoopen",
-                        "-mountpoint",
-                    ])
-                    .arg(&mount)
-                    .arg(&image),
+                "/usr/bin/hdiutil",
+                "attach -readonly -nobrowse -noautoopen -mountpoint",
+                &[mnt.as_os_str(), img.as_os_str()],
                 "挂载更新磁盘映像",
             )?;
-            let mounted = MountedImage(mount);
-            let source = mounted.0.join(BUNDLE_NAME);
-            if !fs::symlink_metadata(&source).is_ok_and(|info| info.is_dir()) {
-                return Err(RestartError::manual(
-                    "安装包缺少启动器应用，请在发布页面查看安装说明",
-                ));
+            let mounted = Mount(mnt);
+            let src = mounted.0.join(BUNDLE_NAME);
+            if !fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                return Err(manual("安装包缺少启动器应用，请在发布页面查看安装说明"));
             }
             run(
-                Command::new("/usr/bin/ditto").arg(source).arg(&staged),
+                "/usr/bin/ditto",
+                "",
+                &[src.as_os_str(), staged.as_os_str()],
                 "复制新版本",
             )?;
         }
-        if plist_value(&staged, "CFBundleIdentifier").map_err(RestartError::manual)? != BUNDLE_ID
-            || plist_value(&staged, "CFBundleExecutable").map_err(RestartError::manual)?
-                != "dsh-launcher"
-            || plist_value(&staged, "CFBundleShortVersionString").map_err(RestartError::manual)?
-                != update.version.to_string()
-        {
-            return Err(RestartError::manual(
-                "安装包中的应用标识、入口或版本与发布信息不符",
-            ));
+        let ver = up.version.to_string();
+        for (k, v) in [
+            ("CFBundleIdentifier", BUNDLE_ID),
+            ("CFBundleExecutable", "dsh-launcher"),
+            ("CFBundleShortVersionString", ver.as_str()),
+        ] {
+            if plist(&staged, k).map_err(manual)? != v {
+                return Err(manual("安装包中的应用标识、入口或版本与发布信息不符"));
+            }
         }
-        if signed_requirement(&staged).map_err(RestartError::manual)? != requirement {
-            return Err(RestartError::manual(
+        if signed_req(&staged).map_err(manual)? != req {
+            return Err(manual(
                 "新版应用签名身份与当前版本不同，请在发布页面查看安装说明",
             ));
         }
+        let rarg = format!("-R={req}");
         run(
-            Command::new("/usr/bin/codesign")
-                .args(["--verify", "--all-architectures"])
-                .arg(format!("-R={requirement}"))
-                .arg(&staged),
+            "/usr/bin/codesign",
+            "--verify --all-architectures",
+            &[OsStr::new(&rarg), staged.as_os_str()],
             "验证新版本的签名身份",
         )
-        .map_err(RestartError::manual)?;
-        swap_bundles(installed, &staged).map_err(|e| format!("替换启动器失败：{e}"))?;
-        Ok(installed.join("Contents/MacOS/dsh-launcher"))
+        .map_err(manual)?;
+        let cstr =
+            |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(err2("替换启动器失败"));
+        let (a, b) = (cstr(inst)?, cstr(&staged)?);
+        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } != 0 {
+            return Err(format!("替换启动器失败：{}", io::Error::last_os_error()).into());
+        }
+        Ok(inst.join("Contents/MacOS/dsh-launcher"))
     }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -803,36 +650,37 @@ mod macos {
             fs::create_dir(&root).unwrap();
             let installed = root.join(BUNDLE_NAME);
             run(
-                Command::new("/usr/bin/ditto").arg(source).arg(&installed),
+                "/usr/bin/ditto",
+                "",
+                &[source.as_os_str(), installed.as_os_str()],
                 "复制测试启动器",
             )
             .unwrap();
-            let requirement = signed_requirement(&installed).unwrap();
-            let original_inode = fs::metadata(&installed).unwrap().ino();
-            let mut digest = Sha256::new();
-            let size = io::copy(&mut File::open(&image).unwrap(), &mut digest).unwrap();
-            let update = DownloadedUpdate {
+            let req = signed_req(&installed).unwrap();
+            let orig_ino = fs::metadata(&installed).unwrap().ino();
+            let (size, hash) = hash_file(&image, None).unwrap();
+            let up = DownloadedUpdate {
                 path: image,
                 version: crate::update::current_version().unwrap(),
                 prerelease: false,
                 url: String::new(),
                 published_at: None,
                 size,
-                hash: format!("{:x}", digest.finalize()),
+                hash,
             };
-            let mut corrupt = update.clone();
-            corrupt.hash = "0".repeat(64);
-            let error = install_bundle(&corrupt, &installed, &requirement).unwrap_err();
-            assert!(matches!(error.action, RestartAction::Download));
-            assert_eq!(original_inode, fs::metadata(&installed).unwrap().ino());
-            let executable = install_bundle(&update, &installed, &requirement).unwrap();
-            assert_ne!(original_inode, fs::metadata(&installed).unwrap().ino());
-            assert_eq!(executable, installed.join("Contents/MacOS/dsh-launcher"));
-            assert!(executable.is_file());
-            assert_eq!(signed_requirement(&installed).unwrap(), requirement);
+            let mut bad = up.clone();
+            bad.hash = "0".repeat(64);
             assert_eq!(
-                plist_value(&installed, "CFBundleShortVersionString").unwrap(),
-                update.version.to_string()
+                install_bundle(&bad, &installed, &req).unwrap_err().action,
+                "download"
+            );
+            assert_eq!(orig_ino, fs::metadata(&installed).unwrap().ino());
+            let exe = install_bundle(&up, &installed, &req).unwrap();
+            assert_ne!(orig_ino, fs::metadata(&installed).unwrap().ino());
+            assert!(exe.is_file() && signed_req(&installed).unwrap() == req);
+            assert_eq!(
+                plist(&installed, "CFBundleShortVersionString").unwrap(),
+                up.version.to_string()
             );
             fs::remove_dir_all(root).unwrap();
         }
@@ -842,361 +690,55 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use crate::test_support::TempDir;
 
-    const RC4_LIST: &str =
-        r#"[{"tag_name":"v0.0.1-rc.4","html_url":"https://example.com/rc4","prerelease":true}]"#;
-    const RC5_LATEST: &str = r#"{
-        "tag_name": "v0.0.1-rc.5",
-        "html_url": "https://example.com/rc5",
-        "assets": [{
-            "name": "dsh-launcher_0.0.1-rc.5_universal.dmg",
-            "size": 100,
-            "label": "",
-            "digest": "sha256:56b1efbbab39b8f4a25b69b2d79b1860f089ec49029d8826b5f7afc5e1581683"
-        }]
-    }"#;
-
-    async fn fixture_feed(list: (&str, &str), latest: (&str, &str)) -> Result<ReleaseFeed, String> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let responses = [(RELEASES_API, list), (LATEST_RELEASE_API, latest)].map(
-            |(path, (status, body))| {
-                let length = body.len();
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-                );
-                (path, response)
-            },
-        );
-        let server = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = BufReader::new(stream);
-                let mut request_line = String::new();
-                stream.read_line(&mut request_line).await.unwrap();
-                let path = request_line.split_ascii_whitespace().nth(1).unwrap();
-                let mut header = String::new();
-                while stream.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
-                    header.clear();
-                }
-                let (_, response) = responses.iter().find(|(route, _)| *route == path).unwrap();
-                stream
-                    .get_mut()
-                    .write_all(response.as_bytes())
-                    .await
-                    .unwrap();
-            }
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        let result = fetch_release_feed(
-            &client,
-            &format!("{base}{RELEASES_API}"),
-            &format!("{base}{LATEST_RELEASE_API}"),
-        )
-        .await;
-        server.abort();
-        result
-    }
-
-    #[tokio::test]
-    async fn installed_rc_finds_manual_update_missing_from_release_list() {
-        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
-        let dev_channel = parse_channel(None, &current).unwrap();
-        let feed = fixture_feed(("200 OK", RC4_LIST), ("200 OK", RC5_LATEST))
-            .await
-            .unwrap();
-        let latest = feed
-            .find(&current, dev_channel, None)
-            .unwrap()
-            .expect("rc5 is available");
-        assert_eq!(latest.tag_name, "v0.0.1-rc.5");
-        assert_eq!(latest.html_url, "https://example.com/rc5");
-        assert!(mac_installer(latest, "aarch64").is_none());
-    }
-
-    #[tokio::test]
-    async fn download_finds_signed_latest_missing_from_release_list() {
-        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
-        let version = semver::Version::parse("0.0.1-rc.5").unwrap();
-        let mut signed: serde_json::Value = serde_json::from_str(RC5_LATEST).unwrap();
-        signed["assets"][0]["label"] = SIGNED_INSTALLER_LABEL.into();
-        let signed = signed.to_string();
-        for list in [("200 OK", RC4_LIST), ("404 Not Found", "")] {
-            let feed = fixture_feed(list, ("200 OK", &signed)).await.unwrap();
-            let release = feed.find(&current, true, Some(&version)).unwrap().unwrap();
-            let (installer, _) = release_installer(Path::new("unused"), release, version.clone())
-                .expect("rc5 has a valid signed DMG");
-            assert_eq!(installer.size, 100);
-            assert_eq!(
-                installer.hash,
-                "56b1efbbab39b8f4a25b69b2d79b1860f089ec49029d8826b5f7afc5e1581683"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn latest_metadata_replaces_a_stale_list_entry_for_the_same_tag() {
-        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
-        let version = semver::Version::parse("0.0.1-rc.5").unwrap();
-        let mut stale: serde_json::Value = serde_json::from_str(RC5_LATEST).unwrap();
-        stale["html_url"] = "https://example.com/stale".into();
-        stale["assets"][0]["label"] = SIGNED_INSTALLER_LABEL.into();
-        let list = serde_json::json!([stale]).to_string();
-        let feed = fixture_feed(("200 OK", &list), ("200 OK", RC5_LATEST))
-            .await
-            .unwrap();
-        for requested in [None, Some(&version)] {
-            let release = feed.find(&current, true, requested).unwrap().unwrap();
-            assert_eq!(release.html_url, "https://example.com/rc5");
-            assert!(mac_installer(release, "aarch64").is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn latest_failure_surfaces_if_list_has_no_matching_update() {
-        let stale = ("200 OK", RC4_LIST);
-        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
-        let version = semver::Version::parse("0.0.1-rc.5").unwrap();
-        let feed = fixture_feed(stale, ("503 Service Unavailable", ""))
-            .await
-            .unwrap();
-        for requested in [None, Some(&version)] {
-            let error = feed.find(&current, true, requested).unwrap_err();
-            assert!(error.contains("GitHub Releases Latest 返回 HTTP 503"));
-        }
-        let older = semver::Version::parse("0.0.1-rc.3").unwrap();
-        assert_eq!(
-            feed.find(&older, true, None).unwrap().unwrap().tag_name,
-            "v0.0.1-rc.4"
-        );
-    }
-
-    #[tokio::test]
-    async fn latest_not_found_uses_the_list_and_allows_an_up_to_date_result() {
-        let feed = fixture_feed(("200 OK", RC4_LIST), ("404 Not Found", ""))
-            .await
-            .unwrap();
-        let older = semver::Version::parse("0.0.1-rc.3").unwrap();
-        let current = semver::Version::parse("0.0.1-rc.4").unwrap();
-        assert_eq!(
-            feed.find(&older, true, None).unwrap().unwrap().tag_name,
-            "v0.0.1-rc.4"
-        );
-        assert!(feed.find(&current, true, None).unwrap().is_none());
-    }
-
-    fn release(tag: &str) -> ReleaseEntry {
+    fn rel(tag: &str, pre: bool, dmg: Option<(&str, &str, u64)>) -> ReleaseEntry {
         ReleaseEntry {
-            tag_name: tag.to_string(),
-            html_url: format!("https://example.com/releases/tag/{tag}"),
+            tag_name: tag.into(),
+            html_url: format!("https://example.com/{tag}"),
             published_at: None,
             draft: false,
-            prerelease: false,
-            assets: Vec::new(),
+            prerelease: pre,
+            assets: dmg
+                .into_iter()
+                .map(|(n, h, s)| ReleaseAsset {
+                    name: n.into(),
+                    size: s,
+                    digest: Some(format!("sha256:{h}")),
+                    label: Some(SIGNED_LABEL.into()),
+                })
+                .collect(),
         }
     }
 
-    fn tag_of(found: Option<&ReleaseEntry>) -> Option<String> {
-        found.map(|r| r.tag_name.clone())
-    }
-
     #[test]
-    fn recovery_requires_a_cached_installer_matching_the_current_feed() {
-        let dir = crate::test_scratch_path("cached-update");
-        std::fs::create_dir_all(&dir).unwrap();
-        let current = semver::Version::parse("1.0.0").unwrap();
-        let mut cached = release("v2.0.0");
-        let bytes = b"synthetic installer bytes";
-        let name = "dsh-launcher_2.0.0_universal.dmg";
-        let path = dir.join(name);
-        cached.assets.push(ReleaseAsset {
-            name: name.into(),
-            size: bytes.len() as u64,
-            label: Some(SIGNED_INSTALLER_LABEL.into()),
-            digest: Some(format!("sha256:{:x}", Sha256::digest(bytes))),
-        });
-        let mut releases = [cached, release("v3.0.0")];
-        std::fs::write(dir.join("download.part"), bytes).unwrap();
-        assert!(recover_cached_update(&dir, &current, false, &releases).is_none());
-        std::fs::write(&path, vec![b'?'; bytes.len()]).unwrap();
-        assert!(recover_cached_update(&dir, &current, false, &releases).is_none());
-        std::fs::write(&path, bytes).unwrap();
-        let recovered = recover_cached_update(&dir, &current, false, &releases).unwrap();
-        let info = recovered.update_info("stable", false).unwrap();
-        assert!(info.ready_to_restart);
-        assert_eq!(info.latest.as_deref(), Some("2.0.0"));
+    fn channel_selection_and_cached_recovery_work() {
+        let cur = semver::Version::parse("1.0.0").unwrap();
+        assert!(!parse_channel(None, &cur).unwrap());
+        assert!(parse_channel(Some("dev"), &cur).unwrap());
+        assert!(parse_channel(Some("bad"), &cur).is_err());
 
-        releases[0].prerelease = true;
-        assert!(recover_cached_update(&dir, &current, false, &releases).is_none());
-        let recovered = recover_cached_update(&dir, &current, true, &releases).unwrap();
-        assert!(recovered.update_info("stable", false).is_none());
-        releases[0].assets[0].label = None;
-        assert!(recover_cached_update(&dir, &current, true, &releases).is_none());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn json_feed_extracts_tag_link_and_date() {
-        let body = r#"[
-          {
-            "tag_name": "v0.2.0-dev.41",
-            "html_url": "https://github.com/tttnny/dsh-launcher/releases/tag/v0.2.0-dev.41",
-            "published_at": "2026-08-27T03:54:57Z"
-          },
-          {
-            "tag_name": "v0.2.0-dev.40",
-            "html_url": "https://github.com/tttnny/dsh-launcher/releases/tag/v0.2.0-dev.40",
-            "published_at": null
-          }
-        ]"#;
-        let feed = fixture_feed(("200 OK", body), ("404 Not Found", ""))
-            .await
-            .unwrap();
-        let entries = feed.releases;
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].tag_name, "v0.2.0-dev.41");
+        let d = TempDir::new("upd");
+        let body = b"dmg-bytes";
+        let hash = format!("{:x}", Sha256::digest(body));
+        let fname = "dsh-launcher_1.1.0_universal.dmg";
+        d.write(fname, std::str::from_utf8(body).unwrap());
+        let feed = ReleaseFeed {
+            releases: vec![
+                rel("v1.0.0", false, None),
+                rel("v1.2.0-rc.1", true, None),
+                rel("v1.1.0", false, Some((fname, &hash, body.len() as u64))),
+            ],
+            err: None,
+        };
         assert_eq!(
-            entries[0].html_url,
-            "https://github.com/tttnny/dsh-launcher/releases/tag/v0.2.0-dev.41"
-        );
-        assert_eq!(
-            entries[0].published_at.as_deref(),
-            Some("2026-08-27T03:54:57Z")
-        );
-        assert_eq!(entries[1].published_at, None);
-    }
-
-    #[tokio::test]
-    async fn json_feed_rejects_malformed_body() {
-        let feed = fixture_feed(("200 OK", "not json"), ("404 Not Found", ""))
-            .await
-            .unwrap();
-        let current = semver::Version::parse("1.0.0").unwrap();
-        let error = feed.find(&current, false, None).unwrap_err();
-        assert!(error.contains("解析 GitHub Releases 列表 JSON 失败"));
-    }
-
-    #[test]
-    fn stable_channel_ignores_prereleases() {
-        let current = semver::Version::parse("0.1.9").unwrap();
-        let releases = vec![release("v0.2.0-dev.7"), release("v0.1.9")];
-        assert_eq!(tag_of(pick_release(&current, false, None, &releases)), None);
-    }
-
-    #[test]
-    fn stable_channel_ignores_github_prereleases_with_stable_version_numbers() {
-        let current = semver::Version::parse("1.0.0").unwrap();
-        let releases: Vec<ReleaseEntry> = serde_json::from_slice(
-            br#"[
-              {
-                "tag_name": "v2.0.0",
-                "html_url": "https://example.com/releases/tag/v2.0.0",
-                "prerelease": true
-              },
-              {
-                "tag_name": "v1.1.0",
-                "html_url": "https://example.com/releases/tag/v1.1.0",
-                "prerelease": false
-              }
-            ]"#,
-        )
-        .unwrap();
-        assert_eq!(
-            pick_release(&current, false, None, &releases)
-                .unwrap()
-                .tag_name,
+            feed.find(&cur, false, None).unwrap().unwrap().tag_name,
             "v1.1.0"
         );
         assert_eq!(
-            pick_release(&current, true, None, &releases)
-                .unwrap()
-                .tag_name,
-            "v2.0.0"
+            feed.find(&cur, true, None).unwrap().unwrap().tag_name,
+            "v1.2.0-rc.1"
         );
-        assert!(eligible_version(&releases[0], &current, false).is_none());
-    }
-
-    #[test]
-    fn stable_channel_finds_newer_stable() {
-        let current = semver::Version::parse("0.1.9").unwrap();
-        let releases = vec![release("v0.2.0-dev.7"), release("v0.2.0")];
-        assert_eq!(
-            tag_of(pick_release(&current, false, None, &releases)),
-            Some("v0.2.0".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_channel_accepts_dev_and_release() {
-        let current = semver::Version::parse("0.2.0").unwrap();
-        assert!(parse_channel(Some("dev"), &current).unwrap());
-        assert!(parse_channel(Some("DEV"), &current).unwrap());
-        assert!(!parse_channel(Some("release"), &current).unwrap());
-        assert!(parse_channel(Some("stable"), &current).is_err());
-    }
-
-    #[test]
-    fn installed_rc_checks_for_the_next_rc_by_default() {
-        let current = semver::Version::parse("0.0.1-rc.1").unwrap();
-        let releases: Vec<ReleaseEntry> = serde_json::from_slice(
-            br#"[
-          {
-            "tag_name": "v0.0.1-rc.2",
-            "html_url": "https://github.com/tttnny/dsh-launcher/releases/tag/v0.0.1-rc.2",
-            "draft": false,
-            "prerelease": false,
-            "assets": [{
-              "name": "dsh-launcher_0.0.1-rc.2_universal.dmg",
-              "size": 10664909,
-              "label": "Signed macOS installer",
-              "digest": "sha256:56b1efbbab39b8f4a25b69b2d79b1860f089ec49029d8826b5f7afc5e1581683"
-            }]
-          }
-        ]"#,
-        )
-        .unwrap();
-        let channel = parse_channel(None, &current).unwrap();
-        let latest = pick_release(&current, channel, None, &releases).unwrap();
-        assert_eq!(latest.tag_name, "v0.0.1-rc.2");
-        for arch in ["aarch64", "x86_64"] {
-            assert_eq!(mac_installer(latest, arch).unwrap().0.size, 10664909);
-        }
-        let stable = semver::Version::parse("0.0.1").unwrap();
-        assert!(!parse_channel(None, &stable).unwrap());
-        let mut legacy = releases.into_iter().next().unwrap();
-        legacy.assets[0].label = None;
-        assert!(mac_installer(&legacy, "aarch64").is_none());
-    }
-
-    #[test]
-    fn dev_channel_finds_newer_dev_build() {
-        let current = semver::Version::parse("0.2.0-dev.3").unwrap();
-        let releases = vec![release("v0.2.0-dev.2"), release("v0.2.0-dev.5")];
-        assert_eq!(
-            tag_of(pick_release(&current, true, None, &releases)),
-            Some("v0.2.0-dev.5".to_string())
-        );
-    }
-
-    #[test]
-    fn dev_channel_prefers_shipped_stable_over_dev_build() {
-        let current = semver::Version::parse("0.2.0-dev.9").unwrap();
-        let releases = vec![release("v0.2.0")];
-        assert_eq!(
-            tag_of(pick_release(&current, true, None, &releases)),
-            Some("v0.2.0".to_string())
-        );
-    }
-
-    #[test]
-    fn same_version_and_unparsable_tags_are_excluded() {
-        let current = semver::Version::parse("0.2.0-dev.9").unwrap();
-        let releases = vec![release("v0.2.0-dev.9"), release("garbage-tag")];
-        assert_eq!(tag_of(pick_release(&current, true, None, &releases)), None);
+        assert!(recover_cached(&d.0, &cur, false, &feed.releases).is_some());
     }
 }

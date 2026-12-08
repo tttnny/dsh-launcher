@@ -1,625 +1,580 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue'
+import {
+  computed as c,
+  h,
+  onMounted,
+  onUnmounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Message, Modal } from '@arco-design/web-vue'
+import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
-import type { ConnectionTest, HostWithStatus, RemoteTool } from '@/api/types'
-import { useAction } from '@/composables/useAction'
-import { useLauncherStore } from '@/stores/launcher'
-import PageHeader from '@/components/PageHeader.vue'
-import StatusBadge from '@/components/StatusBadge.vue'
-import EmptyState from '@/components/EmptyState.vue'
+import {
+  LOCAL_HOST_ID,
+  type ConnectionTest,
+  type RemoteTool,
+  type RuntimeStatus,
+  type SkippedCandidate,
+} from '@/api/types'
+import { confirm, useAction, useCopy } from '@/composables'
+import { hostBadge, useLauncherStore } from '@/stores/launcher'
+import { I, B, S, R, H, St, E, N } from '@/components/ui'
 import MachineFormDialog from '@/components/MachineFormDialog.vue'
-import EnvironmentPanel from '@/components/EnvironmentPanel.vue'
-import DlIcon from '@/components/DlIcon.vue'
 
-const route = useRoute()
-const router = useRouter()
-const store = useLauncherStore()
-
-const hostId = computed(() => String(route.params.id ?? ''))
-const host = computed<HostWithStatus | null>(() => store.hostById(hostId.value))
-const localDataDir = ref('')
+type ToolId = 'node' | 'pnpm'
+const TOOL_LBL: Record<ToolId, string> = { node: 'Node.js', pnpm: 'pnpm' }
+const [route, router, store] = [useRoute(), useRouter(), useLauncherStore()]
+const { copy } = useCopy()
+const hostId = c(() => String(route.params.id ?? ''))
+const host = c(() => store.hostById(hostId.value))
+const hostAvail = c(() => !!host.value && !store.hostUnavailable(host.value.id))
+const localDir = ref('')
+const dlgOpen = ref(false)
+const tst = reactive({
+  busy: false,
+  res: null as ConnectionTest | null,
+  err: '',
+})
 watch(
   () => host.value?.builtin,
-  async (builtin) => {
-    if (builtin)
-      localDataDir.value = await api.getLauncherDirectory().catch(() => '')
-  },
+  async (b) =>
+    b && (localDir.value = await api.getLauncherDirectory().catch(() => '')),
   { immediate: true },
 )
-const loading = ref(!store.loaded)
-
-watch(
-  () => store.loaded,
-  (value) => {
-    if (value) loading.value = false
-  },
-  { immediate: true },
-)
-
-const formVisible = ref(false)
-const testing = ref(false)
-const testResult = ref<ConnectionTest | null>(null)
-const testError = ref('')
-
-watch(hostId, () => {
-  testResult.value = null
-  testError.value = ''
-})
-
-function badgeState(value: HostWithStatus): string {
-  if (value.auto_connect === false) return 'idle'
-  if (value.builtin) return 'ok'
-  const state = value.status?.state
-  if (state === 'reachable') return 'ok'
-  if (state === 'unreachable') return 'unreachable'
-  if (state === 'connecting') return 'starting'
-  return 'idle'
-}
-
-function badgeLabel(value: HostWithStatus): string {
-  if (value.auto_connect === false) return '已停用'
-  if (value.builtin) return '正常'
-  const state = value.status?.state
-  if (state === 'reachable') return '可达'
-  if (state === 'unreachable') return '主机不可达'
-  if (state === 'connecting') return '连接中'
-  return '未测试'
-}
-
-const headDesc = computed(() => {
-  if (!host.value) return ''
-  return host.value.builtin ? '本地机器' : '远程主机'
-})
-
-const extraEnvEntries = computed(() =>
-  Object.entries(host.value?.extra_env ?? {}),
-)
-
-function systemLine(test: ConnectionTest): string {
-  const system = test.system
-  return system
-    ? system.os + ' ' + system.release + '（' + system.arch + '）'
-    : '—'
-}
-
-function toolLine(tool: RemoteTool | null): string {
-  if (!tool) return '没有这个命令'
-  return tool.version ? tool.version + ' · ' + tool.path : tool.path
-}
-
-function dataDirLine(test: ConnectionTest): string {
-  if (test.data_dir_problem) return test.data_dir_problem
-  const dir = test.data_dir ?? '—'
-  return test.data_dir_exists ? dir : dir + '（还不存在，第一次写入时会创建）'
-}
-
-const testFacts = computed(() => {
-  const test = testResult.value
-  if (!test?.ok || !test.system) return []
+watch(hostId, () => ((tst.res = null), (tst.err = '')))
+const envPairs = c(() => Object.entries(host.value?.extra_env ?? {}))
+const toolStr = (t: RemoteTool | null) =>
+  !t ? '没有这个命令' : t.version ? `${t.version} · ${t.path}` : t.path
+const facts = c(() => {
+  const t = tst.res
+  if (!t?.ok || !t.system) return []
+  const dir =
+    t.data_dir_problem ||
+    `${t.data_dir ?? '—'}${t.data_dir_exists ? '' : '（还不存在，第一次写入时会创建）'}`
   return [
-    { label: '系统', value: systemLine(test) },
-    { label: '家目录', value: test.home ?? '—' },
-    { label: '数据目录', value: dataDirLine(test) },
-    { label: 'Node', value: toolLine(test.node) },
-    { label: 'pnpm', value: toolLine(test.pnpm) },
+    ['系统', `${t.system.os} ${t.system.release}（${t.system.arch}）`],
+    ['家目录', t.home ?? '—'],
+    ['数据目录', dir],
+    ['Node', toolStr(t.node)],
+    ['pnpm', toolStr(t.pnpm)],
   ]
 })
-
-async function refreshHosts(verifiedHostId?: string) {
+const connRows = c(() => {
+  const v = host.value
+  return v
+    ? [
+        [
+          '位置',
+          v.builtin ? '这台 Mac' : v.ssh_target,
+          v.builtin ? '' : 'mono',
+          v.ssh_target,
+        ],
+        [
+          '数据目录',
+          v.builtin
+            ? localDir.value || '启动器数据目录'
+            : v.data_dir || '默认目录',
+          'mono',
+          '',
+        ],
+        ['registry', v.registry || '跟随启动器默认', 'mono', ''],
+      ]
+    : []
+})
+const showDown = c(
+  () =>
+    !!host.value &&
+    !host.value.builtin &&
+    host.value.auto_connect !== false &&
+    host.value.status?.state === 'unreachable',
+)
+async function refreshHosts(verifiedId?: string) {
   try {
-    await store.refreshHosts(verifiedHostId)
-    const value = host.value
+    await store.refreshHosts(verifiedId)
+    const v = host.value
     if (
-      value &&
-      value.auto_connect !== false &&
-      !store.resourceReadsByHost[value.id] &&
-      ((!store.versionsByHost[value.id] && !store.versionErrors[value.id]) ||
-        (!store.homesByHost[value.id] && !store.homeErrors[value.id]))
-    ) {
-      void store.loadHostResources(value.id)
-    }
+      v &&
+      v.auto_connect !== false &&
+      !store.resourceReadsByHost[v.id] &&
+      ((!store.versionsByHost[v.id] && !store.versionErrors[v.id]) ||
+        (!store.homesByHost[v.id] && !store.homeErrors[v.id]))
+    )
+      void store.loadHostResources(v.id)
   } catch (e) {
     Message.error(String(e))
   }
 }
-
-onMounted(() => {
-  if (store.loaded) void refreshHosts()
-})
-
-async function testConnection() {
+async function testConn() {
   if (!host.value || host.value.builtin) return
   const id = host.value.id
-  testing.value = true
-  testError.value = ''
+  Object.assign(tst, { busy: true, err: '' })
   try {
-    testResult.value = await api.testHostConnection(id)
-    await refreshHosts(testResult.value.ok ? id : undefined)
+    tst.res = await api.testHostConnection(id)
+    await refreshHosts(tst.res.ok ? id : undefined)
   } catch (e) {
-    testError.value = String(e)
+    tst.err = String(e)
   } finally {
-    testing.value = false
+    tst.busy = false
   }
 }
-
-const autoConnectAction = useAction(async (id: string, enabled: boolean) => {
-  await api.setHostAutoConnect(id, enabled)
-  testResult.value = null
-  testError.value = ''
-  await store.refreshHosts()
-})
-
-const instanceCount = computed(() => {
-  if (!host.value) return 0
-  return store.instancesOfHost(host.value.id).length
-})
-
-const versionCount = computed(() => {
-  if (!host.value) return '—'
-  if (store.versionErrors[host.value.id]) return '—'
-  const list = store.versionsByHost[host.value.id]
-  return list ? String(list.length) : '—'
-})
-
-const homeCount = computed(() => {
-  if (!host.value) return '—'
-  if (store.homeErrors[host.value.id]) return '—'
-  const list = store.homesByHost[host.value.id]
-  return list ? String(list.length) : '—'
-})
-
-const runningNames = computed(() => {
-  if (!host.value) return []
-  return store
-    .instancesOfHost(host.value.id)
-    .filter((inst) => {
-      const state = store.statusOf(inst.id).state
-      return (
-        state === 'running' || state === 'starting' || state === 'unreachable'
-      )
-    })
-    .map((inst) => inst.name)
-})
-
-function goInstances() {
-  if (!host.value) return
-  void store.selectHost(host.value.id)
-  store.setAllHosts(false)
-  void router.push({ name: 'instances' })
-}
-
-function goInstall() {
-  if (!host.value) return
-  void store.selectHost(host.value.id)
-  void router.push({ name: 'install' })
-}
-
-function goData() {
-  if (!host.value) return
-  void store.selectHost(host.value.id)
-  void router.push({ name: 'data' })
-}
-
-function editHost() {
-  formVisible.value = true
-}
-
-const removeHostAction = useAction(
-  async (id: string) => {
-    await api.deleteHost(id)
-    return true
-  },
+const autoAct = useAction(
+  async (id: string, on: boolean) => (
+    await api.setHostAutoConnect(id, on),
+    Object.assign(tst, { res: null, err: '' }),
+    await store.refreshHosts()
+  ),
+)
+const rmAct = useAction(
+  async (id: string) => (await api.deleteHost(id), true),
   { success: () => '主机记录已删除' },
 )
-
+const goMachines = () => void router.push({ name: 'machines' })
+const count = (m: Record<string, unknown[]>, e: Record<string, string>) =>
+  !host.value || e[host.value.id] || !m[host.value.id]
+    ? '—'
+    : String(m[host.value.id].length)
+const resources = c(
+  () =>
+    [
+      [
+        'instances',
+        host.value ? store.instancesOfHost(host.value.id).length : 0,
+        '实例',
+      ],
+      ['install', count(store.versionsByHost, store.versionErrors), '版本'],
+      ['data', count(store.homesByHost, store.homeErrors), '数据目录'],
+    ] as const,
+)
+const liveNames = c(() =>
+  host.value
+    ? store
+        .instancesOfHost(host.value.id)
+        .filter((i) =>
+          ['running', 'starting', 'unreachable'].includes(
+            store.statusOf(i.id).state,
+          ),
+        )
+        .map((i) => i.name)
+    : [],
+)
+function goRes(name: 'instances' | 'install' | 'data') {
+  if (!host.value) return
+  void store.selectHost(host.value.id)
+  if (name === 'instances') store.setAllHosts(false)
+  void router.push({ name })
+}
 function askDelete() {
-  const value = host.value
-  if (!value) return
+  const v = host.value
+  if (!v) return
   const lines = [
     '只删除启动器里的这条记录：机器上的版本、数据目录和正在运行的进程都不受影响。',
+    ...(liveNames.value.length
+      ? [
+          `仍在那台机器上运行：${liveNames.value.join('、')}。启动器里将看不到它们，要停只能在服务器上停。`,
+        ]
+      : []),
+    '启动器里归属这台机器的版本与数据目录记录会一起消失。',
   ]
-  if (runningNames.value.length) {
-    lines.push(
-      '仍在那台机器上运行：' +
-        runningNames.value.join('、') +
-        '。启动器里将看不到它们，要停只能在服务器上停。',
-    )
-  }
-  lines.push('启动器里归属这台机器的版本与数据目录记录会一起消失。')
-
-  Modal.confirm({
-    title: '删除主机「' + value.display_name + '」？',
-    content: () =>
+  confirm(
+    `删除主机「${v.display_name}」？`,
+    () =>
       h(
         'div',
         null,
-        lines.map((line) => h('p', { style: 'margin:0 0 8px' }, line)),
+        lines.map((l) => h('p', { style: 'margin:0 0 8px' }, l)),
       ),
-    okText: '删除',
-    cancelText: '取消',
-    okButtonProps: { status: 'danger' },
-    onOk: async () => {
-      const ok = await removeHostAction.run(value.id)
-      if (ok !== true) return
-      void router.push({ name: 'machines' })
-    },
-  })
+    '删除',
+    async () => (await rmAct.run(v.id)) === true && goMachines(),
+    true,
+  )
 }
+const env = reactive({
+  rt: null as RuntimeStatus | null,
+  err: '',
+  checking: false,
+  picking: null as ToolId | null,
+  copied: '',
+  manual: { node: '', pnpm: '' } as Record<ToolId, string>,
+})
+let envSeq = 0
+const envPending = c(() => !env.rt && !env.err)
+const envRows = c(() =>
+  (['node', 'pnpm'] as ToolId[]).map((id) => {
+    const t = env.rt?.[id]
+    return {
+      id,
+      name: TOOL_LBL[id],
+      ok: !!t?.installed,
+      ver: t?.version ?? null,
+      path: t?.path ?? null,
+      src: t?.source ?? null,
+      man: t?.manual_path ?? null,
+      broken: !!t?.manual_path && t?.source !== 'manual',
+    }
+  }),
+)
+const envAllOk = c(() => envRows.value.every((r) => r.ok))
+const envBadge = c(() =>
+  env.err
+    ? ['无法检测', 'tw']
+    : !env.rt
+      ? ['检测中…', '']
+      : envAllOk.value
+        ? ['环境已就绪', 'tr']
+        : ['环境未就绪', 'td'],
+)
+const envMissing = c(() =>
+  envPending.value ? [] : envRows.value.filter((r) => !r.ok),
+)
+const envManual = c(() =>
+  envPending.value
+    ? []
+    : envRows.value.filter((r) => !r.ok || r.src !== 'system' || !!r.man),
+)
+const cmdOf = (id: ToolId) =>
+  env.rt?.requirements[
+    id === 'node' ? 'node_install_command' : 'pnpm_install_command'
+  ] ?? ''
+const skipText = (x: SkippedCandidate) =>
+  ({
+    'invalid-path-directory': `${x.path} 的所在目录无法加入 PATH，已跳过`,
+    'nvm-alias-unresolved': `无法解析 nvm 默认别名：${x.path}`,
+    'below-minimum': `${x.path} 的 ${x.version ?? ''} 低于 ${x.major ?? ''}，已跳过`,
+    unparsable: `${x.path} 的版本号「${x.version ?? ''}」读不出来，已跳过`,
+  })[x.reason] ?? `${x.path} 用不了，已跳过`
+async function loadEnv(force = false) {
+  const tok = ++envSeq
+  await api.getRuntimeStatus(force, hostId.value).then(
+    (ans) =>
+      tok === envSeq &&
+      (Object.assign(env, { err: '', rt: ans }),
+      ans.host_id === LOCAL_HOST_ID && (store.runtime = ans)),
+    (e) => tok === envSeq && Object.assign(env, { err: String(e), rt: null }),
+  )
+}
+watch(
+  [hostId, hostAvail],
+  ([, ok]) => {
+    envSeq++
+    Object.assign(env, { rt: null, err: '' })
+    if (ok) void loadEnv()
+  },
+  { immediate: true },
+)
+async function recheckEnv() {
+  env.checking = true
+  await loadEnv(true).finally(() => (env.checking = false))
+  if (envAllOk.value) Message.success('环境已就绪')
+}
+async function copyCmd(id: ToolId) {
+  const txt = cmdOf(id)
+  if (!txt || !(await copy(txt, '安装命令已复制'))) return
+  env.copied = id
+  setTimeout(() => env.copied === id && (env.copied = ''), 2000)
+}
+async function setOverride(id: ToolId, path: string | null) {
+  try {
+    const ans = await api.setToolchainOverride(id, path, hostId.value)
+    env.rt = ans
+    if (ans.host_id === LOCAL_HOST_ID) store.runtime = ans
+    env.manual[id] = ''
+    Message.success((path ? '已指定 ' : '已取消指定 ') + TOOL_LBL[id])
+  } catch (e) {
+    Message.error(String(e))
+  }
+}
+const applyManual = (id: ToolId) =>
+  env.manual[id].trim() && void setOverride(id, env.manual[id].trim())
+async function pickFile(id: ToolId) {
+  if (!api.isTauri)
+    return Message.info('浏览器预览不支持系统文件选择，请在桌面版里指定')
+  env.picking = id
+  try {
+    const p = await (
+      await import('@tauri-apps/plugin-dialog')
+    ).open({ multiple: false })
+    if (typeof p === 'string') await setOverride(id, p)
+  } catch (e) {
+    Message.error(String(e))
+  } finally {
+    env.picking = null
+  }
+}
+const onFocus = () => !env.checking && hostAvail.value && void loadEnv()
+onMounted(() => {
+  if (store.loaded) void refreshHosts()
+  window.addEventListener('focus', onFocus)
+})
+onUnmounted(() => window.removeEventListener('focus', onFocus))
 </script>
 
 <template>
-  <div v-if="!store.loaded" class="page">
-    <PageHeader title="机器" back-to="/machines" back-label="返回机器" />
-    <div class="surface surface--pad reading">
-      <span class="spinner" />
-      正在读取机器信息…
-    </div>
-  </div>
-
-  <div v-else-if="!host" class="page">
-    <PageHeader title="机器" back-to="/machines" back-label="返回机器" />
-    <div class="surface">
-      <EmptyState
-        icon="machine"
-        title="找不到这台机器"
-        description="它可能已经被删除了。"
-      >
-        <button
-          class="btn btn--primary"
-          @click="router.push({ name: 'machines' })"
-        >
-          返回机器列表
-        </button>
-      </EmptyState>
-    </div>
-  </div>
-
-  <div v-else class="page">
-    <PageHeader
-      :title="host.display_name"
-      :description="headDesc"
+  <div class="page">
+    <H
+      :title="host?.display_name ?? '机器'"
       back-to="/machines"
       back-label="返回机器"
     >
-      <template #actions>
-        <StatusBadge :state="badgeState(host)" :label="badgeLabel(host)" />
-        <button
+      <template v-if="host" #actions>
+        <St :state="hostBadge(host)[0]" :label="hostBadge(host)[1]" />
+        <B
           v-if="!host.builtin"
-          class="btn btn--quiet"
-          :disabled="!!autoConnectAction.busy['*']"
-          @click="autoConnectAction.run(host.id, host.auto_connect === false)"
+          v="q"
+          :off="autoAct.on"
+          @click="autoAct.run(host.id, host.auto_connect === false)"
+          >{{ host.auto_connect === false ? '启用机器' : '停用机器' }}</B
         >
-          {{ host.auto_connect === false ? '启用机器' : '停用机器' }}
-        </button>
-        <button
+        <B
           v-if="!host.builtin && host.auto_connect !== false"
-          class="btn btn--quiet"
-          :disabled="testing"
-          @click="testConnection"
+          v="q"
+          ic="refresh"
+          :off="tst.busy"
+          @click="testConn"
+          >{{ tst.busy ? '测试中…' : '测试连接' }}</B
         >
-          <DlIcon name="refresh" :size="13" />
-          {{ testing ? '测试中…' : '测试连接' }}
-        </button>
-        <button class="btn btn--quiet" @click="editHost">编辑</button>
-        <button v-if="!host.builtin" class="btn btn--danger" @click="askDelete">
-          <DlIcon name="trash" :size="13" />
-          删除
-        </button>
+        <B v="q" @click="dlgOpen = true">编辑</B>
+        <B v-if="!host.builtin" v="d" ic="trash" @click="askDelete">删除</B>
       </template>
-    </PageHeader>
-
-    <section class="section">
-      <div class="section-head">
-        <span class="section-title">连接</span>
-        <span v-if="host.builtin" class="section-hint"
-          >本机就在这台 Mac 上，不需要测试连接。</span
-        >
-      </div>
-
-      <div class="surface">
-        <div class="field-row">
-          <div class="field-row-info">
-            <span class="field-label">位置</span>
-          </div>
-          <span v-if="host.builtin" class="conn-value">这台 Mac</span>
-          <span v-else class="conn-value mono" :title="host.ssh_target">{{
-            host.ssh_target
-          }}</span>
+    </H>
+    <div v-if="!store.loaded" class="surface pad reading">
+      <span class="spinner" />正在读取机器信息…
+    </div>
+    <div v-else-if="!host" class="surface">
+      <E
+        ic="machine"
+        t="找不到这台机器"
+        d="它可能已经被删除了。"
+        b="返回机器列表"
+        @act="goMachines"
+      />
+    </div>
+    <template v-else>
+      <S t="连接" raw>
+        <div class="surface">
+          <R v-for="[l, val, cls, tip] in connRows" :key="l" :l="l"
+            ><span class="conn-value" :class="cls" :title="tip || undefined">{{
+              val
+            }}</span></R
+          >
+          <R l="额外环境变量">
+            <div v-if="envPairs.length" class="env-col">
+              <span
+                v-for="[k, v] in envPairs"
+                :key="k"
+                class="test-value sm mono"
+                >{{ k }}={{ v }}</span
+              >
+            </div>
+            <span v-else class="conn-value muted">无</span>
+          </R>
         </div>
-        <div class="field-row">
-          <div class="field-row-info">
-            <span class="field-label">数据目录</span>
-            <span class="field-hint"
-              >启动器在这台机器上放版本、日志与运行记录的地方。</span
+        <N
+          v-if="tst.err"
+          k="danger"
+          class="mt-12"
+          t="测试连接失败"
+          :m="tst.err"
+        />
+        <div v-else-if="tst.res" class="surface pad mt-12">
+          <div class="inline">
+            <St
+              :state="tst.res.ok ? 'ok' : 'unreachable'"
+              :label="tst.res.ok ? '可达' : '不可达'"
+            />
+            <span v-if="tst.res.message" class="sm muted">{{
+              tst.res.message
+            }}</span>
+          </div>
+          <div v-if="tst.res.ok" class="test-facts">
+            <div v-for="[l, val] in facts" :key="l" class="test-fact">
+              <span class="test-label">{{ l }}</span
+              ><span class="test-value mono">{{ val }}</span>
+            </div>
+          </div>
+        </div>
+        <N
+          v-else-if="showDown"
+          k="warn"
+          class="mt-12"
+          t="这台机器现在连不上"
+          :m="host.status?.message ?? ''"
+          b="重试"
+          :off="tst.busy"
+          @act="testConn"
+        />
+      </S>
+      <section v-if="hostAvail" class="section">
+        <div class="section-head">
+          <span class="section-title">运行环境</span>
+          <span class="tag" :class="envBadge[1]">{{ envBadge[0] }}</span>
+          <span class="section-actions"
+            ><B
+              v="q"
+              s
+              ic="refresh"
+              :sz="12"
+              :off="env.checking"
+              @click="recheckEnv"
+              >重新检测</B
+            ></span
+          >
+        </div>
+        <N
+          v-if="env.err"
+          k="warn"
+          class="ai-c env-error"
+          t="无法检测"
+          :m="env.err"
+          b="重试"
+          :off="env.checking"
+          @act="recheckEnv"
+        />
+        <template v-else>
+          <div class="surface">
+            <div v-for="t in envRows" :key="t.id" class="list-row">
+              <span
+                class="tool-state"
+                :class="envPending ? 'is-pending' : t.ok ? 'is-on' : 'is-off'"
+                ><I :name="envPending ? 'refresh' : t.ok ? 'check' : 'alert'"
+              /></span>
+              <div class="row-main">
+                <div class="row-title">
+                  <span>{{ t.name }}</span>
+                  <span v-if="t.ok && t.ver" class="tag mono">{{ t.ver }}</span>
+                  <span v-else-if="!envPending" class="tag td">未安装</span>
+                </div>
+                <div v-if="t.ok && t.path" class="field-hint">
+                  <div class="env-path ellipsis mono" :title="t.path">
+                    {{ t.path }}
+                  </div>
+                </div>
+                <div v-if="t.broken" class="error-text">
+                  指定的路径已不可用，已改回自动检测
+                </div>
+              </div>
+              <B
+                v-if="t.man"
+                v="g"
+                s
+                :off="env.picking === t.id"
+                @click="setOverride(t.id, null)"
+                >取消指定</B
+              >
+            </div>
+          </div>
+          <p
+            v-if="env.rt?.node.installed && env.rt?.node_below_recommended"
+            class="inline sm mt-12"
+            style="color: var(--dl-warn)"
+          >
+            <I name="alert" />建议升级到 Node.js
+            {{ env.rt.requirements.recommended_node_major }} 或更高
+          </p>
+          <div
+            v-for="t in envMissing"
+            :key="'g-' + t.id"
+            class="surface pad mt-12"
+          >
+            <div class="field-label" style="margin-bottom: 10px">
+              安装 {{ t.name }}
+            </div>
+            <div class="cmd-row">
+              <code class="cmd mono">{{ cmdOf(t.id) }}</code>
+              <B v="q" s ic="copy" :sz="12" @click="copyCmd(t.id)">{{
+                env.copied === t.id ? '已复制' : '复制'
+              }}</B>
+            </div>
+          </div>
+          <div
+            v-for="t in envManual"
+            :key="'m-' + t.id"
+            class="surface pad mt-12"
+          >
+            <div class="field-label" style="margin-bottom: 10px">
+              指定 {{ t.name }} 的可执行文件
+            </div>
+            <div class="manual-actions">
+              <template v-if="!host.builtin">
+                <input
+                  v-model="env.manual[t.id]"
+                  class="input mono"
+                  placeholder="/usr/local/bin/node"
+                  @keyup.enter="applyManual(t.id)"
+                />
+                <B
+                  v="q"
+                  s
+                  :off="!env.manual[t.id].trim()"
+                  @click="applyManual(t.id)"
+                  >使用这个路径</B
+                >
+              </template>
+              <B
+                v-else
+                v="q"
+                s
+                ic="folder"
+                :sz="12"
+                :off="env.picking === t.id"
+                @click="pickFile(t.id)"
+                >选择可执行文件</B
+              >
+              <B
+                v-if="t.man"
+                v="g"
+                s
+                :off="env.picking === t.id"
+                @click="setOverride(t.id, null)"
+                >取消指定</B
+              >
+            </div>
+          </div>
+          <div
+            v-if="!envPending && env.rt?.skipped_candidates.length"
+            class="surface pad mt-12"
+          >
+            <div class="field-label" style="margin-bottom: 8px">
+              被跳过的候选
+            </div>
+            <div
+              v-for="x in env.rt.skipped_candidates"
+              :key="x.tool + x.path"
+              class="skipped-row"
             >
+              <span class="tag">{{ x.tool }}</span
+              ><span class="muted sm">{{ skipText(x) }}</span>
+            </div>
           </div>
-          <span class="conn-value mono">{{
-            host.builtin
-              ? localDataDir || '启动器数据目录'
-              : host.data_dir || '默认目录'
-          }}</span>
-        </div>
-        <div class="field-row">
-          <div class="field-row-info">
-            <span class="field-label">registry</span>
-          </div>
-          <span class="conn-value mono">{{
-            host.registry || '跟随启动器默认'
-          }}</span>
-        </div>
-        <div class="field-row">
-          <div class="field-row-info">
-            <span class="field-label">额外环境变量</span>
-            <span class="field-hint">在这台机器上装版本与跑实例时都注入。</span>
-          </div>
-          <div v-if="extraEnvEntries.length" class="conn-env">
-            <span
-              v-for="[key, value] in extraEnvEntries"
-              :key="key"
-              class="conn-env-item mono"
-              >{{ key }}={{ value }}</span
-            >
-          </div>
-          <span v-else class="conn-value muted">无</span>
-        </div>
-      </div>
-
-      <div v-if="testError" class="notice notice--danger conn-result">
-        <div class="notice-body">
-          <div class="notice-title">测试连接失败</div>
-          <div>{{ testError }}</div>
-        </div>
-      </div>
-
-      <div v-else-if="testResult" class="surface surface--pad conn-result">
-        <div class="test-head">
-          <StatusBadge
-            :state="testResult.ok ? 'ok' : 'unreachable'"
-            :label="testResult.ok ? '可达' : '不可达'"
-          />
-          <span v-if="testResult.message" class="test-message">{{
-            testResult.message
-          }}</span>
-        </div>
-        <div v-if="testResult.ok" class="test-facts">
-          <div v-for="fact in testFacts" :key="fact.label" class="test-fact">
-            <span class="test-label">{{ fact.label }}</span>
-            <span class="test-value mono">{{ fact.value }}</span>
-          </div>
-        </div>
-      </div>
-
-      <div
-        v-else-if="
-          !host.builtin &&
-          host.auto_connect !== false &&
-          host.status?.state === 'unreachable'
-        "
-        class="notice notice--warn conn-result"
-      >
-        <div class="notice-body">
-          <div class="notice-title">这台机器现在连不上</div>
-          <div>{{ host.status.message }}</div>
-        </div>
+        </template>
+      </section>
+      <S t="资源" cls="resource-grid">
         <button
-          class="btn btn--quiet btn--sm"
-          :disabled="testing"
-          @click="testConnection"
-        >
-          重试
-        </button>
-      </div>
-    </section>
-
-    <EnvironmentPanel
-      v-if="!store.hostUnavailable(host.id)"
-      :host-id="hostId"
-    />
-
-    <section class="section">
-      <div class="section-head">
-        <span class="section-title">资源</span>
-        <span class="section-hint">点击进入对应的页面查看。</span>
-      </div>
-      <div class="surface resource-grid">
-        <button
+          v-for="[name, num, l] in resources"
+          :key="name"
           class="resource-card"
           :disabled="host.auto_connect === false"
-          @click="goInstances"
+          @click="goRes(name)"
         >
-          <span class="resource-num tnum">{{ instanceCount }}</span>
-          <span class="resource-label">实例</span>
+          <span class="resource-num tnum">{{ num }}</span
+          ><span class="field-label">{{ l }}</span>
         </button>
-        <button
-          class="resource-card"
-          :disabled="host.auto_connect === false"
-          @click="goInstall"
-        >
-          <span class="resource-num tnum">{{ versionCount }}</span>
-          <span class="resource-label">版本</span>
-        </button>
-        <button
-          class="resource-card"
-          :disabled="host.auto_connect === false"
-          @click="goData"
-        >
-          <span class="resource-num tnum">{{ homeCount }}</span>
-          <span class="resource-label">数据目录</span>
-        </button>
-      </div>
-    </section>
-
-    <section v-if="!host.builtin" class="section">
-      <div class="section-head">
-        <span class="section-title">删除</span>
-      </div>
-      <div class="surface surface--pad danger-zone">
-        <div class="danger-main">
+      </S>
+      <S v-if="!host.builtin" t="删除" cls="danger-zone">
+        <div class="row-main">
           <span class="field-label">删除这台机器</span>
-          <span class="field-hint"
-            >只删除启动器里的这条记录。机器上的版本、数据目录和正在运行的进程都不受影响。</span
-          >
-          <span v-if="runningNames.length" class="danger-run"
-            >仍在那台机器上运行：{{ runningNames.join('、') }}</span
+          <span v-if="liveNames.length" class="error-text"
+            >仍在那台机器上运行：{{ liveNames.join('、') }}</span
           >
         </div>
-        <button class="btn btn--danger-solid" @click="askDelete">
-          <DlIcon name="trash" :size="13" />
-          删除机器
-        </button>
-      </div>
-    </section>
-
-    <MachineFormDialog
-      v-model:visible="formVisible"
-      :host="host"
-      @saved="refreshHosts"
-    />
+        <B v="ds" ic="trash" @click="askDelete">删除机器</B>
+      </S>
+      <MachineFormDialog
+        v-model:visible="dlgOpen"
+        :host="host"
+        @saved="refreshHosts"
+      />
+    </template>
   </div>
 </template>
-
-<style lang="scss" scoped>
-.reading {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  color: var(--dl-ink-3);
-}
-
-.conn-value {
-  min-width: 0;
-  max-width: 62ch;
-  overflow-wrap: anywhere;
-  color: var(--dl-ink-2);
-  font-size: var(--dl-text-md);
-}
-
-.conn-env {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  text-align: right;
-}
-
-.conn-env-item {
-  color: var(--dl-ink-2);
-  font-size: var(--dl-text-sm);
-  overflow-wrap: anywhere;
-}
-
-.conn-result {
-  margin-top: 12px;
-}
-
-.test-head {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.test-message {
-  color: var(--dl-ink-2);
-  font-size: var(--dl-text-sm);
-  line-height: 1.6;
-}
-
-.test-facts {
-  display: grid;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.test-fact {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  min-width: 0;
-}
-
-.test-label {
-  width: 62px;
-  flex-shrink: 0;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-}
-
-.test-value {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  color: var(--dl-ink-2);
-  font-size: var(--dl-text-sm);
-}
-
-.resource-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.resource-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-  padding: 16px 18px;
-  border: none;
-  background: transparent;
-  color: var(--dl-ink);
-  font-family: inherit;
-  text-align: left;
-  cursor: pointer;
-
-  & + & {
-    border-left: 1px solid var(--dl-line);
-  }
-
-  &:hover {
-    background: var(--dl-surface-2);
-  }
-}
-
-.resource-num {
-  font-family: var(--dl-font-display);
-  font-size: var(--dl-text-2xl);
-  font-weight: 600;
-  line-height: 1.1;
-}
-
-.resource-label {
-  color: var(--dl-ink-2);
-  font-size: var(--dl-text-md);
-  font-weight: 550;
-}
-
-.resource-go {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-top: 4px;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-}
-
-.danger-zone {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  border-color: rgba(174, 59, 52, 0.28);
-}
-
-.danger-main {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.danger-run {
-  color: var(--dl-danger);
-  font-size: var(--dl-text-sm);
-  line-height: 1.5;
-}
-</style>

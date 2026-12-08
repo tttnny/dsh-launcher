@@ -1,394 +1,313 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  computed as c,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  watch,
+} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import { useLauncherStore } from '@/stores/launcher'
 import { api } from '@/api'
-import {
-  LOCAL_HOST_ID,
-  type DshInstance,
-  type InstanceStatus,
-  type ThemeMode,
-} from '@/api/types'
+import type { InstanceStatus, ThemeMode } from '@/api/types'
 import {
   handleAppKeydown,
   resolveMenuRoute,
   type ShortcutRoute,
 } from '@/shortcuts'
-import AppRail from '@/components/AppRail.vue'
-import DlIcon from '@/components/DlIcon.vue'
-import { preferredProfile, useProfiles } from '@/composables/useProfiles'
-import { useLauncherUpdate } from '@/composables/useLauncherUpdate'
-import launcherIcon from '../src-tauri/icons/128x128@2x.png'
+import { I } from '@/components/ui'
+import { preferredProfile, useLauncherUpdate, useProfiles } from '@/composables'
+import icon from '../src-tauri/icons/128x128@2x.png'
 
-const route = useRoute()
-const router = useRouter()
-const store = useLauncherStore()
+const [route, router, store] = [useRoute(), useRouter(), useLauncherStore()]
+const { loadForHome, profilesError, refreshLoadedProfiles } = useProfiles()
+const u = useLauncherUpdate()
+const contentEl = ref<HTMLElement | null>(null)
+const media = window.matchMedia('(prefers-color-scheme: dark)')
+const appWin =
+  '__TAURI_INTERNALS__' in window
+    ? import('@tauri-apps/api/window').then((m) => m.getCurrentWindow())
+    : null
+const PATHS: Record<ShortcutRoute, string> = {
+  instances: '/',
+  install: '/install',
+  data: '/data',
+  machines: '/machines',
+  settings: '/settings',
+}
+const NAV = [
+  ['instances', '实例', 'instances'],
+  ['install', '安装', 'download'],
+  ['data', '数据', 'database'],
+  ['machines', '机器', 'host'],
+] as const
+const live = c(
+  () =>
+    store.enabledInstances.filter(
+      (i) => store.statusOf(i.id).state === 'running',
+    ).length,
+)
+const navAct = c(() => {
+  const n = String(route.name ?? '')
+  return n === 'machine-detail'
+    ? 'machines'
+    : n === 'instance-detail' || !n
+      ? 'instances'
+      : n
+})
+const goPath = (p: string) =>
+  route.path !== p && void router.push(p).catch(() => {})
+const goRoute = (n: ShortcutRoute) => void router.push(PATHS[n]).catch(() => {})
 watch(
   () => route.name,
-  (name) => {
-    store.resourcePage =
-      name === 'install' ? 'versions' : name === 'data' ? 'homes' : null
-  },
+  (n) =>
+    (store.resourcePage =
+      n === 'install' ? 'versions' : n === 'data' ? 'homes' : null),
   { immediate: true },
 )
-const { loadForHome, profilesError, refreshLoadedProfiles } = useProfiles()
-const isTauri = api.isTauri
-const contentEl = ref<HTMLElement | null>(null)
-const {
-  updateInfo,
-  checkUpdate,
-  startUpdate,
-  downloadPercent,
-  readyToRestart,
-  restarting,
-  updateLabel,
-} = useLauncherUpdate()
-
 watch(
   () => route.fullPath,
-  async () => {
-    await nextTick()
-    contentEl.value?.scrollTo({ top: 0 })
-  },
+  async () => (await nextTick(), contentEl.value?.scrollTo({ top: 0 })),
 )
-
-const themeMedia = window.matchMedia('(prefers-color-scheme: dark)')
-
 function applyTheme(mode: ThemeMode) {
-  const dark = mode === 'dark' || (mode === 'system' && themeMedia.matches)
-  if (dark) document.body.setAttribute('arco-theme', 'dark')
-  else document.body.removeAttribute('arco-theme')
-  void applyNativeTheme(mode)
+  const dark = mode === 'dark' || (mode === 'system' && media.matches)
+  dark
+    ? document.body.setAttribute('arco-theme', 'dark')
+    : document.body.removeAttribute('arco-theme')
+  void appWin
+    ?.then((w) => w.setTheme(mode === 'system' ? null : mode))
+    .catch(() => {})
 }
-
-async function applyNativeTheme(mode: ThemeMode) {
-  if (!appWindow) return
+const onMedia = () => store.settings.theme === 'system' && applyTheme('system')
+watch(
+  () => store.settings.theme,
+  (v) => v && applyTheme(v),
+)
+const onKey = (e: KeyboardEvent) =>
+  handleAppKeydown(e, {
+    go: goRoute,
+    refresh: () =>
+      void Promise.allSettled([
+        store.refreshInstances(),
+        store.loadHostResources(store.currentHostId),
+        store.checkRuntime(),
+        refreshLoadedProfiles(),
+      ]),
+    back: () => route.name !== 'instances' && router.back(),
+  }) && e.preventDefault()
+let unlisten: (() => void) | undefined
+let [disposed, pending, draining] = [false, false, false]
+const instName = (id: string) => store.instanceById(id)?.name ?? id
+async function drain() {
+  draining = true
   try {
-    const win = await appWindow
-    await win.setTheme(mode === 'system' ? null : mode)
-  } catch {}
-}
-
-function onSystemThemeChange() {
-  if (store.settings.theme === 'system') applyTheme('system')
-}
-
-onMounted(async () => {
-  await store.init()
-  if (windowActionsDisposed) return
-  if (store.initErrors.length) {
-    Message.error(`启动时有数据读取失败：${store.initErrors.join('；')}`)
-  }
-  applyTheme(store.settings.theme || 'system')
-  themeMedia.addEventListener('change', onSystemThemeChange)
-  void checkUpdate(false)
-
-  window.addEventListener('keydown', onAppKeydown)
-  await setupWindowActions()
-})
-
-function goShortcut(name: ShortcutRoute) {
-  const target: Record<ShortcutRoute, string> = {
-    instances: '/',
-    install: '/install',
-    data: '/data',
-    machines: '/machines',
-    settings: '/settings',
-  }
-  void router.push(target[name]).catch(() => undefined)
-}
-
-async function refreshAll() {
-  await Promise.allSettled([
-    store.refreshInstances(),
-    store.loadHostResources(store.currentHostId),
-    store.checkRuntime(),
-    refreshLoadedProfiles(),
-  ])
-}
-
-function onAppKeydown(e: KeyboardEvent) {
-  if (
-    handleAppKeydown(e, {
-      go: goShortcut,
-      refresh: () => void refreshAll(),
-      back: backShortcut,
-    })
-  ) {
-    e.preventDefault()
-  }
-}
-
-function backShortcut() {
-  if (route.name === 'instances') return
-  router.back()
-}
-
-let unlistenWindowActions: (() => void) | undefined
-let windowActionsDisposed = false
-let windowActionsPending = false
-let drainingWindowActions = false
-
-async function setupWindowActions() {
-  if (!isTauri) return
-  try {
-    const unlisten = await api.subscribeWindowActions(requestWindowActions)
-    if (windowActionsDisposed) {
-      unlisten()
-      return
+    while (pending && !disposed) {
+      pending = false
+      const q = await api.peekWindowAction()
+      if (!q || disposed) continue
+      pending = true
+      const a = q.action
+      if (a.kind === 'navigate') {
+        const t = resolveMenuRoute(a.value)
+        if (t) goRoute(t)
+      } else if (a.kind === 'open_help')
+        void api
+          .openExternal('https://github.com/tttnny/dsh-launcher')
+          .catch((e) => Message.error(String(e)))
+      else if (a.kind === 'check_update') void u.check()
+      else if (a.kind === 'deep_link') {
+        try {
+          const url = new URL(a.value)
+          if (url.protocol === 'dsh-launcher:' && url.host === 'launch')
+            void launchDeepLink(url)
+        } catch {}
+      } else if (a.kind === 'health') {
+        const { instance_id, profile, findings } = a.value
+        const msg = `实例「${instName(instance_id)}」的 Profile「${profile}」依赖自检：${findings.map((f) => f.message).join('；')}`
+        findings.some((f) => f.level === 'error')
+          ? Message.error(msg)
+          : Message.warning(msg)
+      } else if (a.kind === 'local_instance_port')
+        Message.warning(
+          `实例「${instName(a.value.instance_id)}」：${a.value.message}`,
+        )
+      await api.acknowledgeWindowAction(q.id)
     }
-    unlistenWindowActions = unlisten
-    requestWindowActions()
-  } catch (error) {
-    Message.error(`无法接收菜单操作和启动请求：${error}`)
-  }
-}
-
-function requestWindowActions() {
-  windowActionsPending = true
-  if (!drainingWindowActions) void drainWindowActions()
-}
-
-async function drainWindowActions() {
-  drainingWindowActions = true
-  try {
-    while (windowActionsPending && !windowActionsDisposed) {
-      windowActionsPending = false
-      const queued = await api.peekWindowAction()
-      if (!queued || windowActionsDisposed) continue
-      windowActionsPending = true
-      const { action, id } = queued
-      switch (action.kind) {
-        case 'navigate': {
-          const target = resolveMenuRoute(action.value)
-          if (target) goShortcut(target)
-          break
-        }
-        case 'open_help':
-          void onMenuOpenHelp()
-          break
-        case 'check_update':
-          void checkUpdate()
-          break
-        case 'deep_link':
-          handleDeepLink(action.value)
-          break
-        case 'health': {
-          const { instance_id, profile, findings } = action.value
-          const name = store.instanceById(instance_id)?.name ?? instance_id
-          const message = `实例「${name}」的 Profile「${profile}」依赖自检：${findings.map((finding) => finding.message).join('；')}`
-          if (findings.some((finding) => finding.level === 'error')) {
-            Message.error(message)
-          } else {
-            Message.warning(message)
-          }
-          break
-        }
-        case 'local_instance_port': {
-          const { instance_id, message } = action.value
-          const name = store.instanceById(instance_id)?.name ?? instance_id
-          Message.warning(`实例「${name}」：${message}`)
-          break
-        }
-      }
-      await api.acknowledgeWindowAction(id)
-    }
-  } catch (error) {
-    Message.error(`读取菜单操作和启动请求失败：${error}`)
-  } finally {
-    drainingWindowActions = false
-  }
-}
-
-async function onMenuOpenHelp() {
-  try {
-    await api.openExternal('https://github.com/tttnny/dsh-launcher')
   } catch (e) {
-    Message.error(String(e))
+    Message.error(`读取菜单操作和启动请求失败：${e}`)
+  } finally {
+    draining = false
   }
 }
-
-function handleDeepLink(raw: string) {
+const requestActions = () => ((pending = true), !draining && void drain())
+async function launchDeepLink(url: URL) {
+  const refName = url.searchParams.get('instance')
+  if (!refName) return
+  const inst =
+    store.instanceById(refName) ??
+    store.instancesOfHost(store.currentHostId).find((i) => i.name === refName)
+  if (!inst) return Message.error(`这台机器上没有名为「${refName}」的实例`)
   try {
-    const u = new URL(raw)
-    if (u.protocol !== 'dsh-launcher:') return
-    if (u.host === 'launch') void launchFromDeepLink(u)
-  } catch {}
-}
-
-function launchTarget(ref: string): DshInstance | undefined {
-  const byId = store.instanceById(ref)
-  if (byId) return byId
-  return store.instancesOfHost(store.currentHostId).find((i) => i.name === ref)
-}
-
-async function launchFromDeepLink(u: URL) {
-  const ref = u.searchParams.get('instance')
-  if (!ref) return
-  const inst = launchTarget(ref)
-  if (!inst) {
-    Message.error(`这台机器上没有名为「${ref}」的实例`)
-    return
-  }
-  try {
-    const previous = store.statusById[inst.id]
-    if (previous?.state !== 'running' && previous?.state !== 'starting') {
-      const requested = u.searchParams.get('profile')
-      let profile = requested || undefined
-      if (!profile) {
-        const profiles = await loadForHome(inst.home_id, true)
-        if (!profiles)
+    const prev = store.statusById[inst.id]
+    if (prev?.state !== 'running' && prev?.state !== 'starting') {
+      let prof = url.searchParams.get('profile') || undefined
+      if (!prof) {
+        const list = await loadForHome(inst.home_id, true)
+        if (!list)
           throw new Error(profilesError[inst.home_id] ?? '读取 Profile 失败')
-        const current = store.instanceById(inst.id)
-        if (!current || current.home_id !== inst.home_id)
+        const cur = store.instanceById(inst.id)
+        if (!cur || cur.home_id !== inst.home_id)
           throw new Error('实例的数据目录已更改，请重新打开启动链接')
-        profile = preferredProfile(current, profiles, { bootstrapWeb: true })
-        if (!profile)
+        prof = preferredProfile(cur, list, { bootstrapWeb: true })
+        if (!prof)
           throw new Error(
             '请在启动链接中指定 Profile，或先为实例设置默认 Profile',
           )
       }
-      await api.startInstance(inst.id, profile)
+      await api.startInstance(inst.id, prof)
     }
-    await openBrowserWhenReady(inst.id, previous)
+    await waitReady(inst.id, prev)
   } catch (e) {
     Message.error(String(e))
   }
 }
-
-async function openBrowserWhenReady(id: string, previous?: InstanceStatus) {
-  const deadline = Date.now() + 120_000
-  while (Date.now() < deadline) {
-    const status = store.statusById[id]
-    if (status?.state === 'running' && (status.url || status.remote_url)) {
-      await api.openInstanceWindow(id)
-      return
+async function waitReady(id: string, prev?: InstanceStatus) {
+  const end = Date.now() + 120_000
+  while (Date.now() < end) {
+    const s = store.statusById[id]
+    if (s?.state === 'running' && (s.url || s.remote_url))
+      return api.openInstanceWindow(id)
+    if (s && s !== prev) {
+      if (s.state === 'exited')
+        throw new Error(
+          `实例在可以打开之前已退出${s.exit_code == null ? '' : `（退出码 ${s.exit_code}）`}`,
+        )
+      if (s.state === 'stopped') throw new Error('实例在可以打开之前已停止')
+      if (s.state === 'unreachable') throw new Error('实例所在的主机无法连接')
     }
-    if (status && status !== previous) {
-      if (status.state === 'exited') {
-        const code =
-          status.exit_code == null ? '' : `（退出码 ${status.exit_code}）`
-        throw new Error(`实例在可以打开之前已退出${code}`)
-      }
-      if (status.state === 'stopped')
-        throw new Error('实例在可以打开之前已停止')
-      if (status.state === 'unreachable')
-        throw new Error('实例所在的主机无法连接')
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    await new Promise((r) => setTimeout(r, 500))
   }
   throw new Error('等待实例可以打开超时，请查看实例状态和日志')
 }
-
-onUnmounted(() => {
-  themeMedia.removeEventListener('change', onSystemThemeChange)
-  window.removeEventListener('keydown', onAppKeydown)
-  windowActionsDisposed = true
-  unlistenWindowActions?.()
-  store.dispose()
-})
-
-watch(
-  () => store.settings.theme,
-  (v) => {
-    if (v) applyTheme(v)
-  },
-)
-
-const appWindow = (() => {
-  return (window as unknown as { __TAURI_INTERNALS__?: unknown })
-    .__TAURI_INTERNALS__
-    ? loadWindowApi()
-    : null
-})()
-
-async function loadWindowApi() {
-  const { getCurrentWindow } = await import('@tauri-apps/api/window')
-  return getCurrentWindow()
+let drag: { x: number; y: number; go: boolean } | null = null
+const canDrag = (e: MouseEvent) =>
+  api.isTauri &&
+  e.button === 0 &&
+  !(e.target as HTMLElement | null)?.closest('button, a, input, [data-no-drag]')
+const onMove = (e: MouseEvent) =>
+  drag &&
+  !drag.go &&
+  (e.screenX - drag.x) ** 2 + (e.screenY - drag.y) ** 2 > 25 &&
+  ((drag.go = true), void appWin?.then((w) => w.startDragging()))
+function onDown(e: MouseEvent) {
+  if (!canDrag(e)) return
+  drag = { x: e.screenX, y: e.screenY, go: false }
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener(
+    'mouseup',
+    () => ((drag = null), window.removeEventListener('mousemove', onMove)),
+    { once: true },
+  )
 }
-
-let dragArmed: { x: number; y: number; started: boolean } | null = null
-
-function onTitlebarMouseDown(e: MouseEvent) {
-  if (!isTauri || e.button !== 0) return
-  const el = e.target as HTMLElement | null
-  if (el?.closest('button, a, input, [data-no-drag]')) return
-  dragArmed = { x: e.screenX, y: e.screenY, started: false }
-  window.addEventListener('mousemove', onDragThresholdMove)
-  window.addEventListener('mouseup', onDragFinish, { once: true })
-}
-
-function onDragThresholdMove(e: MouseEvent) {
-  if (!dragArmed || dragArmed.started) return
-  const dx = e.screenX - dragArmed.x
-  const dy = e.screenY - dragArmed.y
-  if (dx * dx + dy * dy > 25) {
-    dragArmed.started = true
-    void Promise.resolve(appWindow).then((w) => w?.startDragging())
-  }
-}
-
-function onDragFinish() {
-  dragArmed = null
-  window.removeEventListener('mousemove', onDragThresholdMove)
-}
-
-async function onTitlebarDoubleClick(e: MouseEvent) {
-  if (!isTauri || e.button !== 0) return
-  const el = e.target as HTMLElement | null
-  if (el?.closest('button, a, input, [data-no-drag]')) return
+async function onDbl(e: MouseEvent) {
+  if (!canDrag(e) || !appWin) return
   try {
-    const w = await appWindow
-    if (!w) return
-    if (await w.isMaximized()) await w.unmaximize()
-    else await w.maximize()
+    const w = await appWin
+    ;(await w.isMaximized()) ? await w.unmaximize() : await w.maximize()
   } catch {}
 }
+onMounted(async () => {
+  await store.init()
+  if (disposed) return
+  if (store.initErrors.length)
+    Message.error(`启动时有数据读取失败：${store.initErrors.join('；')}`)
+  applyTheme(store.settings.theme || 'system')
+  media.addEventListener('change', onMedia)
+  void u.check(false)
+  window.addEventListener('keydown', onKey)
+  if (!api.isTauri) return
+  await api.subscribeWindowActions(requestActions).then(
+    (un) => (disposed ? un() : ((unlisten = un), requestActions())),
+    (e) => Message.error(`无法接收菜单操作和启动请求：${e}`),
+  )
+})
+onUnmounted(() => {
+  media.removeEventListener('change', onMedia)
+  window.removeEventListener('keydown', onKey)
+  disposed = true
+  unlisten?.()
+  store.dispose()
+})
 </script>
 
 <template>
   <div v-if="!store.loaded" class="app-boot">
-    <img class="app-boot-mark" :src="launcherIcon" alt="" />
+    <img class="app-boot-mark" :src="icon" alt="" />
     <span class="app-boot-title">DSH Launcher</span>
-    <span class="app-boot-hint">正在读取启动器数据…</span>
+    <span class="muted sm">正在读取启动器数据…</span>
   </div>
-
   <div v-else class="app-shell">
-    <AppRail />
-    <main class="app-main">
-      <div
-        class="app-titlebar"
-        @mousedown="onTitlebarMouseDown"
-        @dblclick="onTitlebarDoubleClick"
+    <aside class="rail">
+      <div class="rail-drag" data-tauri-drag-region />
+      <div class="rail-brand">
+        <img class="rail-mark" :src="icon" alt="" /><span class="rail-name"
+          >DSH Launcher</span
+        >
+      </div>
+      <nav class="rail-nav" aria-label="主导航">
+        <button
+          v-for="[k, l, ic] in NAV"
+          :key="k"
+          class="rail-item"
+          :class="navAct === k && 'is-active'"
+          @click="goPath(PATHS[k])"
+        >
+          <I :name="ic" :size="16" /><span class="rail-label">{{ l }}</span>
+          <span v-if="k === 'instances' && live" class="rail-count">{{
+            live
+          }}</span>
+        </button>
+      </nav>
+      <div class="spacer" />
+      <button
+        class="rail-item rail-settings"
+        :class="navAct === 'settings' && 'is-active'"
+        @click="goPath('/settings')"
       >
-        <div v-if="updateInfo?.latest" class="titlebar-action" data-no-drag>
+        <I name="settings" :size="16" /><span class="rail-label">设置</span>
+      </button>
+    </aside>
+    <main class="app-main">
+      <div class="app-titlebar" @mousedown="onDown" @dblclick="onDbl">
+        <div v-if="u.info?.latest" class="titlebar-action" data-no-drag>
           <button
             type="button"
-            class="btn btn--sm titlebar-update"
-            :class="{ 'is-ready': readyToRestart && !restarting }"
-            :title="'v' + updateInfo.latest"
-            :disabled="downloadPercent !== null || restarting"
-            @click="startUpdate"
+            class="btn bs titlebar-update"
+            :class="u.ready && !u.restarting && 'is-ready'"
+            :title="'v' + u.info.latest"
+            :disabled="u.pct !== null || u.restarting"
+            @click="u.start"
           >
-            <span v-if="restarting" class="spinner" />
-            <DlIcon
-              v-else-if="downloadPercent === null"
+            <span v-if="u.restarting" class="spinner" />
+            <I
+              v-else-if="u.pct === null"
               :name="
-                readyToRestart
+                u.ready
                   ? 'restart'
-                  : updateInfo.has_installer
+                  : u.info.has_installer
                     ? 'download'
                     : 'external'
               "
               :size="14"
             />
-            {{ restarting ? '正在重启…' : updateLabel }}
+            {{ u.restarting ? '正在重启…' : u.label }}
           </button>
           <progress
-            v-if="downloadPercent !== null"
+            v-if="u.pct !== null"
             class="titlebar-progress"
-            :value="downloadPercent"
+            :value="u.pct"
             max="100"
             aria-label="启动器更新下载进度"
           />
@@ -400,108 +319,3 @@ async function onTitlebarDoubleClick(e: MouseEvent) {
     </main>
   </div>
 </template>
-
-<style lang="scss" scoped>
-.app-boot {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  height: 100%;
-  background: var(--dl-bg);
-  color: var(--dl-ink);
-}
-
-.app-boot-mark {
-  width: 48px;
-  height: 48px;
-  margin-bottom: 8px;
-  border-radius: 12px;
-}
-
-.app-boot-title {
-  font-family: var(--dl-font-display);
-  font-size: 20px;
-  font-weight: 600;
-}
-
-.app-boot-hint {
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-}
-
-.app-shell {
-  display: flex;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: var(--dl-bg);
-}
-
-.app-main {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-}
-
-.app-titlebar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  height: 52px;
-  flex-shrink: 0;
-  padding-inline: 24px;
-  user-select: none;
-}
-
-.titlebar-action {
-  position: relative;
-}
-
-.titlebar-update {
-  width: 108px;
-  height: 30px;
-  border-color: var(--dl-accent-line);
-  border-radius: 8px;
-  color: var(--dl-accent-ink);
-  background: var(--dl-accent-soft);
-  font-variant-numeric: tabular-nums;
-
-  &:hover:not(:disabled),
-  &.is-ready {
-    border-color: var(--dl-accent);
-    background: var(--dl-accent);
-    color: #fff;
-  }
-
-  &.is-ready:hover {
-    filter: brightness(0.94);
-  }
-
-  &:disabled {
-    border-color: var(--dl-line);
-    background: var(--dl-surface-2);
-    color: var(--dl-ink-2);
-    opacity: 1;
-  }
-}
-
-.titlebar-progress {
-  position: absolute;
-  inset: auto 8px 3px;
-  width: calc(100% - 16px);
-  height: 2px;
-  accent-color: var(--dl-accent);
-  pointer-events: none;
-}
-
-.app-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-</style>

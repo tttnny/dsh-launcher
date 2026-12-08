@@ -1,91 +1,74 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { Message, Modal } from '@arco-design/web-vue'
+import { computed as c, onMounted, reactive, ref, useId, watch } from 'vue'
+import { Message } from '@arco-design/web-vue'
 import { api } from '@/api'
-import { useAction } from '@/composables/useAction'
-import { useCopy } from '@/composables/useCopy'
-import { useProfiles } from '@/composables/useProfiles'
+import { confirm, useAction, useCopy, useProfiles } from '@/composables'
 import { useLauncherStore } from '@/stores/launcher'
 import type { DshHome } from '@/api/types'
-import PageHeader from '@/components/PageHeader.vue'
-import EmptyState from '@/components/EmptyState.vue'
-import DlIcon from '@/components/DlIcon.vue'
-import HomeFormDialog from '@/components/HomeFormDialog.vue'
+import { B, C, M, H, E, N, type MenuItem } from '@/components/ui'
 
 const store = useLauncherStore()
 const { copy } = useCopy()
-const {
-  profilesError,
-  loadForHome,
-  invalidateHome,
-  profilesByHome,
-  loadingByHome,
-} = useProfiles()
-
-const hostLabel = computed(() => {
-  const host = store.currentHost
-  return host?.builtin ? '本机' : (host?.display_name ?? store.currentHostId)
-})
-const remote = computed(() => store.currentHost?.builtin === false)
-const connectionError = computed(() =>
-  store.hostUnavailable(store.currentHostId),
+const pr = useProfiles()
+const fid = useId()
+const hid = c(() => store.currentHostId)
+const hostItems = c(() =>
+  store.enabledHosts.map((h) => [h.id, h.display_name] as const),
 )
-const homeError = computed(
-  () =>
-    store.homeError ||
-    (!store.homesByHost[store.currentHostId] ? connectionError.value : ''),
+const remote = c(() => store.currentHost?.builtin === false)
+const connErr = c(() => store.hostUnavailable(hid.value))
+const homeErr = c(
+  () => store.homeError || (!store.homesByHost[hid.value] ? connErr.value : ''),
 )
-
-const homes = computed(() => store.homes)
-const homesLoading = computed(
+const homesLoading = c(
   () =>
     !store.loaded ||
-    (!homeError.value && store.homesByHost[store.currentHostId] === undefined),
+    (!homeErr.value && store.homesByHost[hid.value] === undefined),
 )
-
-const selectedHomeId = ref<string | undefined>(undefined)
-const selectedHome = computed(
-  () => homes.value.find((h) => h.id === selectedHomeId.value) ?? null,
+const selId = ref<string>()
+const selHome = c(() => store.homes.find((h) => h.id === selId.value) ?? null)
+const homeInsts = c(() =>
+  selHome.value ? store.instancesOfHome(selHome.value.id) : [],
 )
-const homeInstances = computed(() =>
-  selectedHome.value ? store.instancesOfHome(selectedHome.value.id) : [],
-)
-
-function usedBy(homeId: string): number {
-  return store.instancesOfHome(homeId).length
-}
-
+const usedBy = (id: string) => store.instancesOfHome(id).length
+const dlg = reactive({ open: false, name: '', path: '' })
+const hValid = c(() => !!dlg.name.trim() && !!dlg.path.trim())
 watch(
-  [() => store.currentHostId, homes],
-  () => {
-    const list = homes.value
-    if (
-      !selectedHomeId.value ||
-      !list.some((h) => h.id === selectedHomeId.value)
-    ) {
-      selectedHomeId.value = list[0]?.id
-    }
-  },
+  () => dlg.open,
+  (v) => v && ((dlg.name = ''), (dlg.path = '')),
+)
+const addHome = useAction(
+  (h: string, n: string, p: string) => api.createHome(n, p, h),
+  { success: () => '数据目录已创建' },
+)
+async function pickDir() {
+  if (!api.isTauri)
+    return Message.info('浏览器预览不支持系统目录选择，请手动输入路径')
+  await import('@tauri-apps/plugin-dialog')
+    .then((m) => m.open({ directory: true, multiple: false }))
+    .then(
+      (d) => typeof d === 'string' && (dlg.path = d),
+      (e) => Message.error(String(e)),
+    )
+}
+async function onCreateHome() {
+  const h = hValid.value
+    ? await addHome.run(hid.value, dlg.name.trim(), dlg.path.trim())
+    : undefined
+  if (!h) return
+  await store.refreshHomes(hid.value)
+  selId.value = h.id
+  dlg.open = false
+}
+watch(
+  [hid, () => store.homes],
+  () =>
+    (!selId.value || !store.homes.some((h) => h.id === selId.value)) &&
+    (selId.value = store.homes[0]?.id),
   { immediate: true },
 )
-
-const homeDialogVisible = ref(false)
-
-function openCreateHome() {
-  homeDialogVisible.value = true
-}
-
-function onHomeCreated(id: string) {
-  selectedHomeId.value = id
-}
-
-function onSelectHost(id: string) {
-  if (id === store.currentHostId) return
-  void store.selectHost(id, 'homes')
-}
-
 onMounted(() => {
-  const id = store.currentHostId
+  const id = hid.value
   if (
     !store.homesByHost[id] &&
     !store.homeErrors[id] &&
@@ -93,727 +76,324 @@ onMounted(() => {
   )
     void store.loadHostResources(id, false, 'homes')
 })
-
-const dirAction = useAction((id: string) => api.openHomeDirectory(id), {
+const dirAct = useAction((id: string) => api.openHomeDirectory(id), {
   key: (id) => id,
-  success: (path) => '已打开目录：' + path,
+  success: (p) => `已打开目录：${p}`,
 })
-
-const removeAction = useAction(
-  async (id: string, name: string) => {
-    await api.removeHome(id, store.currentHostId)
-    invalidateHome(id)
-    await store.refreshHomes(store.currentHostId)
-    return name
-  },
+const rmHome = useAction(
+  async (id: string, name: string) => (
+    await api.removeHome(id, hid.value),
+    pr.invalidateHome(id),
+    await store.refreshHomes(hid.value),
+    name
+  ),
+  { key: (id) => id, success: (n) => `已移除数据目录「${n}」` },
+)
+const homeMenu = (h: DshHome): MenuItem[] => [
+  remote.value
+    ? { icon: 'copy', label: '复制路径', run: () => copy(h.path, '已复制路径') }
+    : { icon: 'folder', label: '打开目录', run: () => dirAct.run(h.id) },
   {
-    key: (id) => id,
-    success: (name) => '已移除数据目录「' + name + '」',
+    icon: 'trash',
+    label: '移除',
+    disabled: usedBy(h.id) > 0,
+    run: () =>
+      confirm(
+        `移除数据目录「${h.name}」？`,
+        `只删除启动器里的这条记录，磁盘上「${h.path}」里的文件和会话都不会动。`,
+        '移除',
+        () => rmHome.run(h.id, h.name),
+        true,
+      ),
+  },
+]
+const profiles = c(() => pr.profilesByHome[selId.value ?? ''] ?? [])
+const profBusy = c(
+  () => !connErr.value && !!pr.loadingByHome[selId.value ?? ''],
+)
+const profErr = c(
+  () => connErr.value || pr.profilesError[selId.value ?? ''] || '',
+)
+const ed = ref<{
+  mode: 'add' | 'rename' | 'copy'
+  target?: string
+  value: string
+} | null>(null)
+const loadProfs = (fresh = false) =>
+  selId.value ? pr.loadForHome(selId.value, fresh) : Promise.resolve(undefined)
+const retryProfs = () =>
+  selId.value && (pr.invalidateHome(selId.value), void loadProfs())
+watch(selId, () => (ed.value = null))
+watch([selId, connErr], ([, e]) => !e && void loadProfs(true), {
+  immediate: true,
+})
+type ProfMode = 'add' | 'rename' | 'copy' | 'del'
+const profAct = useAction(
+  async (m: ProfMode, h: string, a: string, b = '') =>
+    m === 'add'
+      ? ([await api.createProfile(h, a), `Profile「${a}」已创建`] as const)
+      : m === 'rename'
+        ? ([await api.renameProfile(h, a, b), 'Profile 已重命名'] as const)
+        : m === 'copy'
+          ? ([await api.copyProfile(h, a, b), `已复制为「${b}」`] as const)
+          : (await api.deleteProfile(h, a),
+            [a, `Profile「${a}」已删除`] as const),
+  {
+    key: (m: ProfMode, _: string, a: string, _b?: string) =>
+      m === 'add' ? '*' : a,
+    success: ([, m]) => m,
   },
 )
-
-function confirmRemoveHome(home: DshHome) {
-  Modal.confirm({
-    title: '移除数据目录「' + home.name + '」？',
-    content:
-      '只删除启动器里的这条记录，磁盘上「' +
-      home.path +
-      '」里的文件和会话都不会动。',
-    okText: '移除',
-    cancelText: '取消',
-    okButtonProps: { status: 'danger' },
-    onOk: () => removeAction.run(home.id, home.name),
+const splitUsers = (n: string) => [
+  homeInsts.value.filter((i) => i.default_profile === n),
+  homeInsts.value.filter(
+    (i) => i.default_profile !== n && i.last_profile === n,
+  ),
+]
+const usersOf = (n: string) => splitUsers(n).flat()
+const runImpact = (n: string) => {
+  const live = homeInsts.value.filter((i) => {
+    const s = store.statusOf(i.id)
+    return (s.state === 'starting' || s.state === 'running') && s.profile === n
   })
+  return live.length
+    ? `实例「${live.map((i) => i.name).join('」「')}」正在使用这个 Profile。请先停止这些实例，再重命名或删除。`
+    : ''
 }
-
-const profiles = computed(
-  () => profilesByHome[selectedHomeId.value ?? ''] ?? [],
-)
-const profilesLoading = computed(
-  () => !connectionError.value && !!loadingByHome[selectedHomeId.value ?? ''],
-)
-const profilesErrorMsg = computed(
-  () =>
-    connectionError.value || profilesError[selectedHomeId.value ?? ''] || '',
-)
-const adding = ref(false)
-const newName = ref('')
-const renaming = ref<string | null>(null)
-const renameValue = ref('')
-const copying = ref<string | null>(null)
-const copyValue = ref('')
-
-function resetEditors() {
-  adding.value = false
-  newName.value = ''
-  renaming.value = null
-  renameValue.value = ''
-  copying.value = null
-  copyValue.value = ''
+const warnRun = (n: string) => {
+  const m = runImpact(n)
+  return m ? (Message.warning(m), true) : false
 }
-
-async function loadProfiles(fresh = false) {
-  const homeId = selectedHomeId.value
-  if (homeId) await loadForHome(homeId, fresh)
-}
-
-watch(selectedHomeId, resetEditors)
-
-watch(
-  [selectedHomeId, connectionError],
-  ([, error]) => {
-    if (!error) void loadProfiles(true)
-  },
-  { immediate: true },
-)
-
-function retryProfiles() {
-  const homeId = selectedHomeId.value
-  if (!homeId) return
-  invalidateHome(homeId)
-  void loadProfiles()
-}
-
-function startAdd() {
-  renaming.value = null
-  copying.value = null
-  adding.value = true
-  newName.value = ''
-}
-
-function cancelAdd() {
-  adding.value = false
-  newName.value = ''
-}
-
-const createAction = useAction(
-  (homeId: string, name: string) => api.createProfile(homeId, name),
-  { success: (name) => 'Profile「' + name + '」已创建' },
-)
-
-async function submitAdd() {
-  const homeId = selectedHomeId.value
-  const name = newName.value.trim()
-  if (!homeId || !name) return
-  const created = await createAction.run(homeId, name)
-  if (created === undefined) return
-  invalidateHome(homeId)
-  adding.value = false
-  newName.value = ''
-  await loadProfiles()
-}
-
-function startRename(name: string) {
-  if (warnIfRunning(name)) return
-  adding.value = false
-  copying.value = null
-  renaming.value = name
-  renameValue.value = name
-}
-
-function cancelRename() {
-  renaming.value = null
-}
-
-const renameAction = useAction(
-  (homeId: string, oldName: string, next: string) =>
-    api.renameProfile(homeId, oldName, next),
-  {
-    key: (_homeId, oldName) => oldName,
-    success: () => 'Profile 已重命名',
-  },
-)
-
-async function submitRename() {
-  const homeId = selectedHomeId.value
-  const oldName = renaming.value
-  const next = renameValue.value.trim()
-  if (!homeId || !oldName || !next || oldName === next) {
-    renaming.value = null
-    return
-  }
-  if (warnIfRunning(oldName)) return
-  const renamed = await renameAction.run(homeId, oldName, next)
-  if (renamed === undefined) return
-  invalidateHome(homeId)
-  await store.refreshInstances()
-  renaming.value = null
-  await loadProfiles()
-}
-
-function startCopy(name: string) {
-  adding.value = false
-  renaming.value = null
-  copying.value = name
-  copyValue.value = name + '-copy'
-}
-
-function cancelCopy() {
-  copying.value = null
-}
-
-const copyAction = useAction(
-  (homeId: string, source: string, name: string) =>
-    api.copyProfile(homeId, source, name),
-  { success: (name) => '已复制为「' + name + '」' },
-)
-
-async function submitCopy() {
-  const homeId = selectedHomeId.value
-  const source = copying.value
-  const name = copyValue.value.trim()
-  if (!homeId || !source || !name) {
-    copying.value = null
-    return
-  }
-  const copied = await copyAction.run(homeId, source, name)
-  if (copied === undefined) return
-  invalidateHome(homeId)
-  copying.value = null
-  await loadProfiles()
-}
-
-const deleteAction = useAction(
-  async (homeId: string, name: string) => {
-    await api.deleteProfile(homeId, name)
-    return name
-  },
-  {
-    key: (_homeId, name) => name,
-    success: (name) => 'Profile「' + name + '」已删除',
-  },
-)
-
-function defaultUsersOf(name: string) {
-  return homeInstances.value.filter((i) => i.default_profile === name)
-}
-
-function lastUsersOf(name: string) {
-  return homeInstances.value.filter(
-    (i) => i.default_profile !== name && i.last_profile === name,
-  )
-}
-
-function runningUsersOf(name: string) {
-  return homeInstances.value.filter((inst) => {
-    const status = store.statusOf(inst.id)
-    return (
-      (status.state === 'starting' || status.state === 'running') &&
-      status.profile === name
-    )
+const openEd = (mode: 'add' | 'rename' | 'copy', target?: string) =>
+  !(mode === 'rename' && target && warnRun(target)) &&
+  (ed.value = {
+    mode,
+    target,
+    value: mode === 'copy' ? `${target}-copy` : (target ?? ''),
   })
+async function submitEd() {
+  const [cur, h] = [ed.value, selId.value]
+  const val = cur?.value.trim() ?? ''
+  if (!cur || !h || !val || (cur.mode === 'rename' && cur.target === val))
+    return void (cur?.mode !== 'add' && (ed.value = null))
+  if (cur.mode === 'rename' && cur.target && warnRun(cur.target)) return
+  const res =
+    cur.mode === 'add'
+      ? await profAct.run('add', h, val)
+      : await profAct.run(cur.mode, h, cur.target!, val)
+  if (res === undefined) return
+  pr.invalidateHome(h)
+  if (cur.mode === 'rename') await store.refreshInstances()
+  ed.value = null
+  await loadProfs()
 }
-
-function runningImpact(name: string): string {
-  const users = runningUsersOf(name)
-  if (!users.length) return ''
-  return `实例「${users.map((inst) => inst.name).join('」「')}」正在使用这个 Profile。请先停止这些实例，再重命名或删除。`
-}
-
-function warnIfRunning(name: string): boolean {
-  const impact = runningImpact(name)
-  if (impact) Message.warning(impact)
-  return !!impact
-}
-
-function deleteImpact(name: string): string {
-  const defaults = defaultUsersOf(name).map((i) => i.name)
-  const lasts = lastUsersOf(name).map((i) => i.name)
-  const parts: string[] = []
-  if (defaults.length) {
-    parts.push('实例「' + defaults.join('」「') + '」默认使用它')
-  }
-  if (lasts.length) {
-    parts.push('实例「' + lasts.join('」「') + '」上次使用它')
-  }
-  return parts.length
-    ? '删除后，' + parts.join('，') + '，这些实例需要重新选择 Profile。'
+function onDelProf(name: string) {
+  const h = selId.value
+  if (!h || warnRun(name)) return
+  const [defs, lasts] = splitUsers(name).map((xs) => xs.map((i) => i.name))
+  const parts = [
+    defs.length && `实例「${defs.join('」「')}」默认使用它`,
+    lasts.length && `实例「${lasts.join('」「')}」上次使用它`,
+  ].filter(Boolean)
+  const impact = parts.length
+    ? `删除后，${parts.join('，')}，这些实例需要重新选择 Profile。`
     : '当前没有实例使用这个 Profile。'
-}
-
-function onDeleteProfile(name: string) {
-  if (warnIfRunning(name)) return
-  const homeId = selectedHomeId.value
-  if (!homeId) return
-  Modal.confirm({
-    title: '删除 Profile「' + name + '」？',
-    content:
-      '从数据目录「' +
-      (selectedHome.value?.name ?? '') +
-      '」删除这个 Profile。' +
-      deleteImpact(name) +
-      '会话数据仍保留在数据目录里，删除后不可恢复。',
-    okText: '删除',
-    cancelText: '取消',
-    okButtonProps: { status: 'danger' },
-    onOk: async () => {
-      if (warnIfRunning(name)) return
-      const deleted = await deleteAction.run(homeId, name)
-      if (deleted === undefined) return
-      invalidateHome(homeId)
+  confirm(
+    `删除 Profile「${name}」？`,
+    `从数据目录「${selHome.value?.name ?? ''}」删除这个 Profile。${impact}会话数据仍保留在数据目录里，删除后不可恢复。`,
+    '删除',
+    async () => {
+      if (warnRun(name) || (await profAct.run('del', h, name)) === undefined)
+        return
+      pr.invalidateHome(h)
       await store.refreshInstances()
-      await loadProfiles()
+      await loadProfs()
     },
-  })
-}
-
-function busyProfile(name: string): boolean {
-  return (
-    !!renameAction.busy[name] ||
-    !!copyAction.busy[name] ||
-    !!deleteAction.busy[name]
+    true,
   )
 }
+const profMenu = (p: string): MenuItem[] => {
+  const disabled = !!profAct.busy[p]
+  return [
+    {
+      icon: 'settings',
+      label: '重命名',
+      disabled,
+      run: () => openEd('rename', p),
+    },
+    { icon: 'copy', label: '复制', disabled, run: () => openEd('copy', p) },
+    { icon: 'trash', label: '删除', disabled, run: () => onDelProf(p) },
+  ]
+}
+const pickH = (id: string) =>
+  id !== hid.value && void store.selectHost(id, 'homes')
 </script>
 
 <template>
   <div class="page">
-    <PageHeader
-      title="数据与配置"
-      description="DSH_HOME 保存会话、凭据和配置；Profile 是其中一套插件组合。"
-    >
-      <template #actions>
-        <button class="btn btn--primary" @click="openCreateHome">
-          <DlIcon name="plus" :size="14" />
-          新建数据目录
-        </button>
-      </template>
-    </PageHeader>
-
-    <div class="machine-bar">
-      <button
-        v-for="h in store.enabledHosts"
-        :key="h.id"
-        class="chip"
-        :class="{ 'is-active': h.id === store.currentHostId }"
-        @click="onSelectHost(h.id)"
+    <H title="数据与配置">
+      <template #actions
+        ><B v="p" ic="plus" :sz="14" @click="dlg.open = true"
+          >新建数据目录</B
+        ></template
       >
-        {{ h.display_name }}
-      </button>
-    </div>
-
-    <div
-      v-if="connectionError && !homeError"
-      class="notice notice--warn host-note"
-    >
-      <div class="notice-body">
-        这台机器现在连不上。数据目录是启动器保存的记录，仍会显示；Profile
-        列表要等它恢复后才能读取。
-      </div>
-    </div>
-
-    <div v-if="homeError" class="notice notice--danger">
-      <div class="notice-body">
-        <div class="notice-title">读不到这台机器的数据目录</div>
-        <div>{{ homeError }}</div>
-        <div class="notice-retry">
-          <button
-            class="btn btn--quiet btn--sm"
-            @click="store.refreshHomes(store.currentHostId)"
-          >
-            重试
-          </button>
-        </div>
-      </div>
-    </div>
-
+    </H>
+    <C class="machine-bar" :items="hostItems" :cur="hid" @pick="pickH" />
+    <N
+      v-if="connErr && !homeErr"
+      k="warn"
+      class="mb-14"
+      m="这台机器现在连不上。数据目录是启动器保存的记录，仍会显示；Profile 列表要等它恢复后才能读取。"
+    />
+    <N
+      v-if="homeErr"
+      k="danger"
+      t="读不到这台机器的数据目录"
+      :m="homeErr"
+      b="重试"
+      bb
+      @act="store.refreshHomes(hid)"
+    />
     <div v-else-if="homesLoading" class="surface">
       <p class="loading-row">加载中…</p>
     </div>
-
-    <div v-else-if="store.homes.length === 0" class="surface">
-      <EmptyState
-        icon="data"
-        title="还没有数据目录"
-        description="DSH_HOME 保存会话、凭据和配置。新建一个，再在里面创建 Profile。"
-      >
-        <button class="btn btn--primary" @click="openCreateHome">
-          新建数据目录
-        </button>
-      </EmptyState>
+    <div v-else-if="!store.homes.length" class="surface">
+      <E
+        ic="data"
+        t="还没有数据目录"
+        d="DSH_HOME 保存会话、凭据和配置。新建一个，再在里面创建 Profile。"
+        b="新建数据目录"
+        @act="dlg.open = true"
+      />
     </div>
-
     <div v-else class="data-split">
       <aside class="dir-pane">
-        <div class="pane-head">
-          <span class="pane-title">数据目录</span>
-        </div>
-
+        <div class="pane-head"><span class="pane-title">数据目录</span></div>
         <div class="dir-list">
           <div
             v-for="h in store.homes"
             :key="h.id"
             class="dir-item"
-            :class="{ 'is-selected': h.id === selectedHomeId }"
+            :class="h.id === selId && 'is-selected'"
             role="button"
             tabindex="0"
-            @click="selectedHomeId = h.id"
-            @keydown.enter="selectedHomeId = h.id"
+            @click="selId = h.id"
+            @keydown.enter="selId = h.id"
           >
-            <div class="dir-main">
-              <div class="dir-name-row">
-                <span class="dir-name">{{ h.name }}</span>
-                <span v-if="usedBy(h.id) > 0" class="tag tag--muted"
-                  >使用中</span
-                >
+            <div class="row-main">
+              <div class="inline">
+                <span class="ellipsis dir-name">{{ h.name }}</span
+                ><span v-if="usedBy(h.id)" class="tag">使用中</span>
               </div>
-              <span class="dir-path mono" :title="h.path">{{ h.path }}</span>
+              <span class="ellipsis muted sm mono" :title="h.path">{{
+                h.path
+              }}</span>
             </div>
-            <a-dropdown trigger="click" position="br" :hide-on-select="true">
-              <button class="icon-btn" title="更多" @click.stop>
-                <DlIcon name="more" :size="15" />
-              </button>
-              <template #content>
-                <a-doption v-if="remote" @click="copy(h.path, '已复制路径')">
-                  <DlIcon name="copy" :size="13" />
-                  复制路径
-                </a-doption>
-                <a-doption v-else @click="dirAction.run(h.id)">
-                  <DlIcon name="folder" :size="13" />
-                  打开目录
-                </a-doption>
-                <a-doption
-                  :disabled="usedBy(h.id) > 0"
-                  @click="usedBy(h.id) === 0 && confirmRemoveHome(h)"
-                >
-                  <DlIcon name="trash" :size="13" />
-                  移除
-                </a-doption>
-              </template>
-            </a-dropdown>
+            <M :items="homeMenu(h)" />
           </div>
         </div>
       </aside>
-
       <section class="profile-pane">
         <div class="pane-head">
           <span class="pane-title">配置</span>
-          <span v-if="selectedHome" class="pane-sub">{{
-            selectedHome.name
+          <span v-if="selHome" class="ellipsis muted sm">{{
+            selHome.name
           }}</span>
           <span class="spacer" />
-          <button
-            v-if="!adding"
-            class="btn btn--quiet btn--sm"
-            @click="startAdd"
+          <B v-if="ed?.mode !== 'add'" v="q" s ic="plus" @click="openEd('add')"
+            >新建配置</B
           >
-            <DlIcon name="plus" :size="13" />
-            新建配置
-          </button>
         </div>
-
-        <div v-if="adding" class="list-row profile-edit">
+        <div v-if="ed?.mode === 'add'" class="list-row profile-edit">
           <input
-            v-model="newName"
+            v-model="ed.value"
             class="input"
             placeholder="输入配置名称"
-            @keydown.enter="submitAdd"
+            @keydown.enter="submitEd"
           />
           <div class="row-actions">
-            <button
-              class="btn btn--primary btn--sm"
-              :disabled="!newName.trim() || !!createAction.busy['*']"
-              @click="submitAdd"
+            <B v="p" s :off="!ed.value.trim() || profAct.on" @click="submitEd"
+              >创建</B
             >
-              创建
-            </button>
-            <button class="btn btn--quiet btn--sm" @click="cancelAdd">
-              取消
-            </button>
+            <B v="q" s @click="ed = null">取消</B>
           </div>
         </div>
-
-        <p v-if="profilesLoading" class="loading-row">加载中…</p>
-
-        <div v-else-if="profilesErrorMsg" class="loading-row error-text">
-          <span>{{ profilesErrorMsg }}</span>
-          <button class="btn btn--quiet btn--sm" @click="retryProfiles">
-            重试
-          </button>
+        <p v-if="profBusy" class="loading-row">加载中…</p>
+        <div v-else-if="profErr" class="loading-row error-text">
+          <span>{{ profErr }}</span
+          ><B v="q" s @click="retryProfs">重试</B>
         </div>
-
-        <EmptyState
-          v-else-if="profiles.length === 0 && !adding"
-          icon="data"
-          title="还没有配置"
-        >
-          <button class="btn btn--primary" @click="startAdd">新建配置</button>
-        </EmptyState>
-
+        <E
+          v-else-if="!profiles.length && ed?.mode !== 'add'"
+          ic="data"
+          t="还没有配置"
+          b="新建配置"
+          @act="openEd('add')"
+        />
         <template v-for="p in profiles" :key="p">
-          <div v-if="renaming === p" class="list-row profile-edit">
-            <input
-              v-model="renameValue"
-              class="input"
-              @keydown.enter="submitRename"
-            />
+          <div
+            v-if="ed && ed.mode !== 'add' && ed.target === p"
+            class="list-row profile-edit"
+          >
+            <input v-model="ed.value" class="input" @keydown.enter="submitEd" />
             <div class="row-actions">
-              <button
-                class="btn btn--primary btn--sm"
-                :disabled="!!renameAction.busy[p]"
-                @click="submitRename"
-              >
-                保存
-              </button>
-              <button class="btn btn--quiet btn--sm" @click="cancelRename">
-                取消
-              </button>
+              <B v="p" s :off="profAct.busy[p]" @click="submitEd">保存</B>
+              <B v="q" s @click="ed = null">取消</B>
             </div>
           </div>
-
-          <div v-else-if="copying === p" class="list-row profile-edit">
-            <input
-              v-model="copyValue"
-              class="input"
-              @keydown.enter="submitCopy"
-            />
-            <div class="row-actions">
-              <button
-                class="btn btn--primary btn--sm"
-                :disabled="!!copyAction.busy['*']"
-                @click="submitCopy"
-              >
-                保存
-              </button>
-              <button class="btn btn--quiet btn--sm" @click="cancelCopy">
-                取消
-              </button>
-            </div>
-          </div>
-
           <div v-else class="list-row profile-row">
             <div class="row-main">
               <div class="row-title">
                 <span class="mono profile-name">{{ p }}</span>
               </div>
-              <div
-                v-if="defaultUsersOf(p).length > 0 || lastUsersOf(p).length > 0"
-                class="row-meta"
-              >
-                <span
-                  v-for="inst in [...defaultUsersOf(p), ...lastUsersOf(p)]"
-                  :key="inst.id"
-                  class="tag tag--muted"
-                  >{{ inst.name }}</span
-                >
+              <div v-if="usersOf(p).length" class="row-meta">
+                <span v-for="i in usersOf(p)" :key="i.id" class="tag">{{
+                  i.name
+                }}</span>
               </div>
-              <span v-if="runningImpact(p)" class="row-meta">
-                {{ runningImpact(p) }}
-              </span>
+              <span v-if="runImpact(p)" class="row-meta">{{
+                runImpact(p)
+              }}</span>
             </div>
-            <a-dropdown trigger="click" position="br" :hide-on-select="true">
-              <button class="icon-btn" title="更多">
-                <DlIcon name="more" :size="15" />
-              </button>
-              <template #content>
-                <a-doption :disabled="busyProfile(p)" @click="startRename(p)">
-                  <DlIcon name="settings" :size="13" />
-                  重命名
-                </a-doption>
-                <a-doption :disabled="busyProfile(p)" @click="startCopy(p)">
-                  <DlIcon name="copy" :size="13" />
-                  复制
-                </a-doption>
-                <a-doption
-                  :disabled="busyProfile(p)"
-                  @click="onDeleteProfile(p)"
-                >
-                  <DlIcon name="trash" :size="13" />
-                  删除
-                </a-doption>
-              </template>
-            </a-dropdown>
+            <M :items="profMenu(p)" />
           </div>
         </template>
       </section>
     </div>
-
-    <HomeFormDialog
-      v-model:visible="homeDialogVisible"
-      :host-id="store.currentHostId"
-      :host-label="hostLabel"
-      :remote="remote"
-      @created="onHomeCreated"
-    />
+    <a-modal v-model:visible="dlg.open" width="480px" title="新建数据目录">
+      <div class="field">
+        <label :for="fid + '-n'" class="field-label">名称</label>
+        <input
+          :id="fid + '-n'"
+          v-model="dlg.name"
+          class="input"
+          placeholder="例如：默认数据目录"
+          @keydown.enter="onCreateHome"
+        />
+      </div>
+      <div class="field">
+        <label :for="fid + '-p'" class="field-label">目录路径</label>
+        <div class="inline">
+          <input
+            :id="fid + '-p'"
+            v-model="dlg.path"
+            class="input mono spacer"
+            :placeholder="
+              remote
+                ? '那台机器上的路径，例如 /home/me/.dsh'
+                : '例如：/Users/me/.dsh'
+            "
+            @keydown.enter="onCreateHome"
+          />
+          <B v-if="!remote" v="q" @click="pickDir">选择目录</B>
+        </div>
+      </div>
+      <template #footer>
+        <div class="dialog-footer">
+          <B v="q" @click="dlg.open = false">取消</B>
+          <B v="p" :off="!hValid || addHome.on" @click="onCreateHome">创建</B>
+        </div>
+      </template>
+    </a-modal>
   </div>
 </template>
-
-<style lang="scss" scoped>
-.machine-bar {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 2px;
-  margin-bottom: 16px;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--dl-surface-3);
-}
-
-.host-note {
-  margin-bottom: 16px;
-}
-
-.notice-retry {
-  margin-top: 8px;
-}
-
-.loading-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0;
-  padding: 22px 16px;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-md);
-}
-
-.data-split {
-  display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
-  min-height: 380px;
-  overflow: hidden;
-  border: 1px solid var(--dl-line);
-  border-radius: var(--dl-r-card);
-  background: var(--dl-surface);
-}
-
-.dir-pane {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  border-right: 1px solid var(--dl-line);
-  background: var(--dl-surface-2);
-}
-
-.profile-pane {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.pane-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  padding: 8px 12px 8px 14px;
-  border-bottom: 1px solid var(--dl-line);
-}
-
-.pane-title {
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-  font-weight: 600;
-}
-
-.pane-sub {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dir-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 520px;
-  padding: 6px;
-  overflow-y: auto;
-}
-
-.dir-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 8px 8px 10px;
-  border-radius: 7px;
-  cursor: pointer;
-
-  &:hover {
-    background: var(--dl-rail-hover);
-  }
-
-  &.is-selected {
-    background: var(--dl-accent-soft);
-
-    .dir-name {
-      color: var(--dl-accent-ink);
-    }
-  }
-}
-
-.dir-main {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.dir-name-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.dir-name {
-  overflow: hidden;
-  color: var(--dl-ink);
-  font-size: var(--dl-text-md);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dir-path {
-  display: block;
-  max-width: 100%;
-  overflow: hidden;
-  color: var(--dl-ink-3);
-  font-size: var(--dl-text-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.profile-pane .list-row {
-  padding-right: 12px;
-  padding-left: 16px;
-}
-
-.profile-pane :deep(.empty) {
-  padding: 42px 20px;
-}
-
-@media (max-width: 900px) {
-  .data-split {
-    grid-template-columns: 1fr;
-    min-height: 0;
-  }
-
-  .dir-pane {
-    border-right: none;
-    border-bottom: 1px solid var(--dl-line);
-  }
-
-  .dir-list {
-    max-height: 220px;
-  }
-}
-
-.profile-edit {
-  gap: 10px;
-
-  .input {
-    flex: 1;
-    max-width: 320px;
-  }
-}
-
-.profile-name {
-  font-weight: 600;
-}
-</style>

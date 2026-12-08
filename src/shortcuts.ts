@@ -1,115 +1,44 @@
 export type ShortcutRoute =
   'instances' | 'install' | 'data' | 'machines' | 'settings'
-
-export interface ShortcutDoc {
-  label: string
-  keys: string[]
-  native?: boolean
-}
-
-const MOD = '⌘'
-
-export const SHORTCUT_DOCS: ShortcutDoc[] = [
-  { label: '前往实例', keys: [MOD, '1'] },
-  { label: '前往安装', keys: [MOD, '2'] },
-  { label: '前往数据', keys: [MOD, '3'] },
-  { label: '前往机器', keys: [MOD, '4'] },
-  { label: '打开设置', keys: [MOD, ','] },
-  { label: '刷新当前数据', keys: [MOD, 'R'] },
-  { label: '返回上一页（输入框内仅退出输入）', keys: ['Esc'] },
-  { label: '显示主窗口', keys: [MOD, '0'], native: true },
-  { label: '退出启动器', keys: [MOD, 'Q'], native: true },
-]
-
-export function resolveMenuRoute(payload: unknown): ShortcutRoute | null {
-  let raw: unknown = payload
-  if (
-    payload !== null &&
-    typeof payload === 'object' &&
-    ('route' in (payload as Record<string, unknown>) ||
-      'name' in (payload as Record<string, unknown>))
-  ) {
-    const obj = payload as Record<string, unknown>
-    raw = obj.route ?? obj.name
-  }
-  if (typeof raw !== 'string') return null
-
-  const key = raw
-    .trim()
-    .split('?')[0]
-    .replace(/^\/+|\/+$/g, '')
-  switch (key) {
-    case '':
-    case 'instances':
-      return 'instances'
-    case 'install':
-      return 'install'
-    case 'data':
-      return 'data'
-    case 'machines':
-      return 'machines'
-    case 'settings':
-      return 'settings'
-    default:
-      return /^instances\/[^/]+$/.test(key) ? 'instances' : null
-  }
-}
-
-export interface ShortcutActions {
+export type ShortcutActions = {
   go: (name: ShortcutRoute) => void
   refresh: () => void
   back: () => void
 }
-
-export function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  const tag = target.tagName
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+const KEYS: Record<string, ShortcutRoute> = {
+  '1': 'instances',
+  '2': 'install',
+  '3': 'data',
+  '4': 'machines',
+  ',': 'settings',
 }
+const ROUTES = new Set<string>(Object.values(KEYS))
 
-export function handleAppKeydown(
-  e: KeyboardEvent,
-  actions: ShortcutActions,
-): boolean {
-  if (e.defaultPrevented) return false
-  if (e.isComposing || e.keyCode === 229) return false
-
-  const target = e.target as EventTarget | null
-  const inField = isEditableTarget(target)
-
-  if (e.key === 'Escape') {
-    if (inField) {
-      if (target instanceof HTMLElement) target.blur()
-      return true
-    }
-    actions.back()
-    return true
-  }
-
-  const mod = e.metaKey || e.ctrlKey
-  if (!mod || e.altKey || e.shiftKey) return false
-
-  switch (e.key.toLowerCase()) {
-    case '1':
-      actions.go('instances')
-      return true
-    case '2':
-      actions.go('install')
-      return true
-    case '3':
-      actions.go('data')
-      return true
-    case '4':
-      actions.go('machines')
-      return true
-    case ',':
-      actions.go('settings')
-      return true
-    case 'r':
-      actions.refresh()
-      return true
-    default:
-      return false
-  }
+export function resolveMenuRoute(payload: unknown): ShortcutRoute | null {
+  const o =
+    payload && typeof payload === 'object'
+      ? (payload as Record<string, unknown>)
+      : null
+  const raw = o && ('route' in o || 'name' in o) ? (o.route ?? o.name) : payload
+  if (typeof raw !== 'string') return null
+  const k = raw
+    .trim()
+    .split('?')[0]
+    .replace(/^\/+|\/+$/g, '')
+  return !k || /^instances\/[^/]+$/.test(k)
+    ? 'instances'
+    : ROUTES.has(k)
+      ? (k as ShortcutRoute)
+      : null
+}
+export function handleAppKeydown(e: KeyboardEvent, a: ShortcutActions) {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return false
+  const el = e.target instanceof HTMLElement ? e.target : null
+  const inF =
+    el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))
+  if (e.key === 'Escape') return (inF ? el.blur() : a.back(), true)
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return false
+  const k = e.key.toLowerCase()
+  if (k === 'r') return (a.refresh(), true)
+  return KEYS[k] ? (a.go(KEYS[k]), true) : false
 }

@@ -1,159 +1,107 @@
+use crate::window_actions::{show_and_enqueue, WindowAction};
 use tauri::menu::{
-    AboutMetadataBuilder, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID,
+    AboutMetadataBuilder, Menu, MenuItem, PredefinedMenuItem as Pre, Submenu, HELP_SUBMENU_ID,
     WINDOW_SUBMENU_ID,
 };
 use tauri::AppHandle;
 
-use crate::window_actions::{show_and_enqueue, WindowAction};
-
-const ID_PREFERENCES: &str = "appmenu-preferences";
-const ID_QUIT: &str = "appmenu-quit";
-const ID_VIEW_HOME: &str = "appmenu-view-home";
-const ID_VIEW_INSTALL: &str = "appmenu-view-install";
-const ID_VIEW_DATA: &str = "appmenu-view-data";
-const ID_VIEW_MACHINES: &str = "appmenu-view-machines";
-const ID_VIEW_SETTINGS: &str = "appmenu-view-settings";
-const ID_SHOW_MAIN: &str = "appmenu-show-main";
-const ID_CHECK_UPDATE: &str = "appmenu-check-update";
-const ID_OPEN_HELP: &str = "appmenu-open-help";
-
 pub fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let about_meta = AboutMetadataBuilder::new()
+    let mi = |id, t, a| MenuItem::with_id(app, id, t, true, a);
+    let sep = || Pre::separator(app);
+    let meta = AboutMetadataBuilder::new()
         .name(Some("DSH Launcher"))
-        .version(Some(env!("CARGO_PKG_VERSION").to_string()))
+        .version(Some(env!("CARGO_PKG_VERSION")))
         .copyright(Some("DSH Launcher"))
         .build();
-    let about = PredefinedMenuItem::about(app, Some("关于 DSH Launcher"), Some(about_meta))?;
-    let preferences =
-        MenuItem::with_id(app, ID_PREFERENCES, "偏好设置…", true, Some("CmdOrCtrl+,"))?;
-    let services = PredefinedMenuItem::services(app, Some("服务"))?;
-    let hide = PredefinedMenuItem::hide(app, Some("隐藏 DSH Launcher"))?;
-    let hide_others = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
-    let show_all = PredefinedMenuItem::show_all(app, Some("显示全部"))?;
-    let quit = MenuItem::with_id(app, ID_QUIT, "退出 DSH Launcher", true, Some("CmdOrCtrl+Q"))?;
-    let sep_a1 = PredefinedMenuItem::separator(app)?;
-    let sep_a2 = PredefinedMenuItem::separator(app)?;
-    let sep_a3 = PredefinedMenuItem::separator(app)?;
-    let sep_a4 = PredefinedMenuItem::separator(app)?;
-    let app_submenu = Submenu::with_items(
+    let app_sub = Submenu::with_items(
         app,
         "DSH Launcher",
         true,
         &[
-            &about,
-            &sep_a1,
-            &preferences,
-            &sep_a2,
-            &services,
-            &sep_a3,
-            &hide,
-            &hide_others,
-            &show_all,
-            &sep_a4,
-            &quit,
+            &Pre::about(app, Some("关于 DSH Launcher"), Some(meta))?,
+            &sep()?,
+            &mi("appmenu-preferences", "偏好设置…", Some("CmdOrCtrl+,"))?,
+            &sep()?,
+            &Pre::services(app, Some("服务"))?,
+            &sep()?,
+            &Pre::hide(app, Some("隐藏 DSH Launcher"))?,
+            &Pre::hide_others(app, Some("隐藏其他"))?,
+            &Pre::show_all(app, Some("显示全部"))?,
+            &sep()?,
+            &mi("appmenu-quit", "退出 DSH Launcher", Some("CmdOrCtrl+Q"))?,
         ],
     )?;
-
-    let undo = PredefinedMenuItem::undo(app, Some("撤销"))?;
-    let redo = PredefinedMenuItem::redo(app, Some("重做"))?;
-    let cut = PredefinedMenuItem::cut(app, Some("剪切"))?;
-    let copy = PredefinedMenuItem::copy(app, Some("复制"))?;
-    let paste = PredefinedMenuItem::paste(app, Some("粘贴"))?;
-    let select_all = PredefinedMenuItem::select_all(app, Some("全选"))?;
-    let sep_e = PredefinedMenuItem::separator(app)?;
-    let edit_submenu = Submenu::with_items(
+    let edit_sub = Submenu::with_items(
         app,
         "编辑",
         true,
-        &[&undo, &redo, &sep_e, &cut, &copy, &paste, &select_all],
+        &[
+            &Pre::undo(app, Some("撤销"))?,
+            &Pre::redo(app, Some("重做"))?,
+            &sep()?,
+            &Pre::cut(app, Some("剪切"))?,
+            &Pre::copy(app, Some("复制"))?,
+            &Pre::paste(app, Some("粘贴"))?,
+            &Pre::select_all(app, Some("全选"))?,
+        ],
     )?;
-
-    let view_home = MenuItem::with_id(app, ID_VIEW_HOME, "实例", true, Some("CmdOrCtrl+1"))?;
-    let view_install = MenuItem::with_id(app, ID_VIEW_INSTALL, "安装", true, Some("CmdOrCtrl+2"))?;
-    let view_data = MenuItem::with_id(app, ID_VIEW_DATA, "数据", true, Some("CmdOrCtrl+3"))?;
-    let view_machines =
-        MenuItem::with_id(app, ID_VIEW_MACHINES, "机器", true, Some("CmdOrCtrl+4"))?;
-    let view_settings = MenuItem::with_id(app, ID_VIEW_SETTINGS, "设置", true, None::<&str>)?;
-    let sep_v = PredefinedMenuItem::separator(app)?;
-    let view_submenu = Submenu::with_items(
+    let view_sub = Submenu::with_items(
         app,
         "显示",
         true,
         &[
-            &view_home,
-            &view_install,
-            &view_data,
-            &view_machines,
-            &sep_v,
-            &view_settings,
+            &mi("appmenu-view-home", "实例", Some("CmdOrCtrl+1"))?,
+            &mi("appmenu-view-install", "安装", Some("CmdOrCtrl+2"))?,
+            &mi("appmenu-view-data", "数据", Some("CmdOrCtrl+3"))?,
+            &mi("appmenu-view-machines", "机器", Some("CmdOrCtrl+4"))?,
+            &sep()?,
+            &mi("appmenu-view-settings", "设置", None)?,
         ],
     )?;
-
-    let show_main = MenuItem::with_id(app, ID_SHOW_MAIN, "显示主窗口", true, Some("CmdOrCtrl+0"))?;
-    let minimize = PredefinedMenuItem::minimize(app, Some("最小化"))?;
-    let maximize = PredefinedMenuItem::maximize(app, Some("缩放"))?;
-    let fullscreen = PredefinedMenuItem::fullscreen(app, Some("进入全屏幕"))?;
-    let front = PredefinedMenuItem::bring_all_to_front(app, Some("前置全部窗口"))?;
-    let close_window = PredefinedMenuItem::close_window(app, Some("关闭窗口"))?;
-    let sep_w1 = PredefinedMenuItem::separator(app)?;
-    let sep_w2 = PredefinedMenuItem::separator(app)?;
-    let sep_w3 = PredefinedMenuItem::separator(app)?;
-    let window_submenu = Submenu::with_id_and_items(
+    let win_sub = Submenu::with_id_and_items(
         app,
         WINDOW_SUBMENU_ID,
         "窗口",
         true,
         &[
-            &show_main,
-            &sep_w1,
-            &minimize,
-            &maximize,
-            &fullscreen,
-            &sep_w2,
-            &front,
-            &sep_w3,
-            &close_window,
+            &mi("appmenu-show-main", "显示主窗口", Some("CmdOrCtrl+0"))?,
+            &sep()?,
+            &Pre::minimize(app, Some("最小化"))?,
+            &Pre::maximize(app, Some("缩放"))?,
+            &Pre::fullscreen(app, Some("进入全屏幕"))?,
+            &sep()?,
+            &Pre::bring_all_to_front(app, Some("前置全部窗口"))?,
+            &sep()?,
+            &Pre::close_window(app, Some("关闭窗口"))?,
         ],
     )?;
-
-    let check_update = MenuItem::with_id(app, ID_CHECK_UPDATE, "检查更新", true, None::<&str>)?;
-    let open_help = MenuItem::with_id(app, ID_OPEN_HELP, "使用文档", true, None::<&str>)?;
-    let help_submenu = Submenu::with_id_and_items(
+    let help_sub = Submenu::with_id_and_items(
         app,
         HELP_SUBMENU_ID,
         "帮助",
         true,
-        &[&check_update, &open_help],
+        &[
+            &mi("appmenu-check-update", "检查更新", None)?,
+            &mi("appmenu-open-help", "使用文档", None)?,
+        ],
     )?;
-
-    let items: Vec<&dyn IsMenuItem<tauri::Wry>> = vec![
-        &app_submenu,
-        &edit_submenu,
-        &view_submenu,
-        &window_submenu,
-        &help_submenu,
-    ];
-    Menu::with_items(app, &items)
+    Menu::with_items(app, &[&app_sub, &edit_sub, &view_sub, &win_sub, &help_sub])
 }
-
 pub(crate) fn request_update_check(app: &AppHandle) {
     show_and_enqueue(app, WindowAction::CheckUpdate);
 }
-
-pub fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
-    let navigate = |route: &str| {
-        show_and_enqueue(app, WindowAction::Navigate(route.into()));
-    };
-    match event.id().as_ref() {
-        ID_SHOW_MAIN => crate::windows::show_or_create_main(app),
-        ID_VIEW_HOME => navigate("/"),
-        ID_VIEW_INSTALL => navigate("/install"),
-        ID_VIEW_DATA => navigate("/data"),
-        ID_VIEW_MACHINES => navigate("/machines"),
-        ID_VIEW_SETTINGS | ID_PREFERENCES => navigate("/settings"),
-        ID_CHECK_UPDATE => request_update_check(app),
-        ID_OPEN_HELP => show_and_enqueue(app, WindowAction::OpenHelp),
-        ID_QUIT => app.exit(0),
+pub fn handle_menu_event(app: &AppHandle, ev: tauri::menu::MenuEvent) {
+    let nav = |r: &str| show_and_enqueue(app, WindowAction::Navigate(r.into()));
+    match ev.id().as_ref() {
+        "appmenu-show-main" => crate::windows::show_or_create_main(app),
+        "appmenu-view-home" => nav("/"),
+        "appmenu-view-install" => nav("/install"),
+        "appmenu-view-data" => nav("/data"),
+        "appmenu-view-machines" => nav("/machines"),
+        "appmenu-view-settings" | "appmenu-preferences" => nav("/settings"),
+        "appmenu-check-update" => request_update_check(app),
+        "appmenu-open-help" => show_and_enqueue(app, WindowAction::OpenHelp),
+        "appmenu-quit" => app.exit(0),
         _ => {}
     }
 }
