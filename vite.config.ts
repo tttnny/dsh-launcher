@@ -23,6 +23,7 @@ export default defineConfig({
     outDir: fileURLToPath(new URL('./dist', import.meta.url)),
     emptyOutDir: true,
     target: 'es2021',
+    reportCompressedSize: false,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
   },
 })

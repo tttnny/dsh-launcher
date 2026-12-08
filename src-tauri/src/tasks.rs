@@ -1965,6 +1965,7 @@ pub(crate) async fn finish_task<R: Runtime, T>(
 fn trim_terminal_log(t: &mut TaskInfo) {
     if t.logs.len() > TERMINAL_LOG_LINES {
         t.logs.drain(..t.logs.len() - TERMINAL_LOG_LINES);
+        t.logs.shrink_to_fit();
     }
 }
 fn prune_finished_tasks(tasks: &mut HashMap<String, TaskInfo>) {

@@ -9,12 +9,6 @@ import '@arco-design/web-vue/es/dropdown/style/css.js'
 import '@arco-design/web-vue/es/message/style/css.js'
 import App from './App.vue'
 import Instances from './views/Instances.vue'
-import InstanceDetail from './views/InstanceDetail.vue'
-import Install from './views/Install.vue'
-import Data from './views/Data.vue'
-import Machines from './views/Machines.vue'
-import MachineDetail from './views/MachineDetail.vue'
-import Settings from './views/Settings.vue'
 import './styles/index.scss'
 
 const router = createRouter({
@@ -24,13 +18,33 @@ const router = createRouter({
     {
       path: '/instances/:id',
       name: 'instance-detail',
-      component: InstanceDetail,
+      component: () => import('./views/InstanceDetail.vue'),
     },
-    { path: '/install', name: 'install', component: Install },
-    { path: '/data', name: 'data', component: Data },
-    { path: '/machines', name: 'machines', component: Machines },
-    { path: '/machines/:id', name: 'machine-detail', component: MachineDetail },
-    { path: '/settings', name: 'settings', component: Settings },
+    {
+      path: '/install',
+      name: 'install',
+      component: () => import('./views/Install.vue'),
+    },
+    {
+      path: '/data',
+      name: 'data',
+      component: () => import('./views/Data.vue'),
+    },
+    {
+      path: '/machines',
+      name: 'machines',
+      component: () => import('./views/Machines.vue'),
+    },
+    {
+      path: '/machines/:id',
+      name: 'machine-detail',
+      component: () => import('./views/MachineDetail.vue'),
+    },
+    {
+      path: '/settings',
+      name: 'settings',
+      component: () => import('./views/Settings.vue'),
+    },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

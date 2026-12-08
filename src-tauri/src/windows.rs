@@ -2,12 +2,11 @@ use crate::{ser, AppState};
 use tauri::{AppHandle, Manager, WebviewUrl, WindowEvent};
 
 pub fn attach_close_behavior(app: &AppHandle, win: &tauri::WebviewWindow) {
-    let (h, w) = (app.clone(), win.clone());
+    let h = app.clone();
     win.on_window_event(move |ev| {
-        if let WindowEvent::CloseRequested { api, .. } = ev {
+        if let WindowEvent::CloseRequested { .. } = ev {
             if h.state::<AppState>().cfg().settings.minimize_to_tray {
-                api.prevent_close();
-                let _ = w.hide();
+                crate::log_info!("主窗口已收起到托盘并释放 WebView 内存");
             }
         }
     });

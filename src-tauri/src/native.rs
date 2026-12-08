@@ -26,15 +26,15 @@ pub(crate) fn http_client(secs: u64) -> Res<reqwest::Client> {
     }
     let cli = crate::proxy::apply(reqwest::Client::builder())?
         .timeout(Duration::from_secs(secs))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(4)
         .tcp_nodelay(true)
         .user_agent("dsh-launcher")
         .build()
         .map_err(err("创建 HTTP 客户端失败"))?;
-    HTTP_CLIENTS
-        .lock()
-        .unwrap()
-        .insert(secs, (gen, cli.clone()));
+    let mut cache = HTTP_CLIENTS.lock().unwrap();
+    cache.retain(|_, (g, _)| *g == gen);
+    cache.insert(secs, (gen, cli.clone()));
     Ok(cli)
 }
 pub(crate) async fn read_body(mut r: reqwest::Response, limit: usize, over: &str) -> Res<Vec<u8>> {
@@ -117,7 +117,8 @@ impl ReqwestTransport {
     fn builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(2)
             .tcp_nodelay(true)
             .user_agent("dsh-launcher")
             .no_proxy()
