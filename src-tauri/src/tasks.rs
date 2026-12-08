@@ -311,21 +311,24 @@ pub async fn remove_task(state: State<'_, AppState>, id: String) -> Res<()> {
 }
 #[tauri::command]
 pub async fn cancel_task(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
+    cancel_task_inner(&app, &state, &id).await
+}
+async fn cancel_task_inner<R: Runtime>(app: &AppHandle<R>, state: &AppState, id: &str) -> Res<()> {
     let remote = {
         let tasks = state.tasks().await;
-        let t = tasks.get(&id).ok_or("任务不存在")?;
+        let t = tasks.get(id).ok_or("任务不存在")?;
         if t.state != TaskState::Running || t.instance_id.is_some() {
             return Ok(());
         }
         t.remote.clone()
     };
     if let Some(run) = &remote {
-        stop_remote_run(&state, run).await?;
+        stop_remote_run(state, run).await?;
     }
     let child = {
         let mut tasks = state.tasks().await;
         let Some(t) = tasks
-            .get_mut(&id)
+            .get_mut(id)
             .filter(|t| t.state == TaskState::Running && t.instance_id.is_none())
         else {
             return Ok(());
@@ -335,8 +338,8 @@ pub async fn cancel_task(app: AppHandle, state: State<'_, AppState>, id: String)
         let ch = t.child.clone();
         prune_finished_tasks(&mut tasks);
         emit_progress(
-            &app,
-            &id,
+            app,
+            id,
             TaskState::Cancelled,
             0,
             Some("已取消".into()),
@@ -806,15 +809,13 @@ impl<R: Runtime> Runner<'_, R> {
         matches!(self.1, Backend::Remote(..))
     }
     async fn ensure_src(self, ver: &str) -> SRes<()> {
-        let lbl = if self.rem() {
-            "远端源码清单"
-        } else {
-            "本机源码清单"
-        };
-        let has = self
-            .read_opt(&self.2.dir.join("apps/cli/package.json"), lbl)
-            .await?
-            .is_some();
+        let path = self.2.dir.join("apps/cli/package.json");
+        let lbl = format!(
+            "{}源码清单 {}",
+            if self.rem() { "远端" } else { "本机" },
+            path.display()
+        );
+        let has = self.read_opt(&path, &lbl).await?.is_some();
         self.0.check().await?;
         if has {
             self.0.log("复用已克隆的源码目录").await;
@@ -1413,7 +1414,7 @@ async fn commit_instance(
 }
 fn copy_web_template(home: &Path, web: &Path, tpl: &Path) -> Res<()> {
     let stage = home.join(new_id(".profile-template"));
-    let res = crate::commands::copy_dir_recursive(web, &stage).and_then(|()| {
+    let res = crate::commands::copy_dir_filtered(web, &stage, false).and_then(|()| {
         crate::profile::scrub_profile_port_pin(&stage);
         fs::rename(&stage, tpl)
     });
@@ -1586,11 +1587,11 @@ async fn verify_local_install(dir: &Path) -> Res<()> {
     )
 }
 async fn github_tag_exists(ver: &str) -> Res<bool> {
-    let url = crate::plugins::github_api_url(&format!(
+    let url = crate::native::github_api_url(&format!(
         "/repos/{}/git/ref/tags/dsh-v{ver}",
         crate::commands::DSH_REPO
     ));
-    match crate::plugins::fetch_json(&url, 256 * 1024).await {
+    match crate::native::fetch_json(&url, 256 * 1024).await {
         Ok(_) => Ok(true),
         Err(e) if e.contains("HTTP 404") => Ok(false),
         Err(e) if e.contains("HTTP 403") || e.contains("HTTP 429") => {
@@ -2182,6 +2183,35 @@ mod tests {
         stop_remote_run(&st2, &run).await.unwrap();
         assert_eq!(f.calls()[0], FakeCall::StopGroup(4242));
         assert!(matches!(&f.calls()[1], FakeCall::Run(sc) if sc.contains("dsh_pid=4242")));
+
+        let mut running = mk_task("t-run", LOCAL_HOST_ID, "0.2.0", None);
+        for j in 0..80 {
+            push_log_locked(&mut running, &format!("log {j}"));
+        }
+        let mut finalized = mk_task("t-fin", LOCAL_HOST_ID, "0.2.1", None);
+        finalized.instance_id = Some("inst-1".into());
+        st.tasks.lock().await.insert("t-run".into(), running);
+        st.tasks.lock().await.insert("t-fin".into(), finalized);
+        assert!(cancel_task_inner(app.handle(), &st, "missing")
+            .await
+            .is_err());
+        cancel_task_inner(app.handle(), &st, "t-fin").await.unwrap();
+        assert_eq!(st.tasks.lock().await["t-fin"].state, TaskState::Running);
+        cancel_task_inner(app.handle(), &st, "t-run").await.unwrap();
+        let locked = st.tasks.lock().await;
+        assert_eq!(locked["t-run"].state, TaskState::Cancelled);
+        assert!(locked["t-run"].logs.len() <= TERMINAL_LOG_LINES);
+        drop(locked);
+
+        let dir = TempDir::new("web-tpl-symlink");
+        let (web, tpl) = (dir.0.join("web"), dir.0.join("__temp__"));
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("a.txt"), "ok").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hosts", web.join("link")).unwrap();
+        copy_web_template(&dir.0, &web, &tpl).unwrap();
+        assert_eq!(fs::read_to_string(tpl.join("a.txt")).unwrap(), "ok");
+        assert!(!tpl.join("link").exists());
     }
 
     #[tokio::test]

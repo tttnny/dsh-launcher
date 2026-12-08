@@ -711,8 +711,8 @@ pub async fn fetch_available_versions(
 }
 #[tauri::command]
 pub async fn fetch_github_versions() -> Res<Vec<RemoteVersion>> {
-    let url = crate::plugins::github_api_url(&format!("/repos/{DSH_REPO}/releases?per_page=100"));
-    let res = crate::plugins::fetch_json(&url, 8 * 1024 * 1024)
+    let url = crate::native::github_api_url(&format!("/repos/{DSH_REPO}/releases?per_page=100"));
+    let res = crate::native::fetch_json(&url, 8 * 1024 * 1024)
         .await
         .map(|d| parse_github_releases(&d));
     if let Err(e) = &res {
@@ -1268,8 +1268,11 @@ fn update_profile_refs(s: S<'_>, hid: &str, old: &str, new: Option<&str>) -> Res
     })
 }
 pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_dir_filtered(src, dst, true)
+}
+pub(crate) fn copy_dir_filtered(src: &Path, dst: &Path, symlinks: bool) -> std::io::Result<()> {
     fs::create_dir(dst)?;
-    if let Err(e) = copy_dir_contents(src, dst) {
+    if let Err(e) = copy_dir_contents(src, dst, symlinks) {
         if let Err(c) = fs::remove_dir_all(dst) {
             return Err(std::io::Error::other(format!(
                 "{e}；清理未完成的副本失败: {c}"
@@ -1279,15 +1282,17 @@ pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> 
     }
     Ok(())
 }
-fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_dir_contents(src: &Path, dst: &Path, symlinks: bool) -> std::io::Result<()> {
     for e in fs::read_dir(src)? {
         let e = e?;
         let (ty, from, to) = (e.file_type()?, e.path(), dst.join(e.file_name()));
         if ty.is_dir() {
             fs::create_dir(&to)?;
-            copy_dir_contents(&from, &to)?;
+            copy_dir_contents(&from, &to, symlinks)?;
         } else if ty.is_file() {
             fs::copy(&from, &to)?;
+        } else if !symlinks {
+            continue;
         } else if ty.is_symlink() {
             let t = fs::read_link(&from)?;
             #[cfg(unix)]

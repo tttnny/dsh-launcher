@@ -1,4 +1,4 @@
-use crate::plugins::{github_api_url, http_client, read_body};
+use crate::native::{github_api_url, http_client, read_body};
 use crate::{bail, ensure, err, ser};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

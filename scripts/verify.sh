@@ -52,7 +52,7 @@ else
   step "Rust 测试" env TMPDIR="$VERIFY_TMPDIR" cargo test --manifest-path "$MANIFEST" --workspace --locked
   step "版本同步（package.json / Cargo.toml / tauri.conf.json）" node scripts/check-versions.mjs
   step "注释基线（禁止新增注释）" node scripts/check-comments.mjs
-  for suite in "${SUITES[@]}"; do
+  for suite in ${SUITES[@]+"${SUITES[@]}"}; do
     step "源码级测试 ${suite}" env TMPDIR="$VERIFY_TMPDIR" node --test "$suite"
   done
   step "前端格式检查（prettier --check）" pnpm exec prettier --check .

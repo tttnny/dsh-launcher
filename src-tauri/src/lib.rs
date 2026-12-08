@@ -456,31 +456,33 @@ pub fn run() {
             });
             tray::build_tray(app.handle())?;
             process::begin_remote_scan(&app.state::<AppState>());
-            for task in 0u8..5 {
-                let h = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    match task {
-                        0 => process::adopt_surviving_instances(&h).await,
-                        1 => process::adopt_surviving_remote_instances(&h).await,
-                        2 => process::watch_remote_instances(&h).await,
-                        3 => commands::watch_host_connections(&h).await,
-                        _ => {
-                            let b = runtime::refresh_toolchain_binding(&h.state(), false).await;
-                            let fmt = |t: Option<&config::BoundTool>| {
-                                t.map_or_else(
-                                    || "未找到".into(),
-                                    |x| format!("{}（{}）", x.version, x.path.display()),
-                                )
-                            };
-                            crate::log_info!(
-                                "工具链绑定：node={}，pnpm={}",
-                                fmt(b.node.as_ref()),
-                                fmt(b.pnpm.as_ref())
-                            );
-                        }
-                    }
-                });
-            }
+            let h = app.handle().clone();
+            tauri::async_runtime::spawn(
+                async move { process::adopt_surviving_instances(&h).await },
+            );
+            let h = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                process::adopt_surviving_remote_instances(&h).await
+            });
+            let h = app.handle().clone();
+            tauri::async_runtime::spawn(async move { process::watch_remote_instances(&h).await });
+            let h = app.handle().clone();
+            tauri::async_runtime::spawn(async move { commands::watch_host_connections(&h).await });
+            let h = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let b = runtime::refresh_toolchain_binding(&h.state(), false).await;
+                let fmt = |t: Option<&config::BoundTool>| {
+                    t.map_or_else(
+                        || "未找到".into(),
+                        |x| format!("{}（{}）", x.version, x.path.display()),
+                    )
+                };
+                crate::log_info!(
+                    "工具链绑定：node={}，pnpm={}",
+                    fmt(b.node.as_ref()),
+                    fmt(b.pnpm.as_ref())
+                );
+            });
             if let Some(w) = app.get_webview_window("main") {
                 windows::attach_close_behavior(app.handle(), &w);
             }

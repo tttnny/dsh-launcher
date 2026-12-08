@@ -332,7 +332,13 @@ watch(
             <I name="arrow-left" />返回实例列表
           </button>
           <div class="detail-id">
-            <img class="dl-avatar" :src="avatar" width="46" height="46" />
+            <img
+              class="dl-avatar"
+              :src="avatar"
+              width="46"
+              height="46"
+              alt=""
+            />
             <div class="row-main">
               <div class="detail-name-row">
                 <h1 class="page-title">{{ inst.name }}</h1>

@@ -125,7 +125,8 @@ const modalProps = c(() => ({
           <button
             v-for="a in aliases"
             :key="a.alias"
-            class="chip"
+            type="button"
+            class="pill-i chip"
             :class="form.ssh_target === a.alias && 'is-active'"
             :title="aliasTip(a)"
             @click="form.ssh_target = a.alias"

@@ -455,7 +455,13 @@ onUnmounted(() => {
         <span class="fda-dot" style="margin-top: 6px" />
         <div class="row-main">
           <span class="field-label">{{
-            fda.busy && !fda.st && !fda.err ? '正在检查…' : fdaTag[0]
+            fda.busy && !fda.st && !fda.err
+              ? '正在检查…'
+              : granted
+                ? '已授权'
+                : fdaProb
+                  ? '无法确认'
+                  : '未授权'
           }}</span
           ><span class="sm muted">{{ fdaSub }}</span>
         </div>

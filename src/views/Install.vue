@@ -96,10 +96,11 @@ const availRows = c(() => {
     }))
 })
 const installAct = useAction(
-  async (ver: string) => (
-    await api.startInstallVersionTask(ver, hid.value),
-    `已开始在「${hostLabel.value}」上安装 DSH ${ver}`
-  ),
+  async (ver: string) => {
+    const [h, host] = [hid.value, hostLabel.value]
+    await api.startInstallVersionTask(ver, h)
+    return `已开始在「${host}」上安装 DSH ${ver}`
+  },
   { key: (v) => v, success: (m) => m },
 )
 const cancelAct = useAction((id: string) => api.cancelTask(id), {
@@ -124,13 +125,14 @@ const removeAct = useAction(
   { key: (v) => v.id, success: (ver) => `版本 ${ver} 已删除` },
 )
 const linkAct = useAction(
-  async (v: DshVersion) => (
-    await api.setVersionPathLink(v.path_linked ? null : v.id, hid.value),
-    await store.refreshVersions(hid.value),
-    v.path_linked
+  async (v: DshVersion) => {
+    const [h, linked] = [hid.value, v.path_linked]
+    await api.setVersionPathLink(linked ? null : v.id, h)
+    await store.refreshVersions(h)
+    return linked
       ? `已取消版本 ${v.version} 的 dsh 命令`
       : `已把版本 ${v.version} 设为 dsh 命令`
-  ),
+  },
   { key: (v) => v.id, success: (m) => m },
 )
 function onInstall(r: RemoteVersion) {

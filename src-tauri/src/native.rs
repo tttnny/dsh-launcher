@@ -6,6 +6,47 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 type Res<T> = Result<T, String>;
+const GITHUB_CLIENT_ID: &str = "Ov23li6vtlVd83282YL6";
+pub(crate) fn github_api_url(path: &str) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("https://api.github.com{path}{sep}client_id={GITHUB_CLIENT_ID}")
+}
+pub(crate) fn http_client(secs: u64) -> Res<reqwest::Client> {
+    crate::proxy::apply(reqwest::Client::builder())?
+        .timeout(std::time::Duration::from_secs(secs))
+        .user_agent("dsh-launcher")
+        .build()
+        .map_err(err("创建 HTTP 客户端失败"))
+}
+pub(crate) async fn read_body(mut r: reqwest::Response, limit: usize, over: &str) -> Res<Vec<u8>> {
+    ensure!(
+        r.content_length().is_none_or(|n| n <= limit as u64),
+        "{over}"
+    );
+    let mut out = vec![];
+    while let Some(c) = r
+        .chunk()
+        .await
+        .map_err(|e| format!("读取 HTTP 响应失败：{e}"))?
+    {
+        ensure!(c.len() <= limit - out.len(), "{over}");
+        out.extend_from_slice(&c);
+    }
+    Ok(out)
+}
+pub(crate) async fn fetch_json(url: &str, cap: usize) -> Res<Value> {
+    let r = http_client(30)?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败 {url}: {e}"))?;
+    let st = r.status();
+    ensure!(st.is_success(), "请求失败 {url}: HTTP {st}");
+    let b = read_body(r, cap, "响应过大")
+        .await
+        .map_err(|e| format!("{url}：{e}"))?;
+    serde_json::from_slice(&b).map_err(|e| format!("解析 JSON 失败 {url}: {e}"))
+}
 pub type NativeFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 pub fn pick_text(v: &Value, loc: &str) -> Option<String> {
     let s = match v {
@@ -327,5 +368,62 @@ pub(crate) mod testing {
             .await
             .unwrap_err()
             .contains("bad"));
+    }
+
+    async fn chunked_body(
+        chunks: &'static [&'static [u8]],
+        limit: usize,
+        end_before_result: bool,
+    ) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (finished, result_seen) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+            for chunk in chunks {
+                write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+                stream.write_all(chunk).unwrap();
+                stream.write_all(b"\r\n").unwrap();
+            }
+            if end_before_result {
+                stream.write_all(b"0\r\n\r\n").unwrap();
+            } else {
+                result_seen
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(url).send().await.unwrap();
+        assert!(response.content_length().is_none());
+        let result = read_body(response, limit, "too big").await;
+        let _ = finished.send(());
+        server.join().unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn chunked_responses_obey_the_limit_without_content_length() {
+        assert_eq!(
+            chunked_body(&[b"abc", b"de"], 5, true).await.unwrap(),
+            b"abcde"
+        );
+        assert_eq!(
+            chunked_body(&[b"abc", b"def"], 5, false).await.unwrap_err(),
+            "too big"
+        );
     }
 }

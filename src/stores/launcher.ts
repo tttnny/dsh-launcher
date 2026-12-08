@@ -340,8 +340,10 @@ export const useLauncherStore = defineStore('launcher', () => {
     currentHost: c(() => hostById(s.currentHostId) ?? s.hosts[0] ?? null),
     enabledHosts,
     enabledInstances: c(() => {
-      const on = new Set(enabledHosts.value.map((h) => h.id))
-      return s.instances.filter((i) => on.has(i.host_id ?? LOCAL))
+      const off = new Set(
+        s.hosts.filter((h) => h.auto_connect === false).map((h) => h.id),
+      )
+      return s.instances.filter((i) => !off.has(i.host_id ?? LOCAL))
     }),
     versions: c(() => s.versionsByHost[s.currentHostId] ?? []),
     homes: c(() => s.homesByHost[s.currentHostId] ?? []),
