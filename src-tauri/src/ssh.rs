@@ -185,13 +185,41 @@ macro_rules! rpc {
 }
 pub trait HostTransport: Send + Sync {
     fn run<'a>(&'a self, host: H<'a>, call: RemoteCall) -> HostFuture<'a, HRes<RemoteOutput>>;
-    rpc!(spawn_detached(argv: &'a [String], log: &'a str, pdirs: &'a [String]) -> i32, crate::remote::spawn_script(argv, log, pdirs), decode_pid);
-    rpc!(stop_pid(pid: i32) -> (), crate::remote::stop_pid_script(pid), decode_ack);
-    rpc!(stop_group(pid: i32) -> (), crate::remote::stop_group_script(pid), decode_ack);
-    rpc!(read_file(path: &'a str) -> Vec<u8>, crate::remote::read_file_script(path), decode_blob);
-    rpc!(write_file(path: &'a str, contents: Vec<u8>) -> (), crate::remote::write_file_script(path, &contents), decode_ack);
-    rpc!(replace_file_if_unchanged(path: &'a str, exp: Option<&'a [u8]>, contents: Vec<u8>) -> bool, crate::remote::replace_file_if_unchanged_script(path, exp, &contents), decode_file_replacement);
-    rpc!(list_dir(path: &'a str) -> Vec<String>, crate::remote::list_dir_script(path), decode_names);
+    rpc!(
+        spawn_detached(argv: &'a [String], log: &'a str, pdirs: &'a [String]) -> i32,
+        crate::remote::spawn_script(argv, log, pdirs),
+        decode_pid
+    );
+    rpc!(
+        stop_pid(pid: i32) -> (),
+        crate::remote::stop_pid_script(pid),
+        decode_ack
+    );
+    rpc!(
+        stop_group(pid: i32) -> (),
+        crate::remote::stop_group_script(pid),
+        decode_ack
+    );
+    rpc!(
+        read_file(path: &'a str) -> Vec<u8>,
+        crate::remote::read_file_script(path),
+        decode_blob
+    );
+    rpc!(
+        write_file(path: &'a str, contents: Vec<u8>) -> (),
+        crate::remote::write_file_script(path, &contents),
+        decode_ack
+    );
+    rpc!(
+        replace_file_if_unchanged(path: &'a str, exp: Option<&'a [u8]>, contents: Vec<u8>) -> bool,
+        crate::remote::replace_file_if_unchanged_script(path, exp, &contents),
+        decode_file_replacement
+    );
+    rpc!(
+        list_dir(path: &'a str) -> Vec<String>,
+        crate::remote::list_dir_script(path),
+        decode_names
+    );
     fn open_forward<'a>(
         &'a self,
         host: H<'a>,
