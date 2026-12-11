@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 25
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
