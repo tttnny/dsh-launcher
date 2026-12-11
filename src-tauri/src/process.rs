@@ -185,6 +185,7 @@ impl Lifecycle {
 pub struct RunningInstance {
     pub home_id: String,
     pub(crate) local_pid: Option<i32>,
+    pub(crate) local_started_at: Option<u64>,
     pub(crate) fixed_port: Option<u16>,
     pub kill: Arc<Notify>,
     pub profile: String,
@@ -771,16 +772,42 @@ fn local_stop_port(s: &AppState, i: &DshInstance) -> Option<u16> {
             .and_then(port_of_url)
     })
 }
-async fn confirm_local_stopped(port: u16) -> Res<()> {
-    let msg = format!("无法确认本机端口 {port} 上的实例已停止，请先核对端口占用");
-    if let Some(o) = probe_local_owner(port, None, false).await {
-        ensure!(
-            !(looks_like_dsh(&o.1, &o.2) || (o.1.is_empty() && o.2.is_empty())),
-            "{msg}"
-        );
-    } else {
-        ensure!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{msg}");
+fn local_instance_owns_pid(e: &RunningInstance, pid: i32) -> bool {
+    if e.remote.is_some() {
+        return false;
     }
+    match (e.local_pid, e.local_started_at) {
+        (Some(root), Some(t0)) => owns_pid((root, t0), pid),
+        (Some(root), None) => root == pid,
+        _ => false,
+    }
+}
+fn local_pid_owned_elsewhere(run: &RMap, id: &str, pid: i32) -> bool {
+    run.iter()
+        .any(|(o, e)| o != id && local_instance_owns_pid(e, pid))
+}
+async fn confirm_local_stopped(s: &AppState, id: &str, port: u16) -> Res<()> {
+    let msg = format!("无法确认本机端口 {port} 上的实例已停止，请先核对端口占用");
+    if let Some(ls) = local_listeners(port).await {
+        let pids = dedup_pids(ls.into_iter());
+        if !pids.is_empty() {
+            let run = s.run().await;
+            let other_pids: Vec<i32> = pids
+                .into_iter()
+                .filter(|&pid| !local_pid_owned_elsewhere(&run, id, pid))
+                .collect();
+            drop(run);
+            for pid in other_pids {
+                let o = local_port_owner(pid).await;
+                ensure!(
+                    !(looks_like_dsh(&o.1, &o.2) || (o.1.is_empty() && o.2.is_empty())),
+                    "{msg}"
+                );
+            }
+            return Ok(());
+        }
+    }
+    ensure!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{msg}");
     Ok(())
 }
 fn open_local_log(dir: &Path, id: &str) -> Res<File> {
@@ -1469,7 +1496,23 @@ async fn check_remote(s: &AppState, inst: &DshInstance, host: &Host, for_stop: b
         let Ok(Some(st)) = rem.process_start_time(pid).await else {
             bail!("在「{dn}」上无法核对端口 {port} 的进程（pid {pid}）的启动时间");
         };
-        Ok(rec_owner(&recs, id, pid, Some(st)).map_or(Verdict::Running(pid, Some(st), url, prof), Verdict::Owned))
+        if let Some(owned) = rec_owner(&recs, id, pid, Some(st)) {
+            return Ok(if for_stop {
+                Verdict::Stopped
+            } else {
+                Verdict::Owned(owned)
+            });
+        }
+        if for_stop
+            && remote_owned_elsewhere(
+                &*s.run().await,
+                id,
+                &RemoteRun::of(host, rh, dd, id, pid, Some(st)),
+            )
+        {
+            return Ok(Verdict::Stopped);
+        }
+        Ok(Verdict::Running(pid, Some(st), url, prof))
     }.await;
     res.unwrap_or_else(Verdict::Unreachable)
 }
@@ -1858,7 +1901,7 @@ impl<R: Runtime> Ctx<'_, R> {
         let conflict = self.1.run().await.iter().find_map(|(o, e)| {
             (o != id
                 && e.remote.is_none()
-                && (e.local_pid == Some(pid)
+                && (local_instance_owns_pid(e, pid)
                     || (inst.port == Some(port) && e.fixed_port == Some(port))))
             .then(|| o.clone())
         });
@@ -1932,8 +1975,13 @@ impl<R: Runtime> Ctx<'_, R> {
                 .unwrap()
                 .insert(id.clone(), st);
             let mut e = RunningInstance::new(&inst.home_id, prof, inst.port);
-            (e.local_pid, e.kill, e.url, e.adopted) =
-                (Some(pid), kill.clone(), Some(url.clone()), Some(pid));
+            (e.local_pid, e.local_started_at, e.kill, e.url, e.adopted) = (
+                Some(pid),
+                Some(st),
+                kill.clone(),
+                Some(url.clone()),
+                Some(pid),
+            );
             run.insert(id.clone(), e);
         }
         let tag = if rem.is_some() {
@@ -2325,7 +2373,8 @@ impl<R: Runtime> Ctx<'_, R> {
         );
         self.emit_s(id, S::Starting, Some(prof.into()));
         let mut entry = RunningInstance::new(&inst.home_id, prof, pinned.map(|a| a.port()));
-        (entry.local_pid, entry.kill) = (lpid, kill.clone());
+        (entry.local_pid, entry.local_started_at, entry.kill) =
+            (lpid, launched.map(|(_, t)| t), kill.clone());
         if let Err(e) = self.register_running(id, entry).await {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -2502,8 +2551,9 @@ impl<R: Runtime> Ctx<'_, R> {
             if let Some((inst, host)) = current_instance(self.1, id)? {
                 if host.builtin {
                     if let Some(p) = local_stop_port(self.1, &inst) {
-                        confirm_local_stopped(p).await?;
+                        confirm_local_stopped(self.1, id, p).await?;
                     }
+                    forget_url(&self.1.data_dir, id);
                 } else {
                     match remote_stop_candidate(self.1, &inst, &host).await {
                         Ok(Some((run, p))) => {
@@ -3024,7 +3074,7 @@ pub(crate) async fn stop_instance_for_removal<R: Runtime>(
     };
     Ctx(app, s).stop_locked(id).await?;
     if let Some(p) = lp {
-        confirm_local_stopped(p).await?;
+        confirm_local_stopped(s, id, p).await?;
     }
     Ok(())
 }
@@ -3134,11 +3184,19 @@ pub(crate) async fn ensure_instance_rebindable(s: &AppState, id: &str) -> Res<()
         };
     }
     if let Some(p) = local_stop_port(s, &inst) {
-        if probe_local_owner(p, None, false)
-            .await
-            .is_some_and(|o| looks_like_dsh(&o.1, &o.2))
-        {
-            return stop();
+        if let Some(ls) = local_listeners(p).await {
+            let run = s.run().await;
+            let other_pids: Vec<i32> = dedup_pids(ls.into_iter())
+                .into_iter()
+                .filter(|&pid| !local_pid_owned_elsewhere(&run, id, pid))
+                .collect();
+            drop(run);
+            for pid in other_pids {
+                let o = local_port_owner(pid).await;
+                if looks_like_dsh(&o.1, &o.2) {
+                    return stop();
+                }
+            }
         }
     }
     Ok(())
@@ -4095,5 +4153,123 @@ mod tests {
             ensure_profile_not_running(&st5, "h1", "WEB").await.is_err(),
             cfg!(target_os = "macos") && d2.join("profiles/WEB").is_dir()
         );
+    }
+
+    #[tokio::test]
+    async fn stop_and_rebind_ignore_port_owned_by_another_running_instance() {
+        let mut child = Command::new("node")
+            .args([
+                "-e",
+                "process.title='dsh-test-shared-port';const s=require('node:net').createServer();s.listen(0,'127.0.0.1',()=>console.log(s.address().port));",
+            ])
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let started = proc_start(pid);
+        let port: u16 = tokio::time::timeout(
+            Duration::from_secs(3),
+            BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .next_line(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+        let mut old = ts::instance("i-old", LOCAL_HOST_ID, "v-old", "h1");
+        old.port = Some(port);
+        let mut cur = ts::instance("i-new", LOCAL_HOST_ID, "v-new", "h1");
+        cur.port = Some(port);
+        let st = lstate(
+            vec![ts::home("h1", LOCAL_HOST_ID, "/tmp/h1")],
+            vec![old.clone(), cur.clone()],
+            FakeTransport::new(),
+        );
+        {
+            let mut e = RunningInstance::new("h1", "web", Some(port));
+            e.local_pid = Some(pid);
+            e.local_started_at = started;
+            e.url = Some(format!("http://127.0.0.1:{port}/?token=new"));
+            st.running.lock().await.insert(cur.id.clone(), e);
+        }
+        let app = tauri::test::mock_app();
+        app.manage(st);
+        let s = app.state::<AppState>();
+
+        {
+            let _lc = lock_lifecycle(&s).await.unwrap();
+            stop_instance_for_removal(app.handle(), &s, LOCAL_HOST_ID, &old.id)
+                .await
+                .unwrap();
+        }
+        ensure_instance_rebindable(&s, &old.id).await.unwrap();
+        assert!(s.run().await.contains_key(&cur.id));
+        assert!(pid_alive(pid));
+
+        s.run().await.remove(&cur.id);
+        {
+            let _lc = lock_lifecycle(&s).await.unwrap();
+            let err = stop_instance_for_removal(app.handle(), &s, LOCAL_HOST_ID, &old.id)
+                .await
+                .unwrap_err();
+            assert!(err.contains(&port.to_string()), "unexpected error: {err}");
+        }
+        assert!(ensure_instance_rebindable(&s, &old.id).await.is_err());
+
+        child.kill().await.unwrap();
+
+        let recs_with_other = FakeAnswer::stdout(file_stdout(
+            serde_json::json!({
+                "i-new": {
+                    "url": "http://127.0.0.1:3088/?token=new",
+                    "token": "new",
+                    "profile": "web",
+                    "pid": 4242,
+                    "started_at": 117384720u64
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        ));
+        let f_rec = FakeTransport::new()
+            .answering(recs_with_other)
+            .answering(occ_ans(4242, "node", NPM_ARGS))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)));
+        let (st_r1, i_r1, h_r1) = rcase(&f_rec, "h-rem-1", Some(3088));
+        let a_r1 = tauri::test::mock_app();
+        a_r1.manage(st_r1);
+        let s_r1 = a_r1.state::<AppState>();
+        {
+            let _lc = lock_lifecycle(&s_r1).await.unwrap();
+            stop_instance_for_removal(a_r1.handle(), &s_r1, &h_r1.id, &i_r1.id)
+                .await
+                .unwrap();
+        }
+
+        let f_run = FakeTransport::new()
+            .answering(FakeAnswer::stdout(file_stdout(b"{}")))
+            .answering(occ_ans(4242, "node", NPM_ARGS))
+            .answering(FakeAnswer::stdout(marked(r#"{"started_at":117384720}"#)));
+        let (st_r2, i_r2, h_r2) = rcase(&f_run, "h-rem-2", Some(3088));
+        {
+            let mut e = RunningInstance::new("h1", "web", Some(3088));
+            e.remote = Some(rrun());
+            st_r2.running.lock().await.insert("i-new".into(), e);
+        }
+        let a_r2 = tauri::test::mock_app();
+        a_r2.manage(st_r2);
+        let s_r2 = a_r2.state::<AppState>();
+        {
+            let _lc = lock_lifecycle(&s_r2).await.unwrap();
+            stop_instance_for_removal(a_r2.handle(), &s_r2, &h_r2.id, &i_r2.id)
+                .await
+                .unwrap();
+        }
     }
 }

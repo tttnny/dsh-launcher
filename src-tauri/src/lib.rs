@@ -385,6 +385,15 @@ fn finish_shutdown(app: &tauri::AppHandle, code: i32, restart: bool) {
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    let _rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(32)
+        .thread_keep_alive(Duration::from_secs(10))
+        .enable_all()
+        .build()
+        .expect("error while building async runtime");
+    tauri::async_runtime::set(_rt.handle().clone());
     tauri::Builder::default()
         .manage(window_actions::WindowActions::default())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
