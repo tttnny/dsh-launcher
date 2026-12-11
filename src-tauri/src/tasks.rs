@@ -116,6 +116,7 @@ enum PnpmStep {
     NpmInstall,
     SourceInstall,
     Rebuild,
+    Animator,
     SourceBuild,
 }
 impl PnpmStep {
@@ -124,6 +125,7 @@ impl PnpmStep {
             Self::NpmInstall => "pnpm install",
             Self::SourceInstall => "pnpm install（源码）",
             Self::Rebuild => "pnpm rebuild",
+            Self::Animator => "检查可选的电脑操作动画",
             Self::SourceBuild => "pnpm run build",
         }
     }
@@ -658,6 +660,11 @@ impl<R: Runtime> TCtx<'_, R> {
             .map(|a| a.to_string_lossy())
             .collect::<Vec<_>>()
             .join(" ");
+        let cmdline = if what == PnpmStep::Animator.label() {
+            what
+        } else {
+            &cmdline
+        };
         tlog!(self, "$ {cmdline}");
         crate::log_debug!("run_streamed_command[{what}]: {cmdline}");
         if let Err(e) = crate::proxy::apply_to_command(&mut cmd) {
@@ -923,7 +930,24 @@ impl<R: Runtime> Runner<'_, R> {
             tokio::time::sleep(Duration::from_secs(3)).await;
             att += 1;
         }
-        self.ensure_pending(PnpmStep::NpmInstall).await
+        self.ensure_pending(PnpmStep::NpmInstall).await?;
+        self.0.check().await?;
+        let args = [
+            "exec".into(),
+            "node".into(),
+            "--input-type=commonjs".into(),
+            "-e".into(),
+            include_str!("cua-animator.cjs").into(),
+            ver.into(),
+        ];
+        let result = self.run_pnpm("animator", &args, PnpmStep::Animator).await?;
+        if result.5 {
+            return Err(StepErr::Cancelled);
+        }
+        if result.0 != Some(0) {
+            self.0.log("可选的电脑操作动画构建失败，继续安装 DSH").await;
+        }
+        self.0.check().await
     }
     async fn clone_src(self, ver: &str) -> SRes<()> {
         let (tag, url) = (
@@ -2235,6 +2259,14 @@ mod tests {
             )
         ))))
         .answering(empty_manifest())
+        .answering(FakeAnswer::Pid(902))
+        .answering(FakeAnswer::stdout(marked(&format!(
+            r#"{{"offset":30,"data":"{}","alive":false}}"#,
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                exit_line(1).as_bytes()
+            )
+        ))))
         .answering(FakeAnswer::stdout(marked(r#"{"ok":true}"#)));
         let app = tauri::test::mock_app();
         app.manage(rstate("h-ap", f.clone()));
