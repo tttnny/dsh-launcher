@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-launcher"
-version = "0.0.1-rc.10"
+version = "0.0.1-rc.11"
 dependencies = [
  "base64 0.22.1",
  "chrono",
