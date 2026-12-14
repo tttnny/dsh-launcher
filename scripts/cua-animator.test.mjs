@@ -4,7 +4,13 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import prepare from '../src-tauri/src/cua-animator.cjs'
 
-test('动画仅在支持的平台为当前版本补建一次', (t) => {
+for (const parent of ['dsh-web-app', 'dsh-cua-bundle']) {
+  test(`${parent} 仅在支持的平台为当前版本补建一次动画`, (t) => {
+    checkAnimator(t, parent)
+  })
+}
+
+function checkAnimator(t, parent) {
   mkdirSync('tmp', { recursive: true })
   const root = mkdtempSync(resolve('tmp/cua-test-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -12,7 +18,7 @@ test('动画仅在支持的平台为当前版本补建一次', (t) => {
     prepare(root, version, platform, 'arm64', run)
   const skip = () => assert.fail('应跳过构建')
   let dir = root
-  for (const name of ['dsh', 'dsh-cua-bundle', 'dsh-cua-animations']) {
+  for (const name of ['dsh', parent, 'dsh-cua-animations']) {
     dir = join(dir, 'node_modules', '@deepseek-ai', name)
     mkdirSync(dir, { recursive: true })
     writeFileSync(
@@ -53,4 +59,4 @@ test('动画仅在支持的平台为当前版本补建一次', (t) => {
     assert.deepEqual(calls, [['--check-toolchain'], []])
     check(platform, skip)
   }
-})
+}
