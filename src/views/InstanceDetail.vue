@@ -14,6 +14,7 @@ import {
 } from '@/composables'
 import { I, B, C, S, R, M, N, E, St, PP, type MenuItem } from '@/components/ui'
 import PluginPanel from '@/components/PluginPanel.vue'
+import LaunchAddressField from '@/components/LaunchAddressField.vue'
 import avatar from '@/assets/launcher-icon.png'
 
 const [route, router, store] = [useRoute(), useRouter(), useLauncherStore()]
@@ -142,8 +143,20 @@ const menuItems = c<MenuItem[]>(() => [
     run: () => act.confirmDelete(inst.value),
   },
 ])
+const launchAddrLabel = c(() => {
+  const i = inst.value
+  if (!i || !i.launch_address_mode || i.launch_address_mode === 'default')
+    return ''
+  const v = i.launch_address_value?.trim()
+  if (i.launch_address_mode === 'tailscale')
+    return v ? `Tailscale（${v}）` : 'Tailscale（自动探测）'
+  return `自定义（${v ?? ''}）`
+})
 const infoRows = c(() => [
   ['端口', String(inst.value?.port ?? '自动分配'), '', 'mono'],
+  ...(launchAddrLabel.value
+    ? [['启动地址', launchAddrLabel.value, '', 'mono']]
+    : []),
   ['Profile', activeProf.value || '未选择', '', 'mono'],
   [
     '机器',
@@ -175,6 +188,9 @@ const f = reactive({
   home: '',
   prof: undefined as string | undefined,
   port: '',
+  laMode: 'default' as 'default' | 'tailscale' | 'custom',
+  laValue: '',
+  laValid: true,
   env: [] as { key: string; value: string }[],
 })
 const baseSnap = ref('')
@@ -198,6 +214,8 @@ const snap = () =>
     f.home,
     f.prof || null,
     f.port.trim(),
+    f.laMode,
+    f.laMode === 'default' ? '' : f.laValue.trim(),
     Object.entries(envObj()).sort(([a], [b]) => a.localeCompare(b)),
   ])
 const dirty = c(() => snap() !== baseSnap.value)
@@ -227,6 +245,13 @@ function resetForm() {
     home: i.home_id,
     prof: i.default_profile ?? undefined,
     port: i.port != null ? String(i.port) : '',
+    laMode:
+      i.launch_address_mode === 'tailscale' ||
+      i.launch_address_mode === 'custom'
+        ? i.launch_address_mode
+        : 'default',
+    laValue: i.launch_address_value ?? '',
+    laValid: true,
     env: Object.entries(i.env_overrides ?? {}).map(([key, value]) => ({
       key,
       value,
@@ -246,6 +271,10 @@ const saveAct = useAction(async () => {
   const name = f.name.trim()
   if (!name) throw new Error('实例名称不能为空')
   if (!envValid.value) throw new Error('请修正环境变量后再保存')
+  if (!f.laValid)
+    throw new Error(
+      '请检查启动地址配置（Tailscale 地址不可用时请手填 100.x.x.x）',
+    )
   const port = f.port.trim() ? Number(f.port.trim()) : null
   if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))
     throw new Error('端口需在 1–65535 之间，留空表示自动分配')
@@ -257,6 +286,9 @@ const saveAct = useAction(async () => {
     home_id: f.home,
     default_profile: f.prof || null,
     port,
+    launch_address_mode: f.laMode === 'default' ? null : f.laMode,
+    launch_address_value:
+      f.laMode === 'default' ? null : f.laValue.trim() || null,
     env_overrides: envObj(),
   }
   const out = await api.updateInstance(inp, i.host_id)
@@ -483,6 +515,13 @@ watch(
               inputmode="numeric"
               placeholder="自动分配"
           /></R>
+          <LaunchAddressField
+            v-model:mode="f.laMode"
+            v-model:value="f.laValue"
+            v-model:validity="f.laValid"
+            :host-id="hid"
+            :port="f.port"
+          />
           <R l="环境变量覆写" class="env-row">
             <div class="field-value env-field">
               <div v-for="(r, idx) in f.env" :key="idx" class="env-line">
@@ -529,7 +568,10 @@ watch(
           }}</span>
           <div class="inline">
             <B v="q" :off="!dirty || saveAct.on" @click="resetForm">还原</B>
-            <B v="p" :off="!dirty || saveAct.on || !envValid" @click="save"
+            <B
+              v="p"
+              :off="!dirty || saveAct.on || !envValid || !f.laValid"
+              @click="save"
               >保存</B
             >
           </div>

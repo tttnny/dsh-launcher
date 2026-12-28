@@ -58,10 +58,9 @@ test('plugin state, remote protocol, and DSH invocation boundaries stay centrali
       f,
     )
   }
-  const blk = prod('src-tauri/src/launch.rs').match(
-    /pub fn instance_flags[\s\S]*?\n\}/,
-  )?.[0]
-  assert.ok(blk && !blk.includes('"--host"'))
+  const launch = prod('src-tauri/src/launch.rs')
+  assert.ok(launch.includes('"--host"'))
+  assert.ok(launch.includes('address_overlay_yaml'))
 })
 
 test('verify.sh is the single verification gate and all shell scripts parse cleanly', () => {

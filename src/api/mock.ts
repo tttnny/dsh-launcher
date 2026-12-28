@@ -701,12 +701,37 @@ export async function mockCall<R>(cmd: string, a?: Args): Promise<R> {
         )
       )
         fail('同名实例已存在')
-      if (cur.home_id !== inp.home_id && isOn(db.running[inp.id]))
-        fail('请先停止实例，再更改数据目录')
       const p = inp.port
       const okP =
         typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535
-      const next = { ...inp, port: okP ? p : null, host_id: cur.host_id }
+      const nextLaValue = (inp.launch_address_value ?? '').trim() || null
+      const runOn = isOn(db.running[inp.id])
+      if (cur.home_id !== inp.home_id && runOn)
+        fail('请先停止实例，再更改数据目录')
+      if (
+        runOn &&
+        (cur.launch_address_mode !==
+          (inp.launch_address_mode === 'tailscale' ||
+          inp.launch_address_mode === 'custom'
+            ? inp.launch_address_mode
+            : null) ||
+          cur.launch_address_value !== nextLaValue)
+      )
+        fail('请先停止实例，再更改启动地址')
+      const laMode =
+        inp.launch_address_mode === 'tailscale' ||
+        inp.launch_address_mode === 'custom'
+          ? inp.launch_address_mode
+          : null
+      const next = {
+        ...inp,
+        port: okP ? p : null,
+        host_id: cur.host_id,
+        launch_address_mode: laMode,
+        launch_address_value: laMode
+          ? (inp.launch_address_value ?? '').trim() || null
+          : null,
+      }
       db.instances = db.instances.map((i) => (i.id === inp.id ? next : i))
       return saveDb(db, next) as R
     }
@@ -729,6 +754,90 @@ export async function mockCall<R>(cmd: string, a?: Args): Promise<R> {
     case 'rename_profile':
     case 'delete_profile':
       return mutateProf(db, cmd, a) as R
+    case 'preview_launch_address': {
+      const mode = String(a?.mode ?? 'default')
+      const val = String(a?.value ?? '').trim()
+      const port = typeof a?.port === 'number' && a.port > 0 ? a.port : 3088
+      const base = {
+        mode,
+        tailscale_ip: null,
+        tailscale_error: null,
+        bind_host: null,
+        public_url: null,
+        trusted_hosts: [] as string[],
+        access_host: null,
+        listen_port: null as number | null,
+        error: null as string | null,
+      }
+      if (mode === 'default') return { ...base, access_host: '127.0.0.1' } as R
+      if (mode === 'tailscale') {
+        const tsBackend = (
+          globalThis as unknown as { __mockTailscaleBackend?: string }
+        ).__mockTailscaleBackend
+        if (!val && tsBackend && tsBackend !== 'Running') {
+          return {
+            ...base,
+            tailscale_error: `Tailscale 未连接（当前状态 ${tsBackend}），请先开启 Tailscale 或在输入框手动填写 100.x.x.x 地址`,
+          } as R
+        }
+        const ip = val || '100.101.102.103'
+        if (
+          val &&
+          !/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(val)
+        )
+          return {
+            ...base,
+            error: `「${val}」不是 Tailscale IPv4 地址（应在 100.64.0.0 到 100.127.255.255 之间），请核对`,
+          } as R
+        return {
+          ...base,
+          tailscale_ip: ip,
+          bind_host: ip,
+          access_host: ip,
+          listen_port: port,
+          public_url: `http://${ip}:${port}/`,
+        } as R
+      }
+      if (!val) return { ...base, error: '启动地址不能为空' } as R
+      if (val.startsWith('http://') || val.startsWith('https://')) {
+        try {
+          const u = new URL(val)
+          if (u.hostname === 'localhost')
+            throw new Error(
+              '对外地址不能是 localhost：跨设备访问请填写局域网/公网 IP 或域名',
+            )
+          if (!u.pathname.endsWith('/')) u.pathname += '/'
+          return {
+            ...base,
+            public_url: u.toString(),
+            access_host: u.hostname.replace(/^\[|\]$/g, ''),
+            listen_port: port,
+          } as R
+        } catch (e) {
+          return {
+            ...base,
+            error: e instanceof Error ? e.message : '无效的对外地址',
+          } as R
+        }
+      }
+      const m =
+        val.match(/^\[([^\]]+)\](?::(\d+))?$/) ||
+        val.match(/^([^:]+)(?::(\d+))?$/)
+      if (!m) return { ...base, error: '无效的地址格式' } as R
+      const h = m[1]
+      if (h === '0.0.0.0' || h === '::' || h === 'localhost')
+        return { ...base, error: '监听地址不能是通配地址或 localhost' } as R
+      const p2 = m[2] ? Number(m[2]) : port
+      const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')
+      return {
+        ...base,
+        bind_host: isIp ? h : null,
+        public_url: isIp ? null : `http://${h}:${p2}/`,
+        trusted_hosts: isIp ? [] : [h],
+        access_host: h,
+        listen_port: p2,
+      } as R
+    }
     case 'start_instance': {
       const [id, profile] = [str('id'), str('profile')]
       if (isOn(db.running[id])) fail('实例已在运行')
@@ -740,11 +849,31 @@ export async function mockCall<R>(cmd: string, a?: Args): Promise<R> {
       setTimeout(() => {
         const cur = loadDb()
         if (cur.running[id]?.state !== 'starting') return
+        const hostPart = (fallback: string) => {
+          const mode = inst.launch_address_mode
+          const val = (inst.launch_address_value ?? '').trim()
+          if (!mode || mode === 'default') return fallback
+          if (mode === 'tailscale') {
+            const ip = val || '100.101.102.103'
+            return `http://${ip}:${rem ? 3080 : 3088}/?token=demo-token-launch-address`
+          }
+          if (val.startsWith('http://') || val.startsWith('https://')) {
+            const u = new URL(val.endsWith('/') ? val : val + '/')
+            u.searchParams.set('token', 'demo-token-launch-address')
+            return u.toString()
+          }
+          const [h, p] = val.includes(']') ? [val, ''] : val.split(':')
+          const bare = h.replace(/^\[|\]$/g, '')
+          const url = `http://${bare.includes(':') ? '[' + bare + ']' : bare}:${p || (rem ? 3080 : 3088)}/?token=demo-token-launch-address`
+          return url
+        }
         const url = rem
-          ? 'http://127.0.0.1:41080/?token=demo-token-remote-instance'
-          : `http://127.0.0.1:${30000 + Math.floor(Math.random() * 20000)}`
+          ? hostPart('http://127.0.0.1:41080/?token=demo-token-remote-instance')
+          : hostPart(
+              `http://127.0.0.1:${30000 + Math.floor(Math.random() * 20000)}`,
+            )
         const remote_url = rem
-          ? 'http://127.0.0.1:3080/?token=demo-token-remote-instance'
+          ? hostPart('http://127.0.0.1:3080/?token=demo-token-remote-instance')
           : null
         const next = (cur.running[id] = mkSt(id, 'running', {
           url,

@@ -79,12 +79,51 @@ pub fn instance_env_for(
     }
     Ok(env)
 }
-pub fn instance_flags(profile: &str, web_port: Option<u16>, no_open: bool) -> Vec<String> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchAddressArgs {
+    pub bind_host: Option<String>,
+    pub public_url: Option<String>,
+    pub trusted_hosts: Vec<String>,
+    pub patch_file: Option<String>,
+}
+
+pub fn supports_flag(raw: &str, flag: &str) -> bool {
+    raw.contains(flag)
+}
+pub fn web_app_supports_flag(vdir: &Path, flag: &str) -> bool {
+    std::fs::read_to_string(web_app_startup_for_layout(vdir, is_repo_checkout(vdir)))
+        .is_ok_and(|s| supports_flag(&s, flag))
+}
+pub fn address_overlay_yaml(bind_host: &str, port: u16) -> String {
+    format!("- id: webserver\n  config:\n    host: '{bind_host}'\n    port: {port}\n")
+}
+pub fn instance_flags(
+    profile: &str,
+    web_port: Option<u16>,
+    no_open: bool,
+    addr: Option<&LaunchAddressArgs>,
+) -> Vec<String> {
     let mut args = vec!["--profile".into(), profile.into()];
+    if let Some(a) = addr.filter(|_| web_port.is_some()) {
+        if let Some(pf) = &a.patch_file {
+            args.extend(["--patch".into(), pf.clone()]);
+        }
+    }
     if let Some(p) = web_port {
         args.extend(["--port".into(), p.to_string()]);
         if no_open {
             args.push("--no-open".into());
+        }
+        if let Some(a) = addr {
+            if let Some(h) = &a.bind_host {
+                args.extend(["--host".into(), h.clone()]);
+            }
+            if let Some(u) = &a.public_url {
+                args.extend(["--public-url".into(), u.clone()]);
+            }
+            for th in &a.trusted_hosts {
+                args.extend(["--trusted-host".into(), th.clone()]);
+            }
         }
     }
     args
@@ -94,12 +133,14 @@ pub fn instance_command(
     vdir: &Path,
     profile: &str,
     port: Option<u16>,
+    addr: Option<&LaunchAddressArgs>,
 ) -> Result<Command, String> {
     let mut cmd = dsh_base(node, vdir)?;
     cmd.args(instance_flags(
         profile,
         port,
         port.is_some() && web_app_supports_no_open(vdir),
+        addr,
     ));
     Ok(cmd)
 }
@@ -109,9 +150,10 @@ pub fn instance_argv(
     profile: &str,
     port: Option<u16>,
     no_open: bool,
+    addr: Option<&LaunchAddressArgs>,
 ) -> Vec<String> {
     let mut out = vec![pstr(node), pstr(bin)];
-    out.extend(instance_flags(profile, port, no_open));
+    out.extend(instance_flags(profile, port, no_open, addr));
     out
 }
 fn boot_flags(port: u16) -> Vec<String> {
@@ -192,13 +234,59 @@ mod tests {
     use crate::test_support::{self as ts, TempDir};
 
     #[test]
+    fn launch_address_args_build_expected_flags() {
+        let plan = LaunchAddressArgs {
+            bind_host: Some("100.64.5.6".into()),
+            public_url: None,
+            trusted_hosts: Vec::new(),
+            patch_file: None,
+        };
+        assert_eq!(
+            instance_flags("web", Some(3088), true, Some(&plan)),
+            vec![
+                "--profile",
+                "web",
+                "--port",
+                "3088",
+                "--no-open",
+                "--host",
+                "100.64.5.6"
+            ]
+        );
+        assert_eq!(
+            instance_flags("web", None, false, Some(&plan)),
+            vec!["--profile", "web"]
+        );
+        let domain_plan = LaunchAddressArgs {
+            bind_host: None,
+            public_url: Some("http://app.example.com:3088/".into()),
+            trusted_hosts: vec!["app.example.com".into()],
+            patch_file: Some("/tmp/ov.yml".into()),
+        };
+        let argv = instance_argv(
+            Path::new("node"),
+            Path::new("bin.js"),
+            "web",
+            Some(3088),
+            true,
+            Some(&domain_plan),
+        );
+        let s = argv.join(" ");
+        assert!(s.contains("--patch /tmp/ov.yml --port 3088 --no-open --public-url http://app.example.com:3088/ --trusted-host app.example.com"), "{s}");
+        assert_eq!(
+            address_overlay_yaml("100.64.5.6", 3088),
+            "- id: webserver\n  config:\n    host: '100.64.5.6'\n    port: 3088\n"
+        );
+    }
+
+    #[test]
     fn launch_bins_flags_env_and_wrapper_work() {
         let d = TempDir::new("launch");
         assert!(!version_bin_ready(&d.0));
         d.write("node_modules/@deepseek-ai/dsh/lib/bin.js", "ok");
         assert!(version_bin_ready(&d.0));
         assert_eq!(
-            instance_flags("web", Some(3000), true),
+            instance_flags("web", Some(3000), true, None),
             vec!["--profile", "web", "--port", "3000", "--no-open"]
         );
         assert!(!instance_argv(
@@ -206,7 +294,8 @@ mod tests {
             Path::new("bin.js"),
             "web",
             Some(3000),
-            false
+            false,
+            None
         )
         .contains(&"--host".into()));
         assert!(

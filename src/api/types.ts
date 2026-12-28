@@ -40,7 +40,20 @@ export type DshInstance = R<'id' | 'name' | 'version_id' | 'home_id'> &
     host_id?: S
     env_overrides: R<S>
     port?: N | null
+    launch_address_mode?: 'default' | 'tailscale' | 'custom' | null
+    launch_address_value?: O
   }
+export type LaunchAddressPreview = {
+  mode: S
+  tailscale_ip: O
+  tailscale_error: O
+  bind_host: O
+  public_url: O
+  trusted_hosts: S[]
+  access_host: O
+  listen_port: N | null
+  error: O
+}
 export type DshInstanceView = DshInstance & { version_name: O }
 export type InstanceLocation = R<
   'host_id' | 'host_name' | 'ssh_target' | 'path' | 'command'

@@ -50,6 +50,17 @@ pub(crate) fn web_listen_ip(home: &Path, prof: &str) -> Result<IpAddr, String> {
     }
     Ok(addr)
 }
+
+pub(crate) fn patch_has_webserver_host(raw: &str) -> bool {
+    let Ok(Some(rows)) = serde_yaml::from_str::<Option<Vec<serde_yaml::Value>>>(raw) else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row.get("id").and_then(serde_yaml::Value::as_str) == Some("webserver")
+            && row.get("config").and_then(|c| c.get("host")).is_some()
+    })
+}
+
 const LAN_BEGIN: &str = "# --- remote-web-ui lan-bind block (managed - do not edit) ---";
 const LAN_END: &str = "# --- end remote-web-ui lan-bind block ---";
 fn rewrite_port(raw: &str, port: &str, mut track: impl FnMut(&str, &mut bool) -> bool) -> String {

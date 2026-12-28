@@ -4,7 +4,7 @@ use crate::config::{
     InstanceState as S, InstanceStatus, LOCAL_HOST_ID,
 };
 pub use crate::launch::instance_env as build_env;
-use crate::launch::{version_bin, version_bin_ready};
+use crate::launch::{version_bin, version_bin_ready, LaunchAddressArgs};
 use crate::profile::{self, profile_dir};
 use crate::remote::{self, StopOutcome};
 use crate::ssh::{HostError, HostErrorKind, RemoteHost};
@@ -187,6 +187,7 @@ pub struct RunningInstance {
     pub(crate) local_pid: Option<i32>,
     pub(crate) local_started_at: Option<u64>,
     pub(crate) fixed_port: Option<u16>,
+    pub access_host: Option<String>,
     pub kill: Arc<Notify>,
     pub profile: String,
     pub url: Option<String>,
@@ -208,6 +209,7 @@ pub struct RemoteRun {
     pub host_id: String,
     pub host: RemoteHost,
     pub remote_url: Option<String>,
+    pub access_host: Option<String>,
     pub pid: i32,
     pub started_at: Option<u64>,
     pub data_dir: PathBuf,
@@ -230,6 +232,7 @@ impl RemoteRun {
             host_id: host.id.clone(),
             host: rh,
             remote_url: None,
+            access_host: None,
             pid,
             started_at,
             data_dir: dd,
@@ -735,6 +738,59 @@ fn remember_url(dir: &Path, id: &str, url: &str, prof: &str) {
 fn forget_url(dir: &Path, id: &str) {
     edit_local_running(dir, |m| m.remove(id).is_some());
 }
+pub(crate) fn local_profile_is_web(home: &Path, prof: &str) -> bool {
+    let Some(dir) = profile_dir(home, prof).ok() else {
+        return prof == "web";
+    };
+    match fs::read_to_string(dir.join("package.json")) {
+        Ok(raw) => is_web_manifest(prof, Some(&raw)),
+        Err(e) if e.kind() == ErrorKind::NotFound => is_web_manifest(prof, None),
+        Err(_) => prof == "web",
+    }
+}
+pub(crate) fn remote_pkg_is_web(bytes: Option<&[u8]>) -> bool {
+    is_web_manifest("web", bytes.map(String::from_utf8_lossy).as_deref())
+}
+fn plan_bind_ip(plan: &crate::launch_address::AddressPlan) -> Option<IpAddr> {
+    plan.bind_host.as_deref()?.parse::<IpAddr>().ok()
+}
+fn port_free_on(ip: IpAddr, port: u16) -> bool {
+    TcpListener::bind(SocketAddr::new(ip, port)).is_ok()
+}
+struct ResolvedAddr {
+    plan: crate::launch_address::AddressPlan,
+    port: u16,
+    args: LaunchAddressArgs,
+}
+fn build_launch_args(
+    plan: &crate::launch_address::AddressPlan,
+    supports_host: bool,
+    supports_pub: bool,
+    supports_trust: bool,
+) -> LaunchAddressArgs {
+    LaunchAddressArgs {
+        bind_host: if supports_host {
+            plan.bind_host.clone()
+        } else {
+            None
+        },
+        public_url: if supports_pub {
+            plan.public_url.clone()
+        } else {
+            None
+        },
+        trusted_hosts: if supports_trust {
+            plan.trusted_hosts.clone()
+        } else {
+            Vec::new()
+        },
+        patch_file: if supports_host {
+            Some("needed".into())
+        } else {
+            None
+        },
+    }
+}
 fn is_web_manifest(prof: &str, doc: Option<&str>) -> bool {
     doc.map_or(prof == "web", |raw| {
         serde_json::from_str::<serde_json::Value>(raw)
@@ -757,7 +813,15 @@ fn local_web_port(home: Option<&Path>, prof: &str, fixed: Option<u16>) -> Res<Op
     };
     Ok(web.then(|| fixed.unwrap_or(0)))
 }
-fn local_web_addr(home: Option<&Path>, prof: &str, port: u16) -> Res<SocketAddr> {
+fn local_web_addr(
+    home: Option<&Path>,
+    prof: &str,
+    port: u16,
+    override_ip: Option<IpAddr>,
+) -> Res<SocketAddr> {
+    if let Some(ip) = override_ip {
+        return Ok(SocketAddr::new(ip, port));
+    }
     let ip = match home {
         Some(h) => profile::web_listen_ip(h, prof)
             .map_err(|e| format!("无法确认端口状态（端口 {port}）：{e}"))?,
@@ -1055,6 +1119,15 @@ async fn repair_remote_addr(s: &AppState, id: &str, prof: &str, run: &RemoteRun)
     cur.remote_url = Some(rurl.clone());
     Some(rurl)
 }
+fn needs_direct_url(run: &RemoteRun) -> bool {
+    let Some(ah) = run.access_host.as_deref() else {
+        return false;
+    };
+    match ah.parse::<IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => !ah.eq_ignore_ascii_case("localhost"),
+    }
+}
 async fn publish_remote_url(
     s: &AppState,
     id: &str,
@@ -1063,7 +1136,11 @@ async fn publish_remote_url(
     ident: Option<&Arc<Notify>>,
     chg: &str,
 ) -> Res<String> {
-    let reach = crate::tunnel::reachable_url(s, &run.host, rurl).await;
+    let reach: Result<String, String> = if needs_direct_url(run) {
+        Ok(rurl.to_string())
+    } else {
+        crate::tunnel::reachable_url(s, &run.host, rurl).await
+    };
     let mut r = s.run().await;
     let e = r
         .get_mut(id)
@@ -1166,6 +1243,7 @@ async fn write_remote_warn(s: &AppState, rh: &RemoteHost, path: &Path, body: Str
         crate::log_warn!("{what}（{p}）: {e}");
     }
 }
+#[cfg(test)]
 pub(crate) async fn spawn_remote_instance(
     s: &AppState,
     cfg: &Config,
@@ -1173,6 +1251,17 @@ pub(crate) async fn spawn_remote_instance(
     inst: &DshInstance,
     ver: &DshVersion,
     prof: &str,
+) -> Res<(RemoteRun, u64)> {
+    spawn_remote_instance_with(s, cfg, host, inst, ver, prof, None).await
+}
+async fn spawn_remote_instance_with(
+    s: &AppState,
+    cfg: &Config,
+    host: &Host,
+    inst: &DshInstance,
+    ver: &DshVersion,
+    prof: &str,
+    launch: Option<&ResolvedAddr>,
 ) -> Res<(RemoteRun, u64)> {
     let ((rh, dd), dn) = (remote_parts(host, &s.data_dir)?, &host.display_name);
     let (bin, co) = remote_version_bin(s, &rh, ver).await?;
@@ -1221,7 +1310,17 @@ pub(crate) async fn spawn_remote_instance(
         txt(next(pdir.is_some())),
     );
     let is_web = is_web_manifest(prof, pdoc.as_deref());
-    let web_port = is_web.then(|| inst.port.unwrap_or(0));
+    let web_port = is_web.then(|| {
+        launch
+            .map(|l| l.port)
+            .unwrap_or_else(|| inst.port.unwrap_or(0))
+    });
+    let mut launch_args = launch.map(|l| l.args.clone()).unwrap_or_default();
+    if launch_args.bind_host.is_some()
+        && !profile::patch_has_webserver_host(&patch_doc.clone().unwrap_or_default())
+    {
+        launch_args.patch_file = None;
+    }
     if let (true, Some(p), Some(raw)) = (is_web, patch.as_deref(), patch_doc.as_deref()) {
         let upd = profile::set_lan_bind_port(raw, inst.port.unwrap_or(0));
         if upd != raw {
@@ -1266,13 +1365,46 @@ pub(crate) async fn spawn_remote_instance(
             .into_iter()
             .map(|(k, v)| format!("{k}={v}")),
     );
+    if let (Some(bind), Some(p)) = (
+        launch_args
+            .patch_file
+            .as_ref()
+            .and(launch_args.bind_host.as_deref()),
+        web_port,
+    ) {
+        let _ = bind;
+        let pf = pstr(
+            &dd.join("run")
+                .join(format!("launch-{}-{p}.patch.yml", inst.id)),
+        );
+        let body =
+            crate::launch::address_overlay_yaml(launch_args.bind_host.as_deref().unwrap_or(""), p);
+        if let Some(parent) = Path::new(&pf).parent() {
+            let mkdir_cmd = format!("mkdir -p {}", remote::quote(&pstr(parent)));
+            let _ = s
+                .tr()
+                .run(&rh, crate::ssh::RemoteCall::new(mkdir_cmd))
+                .await;
+        }
+        s.tr()
+            .write_file(&rh, &pf, body.into_bytes())
+            .await
+            .map_err(|e| format!("写入远端监听地址配置文件失败：{e}"))?;
+        launch_args.patch_file = Some(pf);
+    }
     argv.extend(crate::launch::instance_argv(
-        &node, &bin, prof, web_port, no_open,
+        &node,
+        &bin,
+        prof,
+        web_port,
+        no_open,
+        Some(&launch_args),
     ));
     let log = remote_instance_log_path(&dd, &inst.id);
     let (pid, st, offset) =
         spawn_remote_proc(s, host, &rh, &node, argv, &log, Some(&pdirs)).await?;
-    let run = RemoteRun::of(host, rh, dd, &inst.id, pid, st);
+    let mut run = RemoteRun::of(host, rh, dd, &inst.id, pid, st);
+    run.access_host = launch.and_then(|l| l.plan.access_host.clone());
     let val = rec_json(prof, pid, st, None);
     warn_mutate_recs(
         s,
@@ -2030,6 +2162,7 @@ impl<R: Runtime> Ctx<'_, R> {
             return;
         }
         let local = match run.remote_url.as_deref() {
+            Some(u) if needs_direct_url(&run) => Some(u.to_string()),
             Some(u) => crate::tunnel::reachable_url(self.1, &run.host, u)
                 .await
                 .map_err(|e| crate::log_warn!("实例 {id} 的端口转发没建起来：{e}"))
@@ -2136,10 +2269,14 @@ impl<R: Runtime> Ctx<'_, R> {
             },
         )
         .await;
-        let local = crate::tunnel::reachable_url(self.1, &run.host, &rurl)
-            .await
-            .map_err(|e| crate::log_warn!("实例 {id} 的端口转发没建起来：{e}"))
-            .ok();
+        let local = if needs_direct_url(run) {
+            Some(rurl.clone())
+        } else {
+            crate::tunnel::reachable_url(self.1, &run.host, &rurl)
+                .await
+                .map_err(|e| crate::log_warn!("实例 {id} 的端口转发没建起来：{e}"))
+                .ok()
+        };
         let Ok(_lc) = lock_lifecycle(self.1).await else {
             return false;
         };
@@ -2244,12 +2381,26 @@ impl<R: Runtime> Ctx<'_, R> {
             &host.display_name,
             &inst.id,
         );
-        if let Some(p) = inst.port {
+        let plan = crate::launch_address::resolve_plan_for_instance(
+            self.1,
+            host,
+            inst,
+            prof,
+            cfg.home_path(&inst.home_id),
+        )
+        .await?;
+        let addr_custom =
+            plan.bind_host.is_some() || plan.public_url.is_some() || !plan.trusted_hosts.is_empty();
+        let mut rem_inst = inst.clone();
+        if addr_custom && plan.explicit_port.is_some() && inst.port.is_none() {
+            rem_inst.port = plan.explicit_port;
+        }
+        if let Some(p) = rem_inst.port {
             check_fixed_port(self.1, id, Some(&rh.target), p).await?;
         }
         self.emit_s(id, S::Starting, Some(prof.into()));
         let res = async {
-            match check_remote(self.1, inst, host, false).await {
+            match check_remote(self.1, &rem_inst, host, false).await {
                 Verdict::Running(pid, st, url, rp) => {
                     self.host(&host.id, None);
                     let mut run = RemoteRun::of(host, rh, dd, id, pid, st);
@@ -2275,9 +2426,19 @@ impl<R: Runtime> Ctx<'_, R> {
                     bail!("无法确认「{dn}」上的端口状态，已停止启动：{r}");
                 }
             }
-            let (run, offset) = spawn_remote_instance(self.1, cfg, host, inst, ver, prof).await?;
+            let resolved = if addr_custom {
+                let wp = rem_inst.port.unwrap_or(0);
+                Some(ResolvedAddr {
+                    port: wp,
+                    args: build_launch_args(&plan, true, true, true),
+                    plan: plan.clone(),
+                })
+            } else {
+                None
+            };
+            let (run, offset) = spawn_remote_instance_with(self.1, cfg, host, &rem_inst, ver, prof, resolved.as_ref()).await?;
             crate::log_info!("实例 {id} 已在「{dn}」上拉起（pid {}，profile: {prof}）", run.pid);
-            let mut e = RunningInstance::new(&inst.home_id, prof, inst.port);
+            let mut e = RunningInstance::new(&inst.home_id, prof, rem_inst.port);
             e.remote = Some(run.clone());
             if let Err(e) = self.register_running(id, e).await {
                 crate::log_warn!("实例 {id} 在「{dn}」上已拉起，但登记运行状态失败：{e}");
@@ -2311,21 +2472,61 @@ impl<R: Runtime> Ctx<'_, R> {
             "版本 {vv} 安装不完整（缺少 {bd}），请重新安装"
         );
         let home = cfg.home_path(&inst.home_id);
-        let web_port = local_web_port(home, prof, inst.port)?;
-        let pinned = inst
-            .port
-            .filter(|_| web_port.is_some())
-            .map(|p| local_web_addr(home, prof, p))
-            .transpose()?;
+        let web_base = local_web_port(home, prof, inst.port)?;
+        let plan = if web_base.is_some() {
+            crate::launch_address::resolve_plan_for_instance(
+                self.1,
+                &Host::local(),
+                inst,
+                prof,
+                None,
+            )
+            .await?
+        } else {
+            crate::launch_address::plan_for_selection(
+                &crate::launch_address::LaunchAddressSelection::Default,
+                0,
+                None,
+            )?
+        };
+        let addr_custom =
+            plan.bind_host.is_some() || plan.public_url.is_some() || !plan.trusted_hosts.is_empty();
+        let bind_ip = plan_bind_ip(&plan);
+        let plan_port = plan.listen_port(inst.port);
+        if let Some(ip) = bind_ip {
+            if !port_free_on(ip, 0) {
+                bail!("无法在本机绑定所选监听地址 {ip}：请确认本机网卡或 Tailscale 接口已启用并拥有该地址");
+            }
+        }
+        let web_port = if addr_custom {
+            Some(plan_port)
+        } else {
+            web_base
+        };
+        let port_for_bind = web_port.unwrap_or(0);
+        let pinned = if addr_custom && port_for_bind != 0 {
+            let ip = bind_ip.unwrap_or(IpAddr::from([127, 0, 0, 1]));
+            Some(local_web_addr(home, prof, port_for_bind, Some(ip))?)
+        } else {
+            inst.port
+                .filter(|_| web_port.is_some())
+                .map(|p| local_web_addr(home, prof, p, None))
+                .transpose()?
+        };
         if let Some(addr) = pinned {
             check_fixed_port(self.1, id, None, addr.port()).await?;
             match TcpListener::bind(addr) {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::AddrInUse => {
-                    return self.adopt_occupied_local(inst, prof, addr).await
+                    if !addr_custom {
+                        return self.adopt_occupied_local(inst, prof, addr).await;
+                    }
+                    bail!("本机监听地址 {addr} 已被占用，请修改端口后重试");
                 }
                 Err(e) => bail!("无法确认端口状态（{addr}）：{e}"),
             }
+        } else if addr_custom {
+            check_fixed_port(self.1, id, None, plan_port).await?;
         }
         if let (Some(h), Some(port)) = (home, web_port) {
             if let Err(e) = profile::assert_profile_lan_bind_port(h, prof, port) {
@@ -2354,7 +2555,37 @@ impl<R: Runtime> Ctx<'_, R> {
             }
         }
         let node = crate::runtime::node_for_spawn_checked_for(self.1, None).await?;
-        let mut cmd = crate::launch::instance_command(&node, &ver.dir, prof, web_port)?;
+        let mut launch_args = build_launch_args(
+            &plan,
+            crate::launch::web_app_supports_flag(&ver.dir, "--host"),
+            crate::launch::web_app_supports_flag(&ver.dir, "--public-url"),
+            crate::launch::web_app_supports_flag(&ver.dir, "--trusted-host"),
+        );
+        if launch_args.bind_host.is_some() {
+            let patch_raw = home
+                .and_then(|h| profile_dir(h, prof).ok())
+                .and_then(|d| fs::read_to_string(d.join("cordis.patch.yml")).ok());
+            if profile::patch_has_webserver_host(&patch_raw.unwrap_or_default()) {
+                let dir = self.1.data_dir.join("run");
+                fs::create_dir_all(&dir).map_err(err("创建运行配置目录失败"))?;
+                let pf = dir.join(format!("launch-{id}.patch.yml"));
+                fs::write(
+                    &pf,
+                    crate::launch::address_overlay_yaml(
+                        launch_args.bind_host.as_deref().unwrap_or(""),
+                        port_for_bind,
+                    ),
+                )
+                .map_err(err("写入监听地址配置文件失败"))?;
+                launch_args.patch_file = Some(pstr(&pf));
+            } else {
+                launch_args.patch_file = None;
+            }
+        } else {
+            launch_args.patch_file = None;
+        }
+        let mut cmd =
+            crate::launch::instance_command(&node, &ver.dir, prof, web_port, Some(&launch_args))?;
         for (k, v) in build_env(cfg, id)? {
             cmd.env(k, v);
         }
@@ -2372,9 +2603,19 @@ impl<R: Runtime> Ctx<'_, R> {
             Arc::new(Notify::new()),
         );
         self.emit_s(id, S::Starting, Some(prof.into()));
-        let mut entry = RunningInstance::new(&inst.home_id, prof, pinned.map(|a| a.port()));
+        let mut entry = RunningInstance::new(
+            &inst.home_id,
+            prof,
+            pinned
+                .map(|a| a.port())
+                .or(if addr_custom { web_port } else { None }),
+        );
         (entry.local_pid, entry.local_started_at, entry.kill) =
             (lpid, launched.map(|(_, t)| t), kill.clone());
+        entry.access_host = plan.access_host.clone();
+        if addr_custom {
+            entry.fixed_port = Some(port_for_bind);
+        }
         if let Err(e) = self.register_running(id, entry).await {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -2394,6 +2635,11 @@ impl<R: Runtime> Ctx<'_, R> {
                 (stdout, stderr),
                 pinned,
                 launched,
+                if addr_custom {
+                    Some(plan.clone())
+                } else {
+                    None
+                },
             );
             tokio::pin!(out);
             let mut done = false;
@@ -2459,6 +2705,7 @@ impl<R: Runtime> Ctx<'_, R> {
         ),
         addr: Option<SocketAddr>,
         launched: Option<(i32, u64)>,
+        custom_plan: Option<crate::launch_address::AddressPlan>,
     ) -> Option<SocketAddr> {
         let (mut out, mut err, mut ready) = (
             stdout.map(|p| BufReader::new(p).lines()),
@@ -2492,7 +2739,34 @@ impl<R: Runtime> Ctx<'_, R> {
                 return Some(a);
             }
             if let (true, Some(lp), Some(cap)) = (is_out, launched, URL_RE.captures(&line)) {
-                if let Some(u) = verify_local_ready(&cap[1], addr, lp).await {
+                let raw_u = &cap[1];
+                let (check_u, check_a, display_u) = if let Some(cp) = custom_plan.as_ref() {
+                    let p = port_of_url(raw_u).unwrap_or_else(|| cp.listen_port(None));
+                    let ip = cp
+                        .bind_host
+                        .as_deref()
+                        .and_then(|h| h.parse().ok())
+                        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+                    let hp = if ip.is_ipv6() {
+                        format!("[{ip}]")
+                    } else {
+                        ip.to_string()
+                    };
+                    let local_root = format!("http://{hp}:{p}/");
+                    let local_tok = token_of(raw_u)
+                        .map(|t| format!("{local_root}?token={t}"))
+                        .unwrap_or(local_root);
+                    let sock = cp
+                        .bind_host
+                        .as_deref()
+                        .and_then(|h| h.parse().ok())
+                        .map(|ip| SocketAddr::new(ip, p));
+                    (local_tok, sock, cp.format_url(raw_u))
+                } else {
+                    ((*raw_u).to_string(), addr, (*raw_u).to_string())
+                };
+                if verify_local_ready(&check_u, check_a, lp).await.is_some() {
+                    let u = display_u;
                     let mut r = self.1.run().await;
                     let e = r
                         .get_mut(id)
@@ -2816,7 +3090,7 @@ fn recover_local_successor<'a, R: Runtime>(
                 if !same {
                     return;
                 }
-                local_web_addr(c.home_path(&prev.home_id), prof, port)
+                local_web_addr(c.home_path(&prev.home_id), prof, port, None)
             };
             if !s.lifecycle.still_observing(&prev.id, &obs) || s.run().await.contains_key(&prev.id)
             {
@@ -2863,7 +3137,7 @@ pub async fn adopt_surviving_instances<R: Runtime>(app: &AppHandle<R>) {
                 let prof = inst_prof(i, recall(&s.data_dir, &i.id, "profile"));
                 let fixed = i
                     .port
-                    .map(|p| local_web_addr(c.home_path(&i.home_id), &prof, p))
+                    .map(|p| local_web_addr(c.home_path(&i.home_id), &prof, p, None))
                     .transpose()
                     .ok()?;
                 Some((i.clone(), prof, fixed, rem))
@@ -3170,9 +3444,9 @@ impl RunningEntry {
         Ok(())
     }
 }
-pub(crate) async fn ensure_instance_rebindable(s: &AppState, id: &str) -> Res<()> {
+pub(crate) async fn ensure_instance_rebindable_for(s: &AppState, id: &str, field: &str) -> Res<()> {
     let (inst, host) = current_instance(s, id)?.ok_or("实例不存在")?;
-    let stop = || Err("请先停止实例，再更改 DSH_HOME。".into());
+    let stop = || Err(format!("请先停止实例，再更改 {field}。"));
     if s.run().await.contains_key(id) {
         return stop();
     }
@@ -3424,6 +3698,7 @@ mod tests {
                 socket: PathBuf::from("/launcher/ssh/abc.sock"),
             },
             remote_url: None,
+            access_host: None,
             pid: 4242,
             started_at: Some(117384720),
             data_dir: PathBuf::from(REMOTE_DATA),
@@ -3863,6 +4138,77 @@ mod tests {
         assert!(err.contains("不知道它的地址") && !err.contains("未在运行"));
     }
 
+    fn local_lan_ipv4() -> Option<std::net::Ipv4Addr> {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.connect("192.0.2.1:80").ok()?;
+        match s.local_addr().ok()?.ip() {
+            IpAddr::V4(v) if !v.is_loopback() => Some(v),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_launch_address_binds_and_reports_non_loopback_host() {
+        let Some(lan_ip) = local_lan_ipv4() else {
+            return;
+        };
+        let d = LocalFx::new();
+        let vdir = d.0.join("version");
+        let startup = crate::launch::web_app_startup_for_layout(&vdir, false);
+        std::fs::create_dir_all(startup.parent().unwrap()).unwrap();
+        std::fs::write(
+            &startup,
+            "program.option('--no-open').option('--host <host>')",
+        )
+        .unwrap();
+        let node = d.0.write_exe("fake-node", "#!/usr/bin/env python3\nimport signal, json, os, socket, sys\nopen(os.environ['DSH_HOME'] + '/argv.txt', 'w').write(json.dumps(sys.argv[1:]))\nargs = sys.argv[1:]\nhost = args[args.index('--host') + 1] if '--host' in args else '127.0.0.1'\nport = int(args[args.index('--port') + 1]) if '--port' in args else 0\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((host, port))\nsrv.listen(5)\nprint(f'dsh web: http://{host}:{srv.getsockname()[1]}/?token=custom-token-123', flush=True)\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nimport time\nwhile True: time.sleep(1)\n");
+        let port = free_port();
+        let (st, mut inst) = d.fixed(port, None, "");
+        inst.launch_address_mode = Some("custom".into());
+        inst.launch_address_value = Some(lan_ip.to_string());
+        {
+            let mut c = st.config.lock().unwrap();
+            c.instances[0] = inst.clone();
+            c.hosts[0].toolchain_overrides.node = Some(node.clone());
+            c.hosts[0].toolchain.node = Some(crate::config::BoundTool {
+                path: node,
+                version: "22.0.0".into(),
+            });
+        }
+        let app = tauri::test::mock_app();
+        app.manage(st);
+        let s = app.state::<AppState>();
+        start_instance_process(app.handle(), &s, &inst.id, "web")
+            .await
+            .unwrap();
+        let expected_prefix = format!("http://{lan_ip}:");
+        let ok = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let u = s.run().await.get(&inst.id).and_then(|e| e.url.clone());
+                if let Some(u) = u {
+                    if u.starts_with(&expected_prefix) && u.contains("token=custom-token-123") {
+                        break true;
+                    }
+                }
+                sleep(ms(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            ok.is_ok(),
+            "expected running url on {lan_ip}, got {:?}",
+            s.run().await.get(&inst.id).and_then(|e| e.url.clone())
+        );
+        let argv_txt = std::fs::read_to_string(d.0.join("home/argv.txt")).unwrap_or_default();
+        assert!(
+            argv_txt.contains("--host") && argv_txt.contains(&lan_ip.to_string()),
+            "{argv_txt}"
+        );
+        stop_instance_process(app.handle(), &s, &inst.id)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn local_lifecycle_adoption_and_shutdown_work() {
         let st = lstate(vec![], vec![], FakeTransport::new());
@@ -4208,7 +4554,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        ensure_instance_rebindable(&s, &old.id).await.unwrap();
+        ensure_instance_rebindable_for(&s, &old.id, "DSH_HOME")
+            .await
+            .unwrap();
         assert!(s.run().await.contains_key(&cur.id));
         assert!(pid_alive(pid));
 
@@ -4220,7 +4568,9 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains(&port.to_string()), "unexpected error: {err}");
         }
-        assert!(ensure_instance_rebindable(&s, &old.id).await.is_err());
+        assert!(ensure_instance_rebindable_for(&s, &old.id, "DSH_HOME")
+            .await
+            .is_err());
 
         child.kill().await.unwrap();
 
