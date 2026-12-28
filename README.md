@@ -12,7 +12,7 @@ DeepSeek Harness（DSH）的桌面启动器。它把多份 DSH 版本、多个�
 - **插件**：在实例详情页的「插件」标签里查看和调整该实例使用的插件。
 - **设置**：调整启动器的全局选项。
 
-从 npm 安装 DSH 时，启动器会在目标机器上检查电脑操作动画。若当前版本缺少动画程序且提供构建脚本，启动器会尝试编译一次。macOS 需要 Swift，Windows 需要 .NET SDK。工具链缺失或编译失败时，启动器会记录提示并继续安装。启动已有实例时不会触发编译。
+从 npm 安装 DSH 时，启动器会在目标机器上检查电脑操作动画。若该版本依赖树中存在版本匹配的 `dsh-cua-animations`，但缺少对应平台的动画程序，且包内提供构建脚本，启动器会尝试编译一次。macOS 需要 Swift，Windows 需要 .NET SDK；仅在 macOS / Windows（arm64 或 x64）上补建。工具链缺失时跳过；编译失败时记录提示并继续安装。启动已有实例时不会触发补建。
 
 ## 界面
 
@@ -75,7 +75,7 @@ pnpm format          # 用 prettier 格式化代码
 
 推送到 `main` 或更新目标为 `main` 的拉取请求时，GitHub Actions 会在 macOS 上运行同一套 `pnpm verify`。同一分支或拉取请求有更新时，CI 会取消正在检查旧提交的运行。
 
-注释基线（`scripts/comment-baseline.json`）按文件记录允许保留的注释行数，只降不升；当前基线已清零，等同于硬禁止注释：任何新增注释都会让 `pnpm verify` 失败。要放宽只能在 PR 里显式运行 `node scripts/check-comments.mjs --update --allow-increase` 并说明理由。
+注释基线（`scripts/comment-baseline.json`）按文件记录允许保留的注释行数，只降不升；当前基线已清零，等同于硬禁止注释：`src/`、`src-tauri/` 源码、`scripts/` 以及 `prettier.config.mjs`、`vite.config.ts` 中的任何新增注释都会让 `pnpm verify` 失败（提交时 `pre-commit` 钩子还会对暂存改动跑同一基线、rustfmt 和 Prettier 检查）。要放宽只能在 PR 里显式运行 `node scripts/check-comments.mjs --update --allow-increase` 并说明理由。
 
 ## 目录结构
 
