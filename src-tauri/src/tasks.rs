@@ -1426,6 +1426,8 @@ async fn commit_instance(
             default_profile: dp,
             last_profile: lp,
             port: pt,
+            launch_address_mode: None,
+            launch_address_value: None,
         });
         Ok(id)
     })?;

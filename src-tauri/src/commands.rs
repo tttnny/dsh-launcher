@@ -1094,6 +1094,8 @@ pub async fn create_instance(
         default_profile: None,
         last_profile: None,
         port: None,
+        launch_address_mode: None,
+        launch_address_value: None,
     };
     state.commit(|c| {
         ensure!(
@@ -1159,8 +1161,39 @@ pub async fn update_instance(
         (h.id.clone(), c.instances[pos].home_id != input.home_id)
     };
     (input.host_id, input.port) = (hid, input.port.filter(|p| *p > 0));
-    if home_ch {
-        process::ensure_instance_rebindable(&state, &input.id).await?;
+    input.launch_address_mode = input
+        .launch_address_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default")
+        .map(str::to_string);
+    let sel = crate::launch_address::LaunchAddressSelection::from_instance(&input)?;
+    (input.launch_address_mode, input.launch_address_value) = sel.storage();
+    let (la_ch, port_ch) = {
+        let c = state.cfg();
+        let old = c.instances.iter().find(|i| i.id == input.id);
+        old.map(|o| {
+            (
+                o.launch_address_mode != input.launch_address_mode
+                    || o.launch_address_value != input.launch_address_value,
+                o.port != input.port,
+            )
+        })
+        .unwrap_or((false, false))
+    };
+    if home_ch || la_ch || port_ch {
+        let mut parts: Vec<&str> = Vec::new();
+        if home_ch {
+            parts.push("DSH_HOME");
+        }
+        if la_ch {
+            parts.push("启动地址");
+        }
+        if port_ch {
+            parts.push("监听端口");
+        }
+        let field = parts.join("和");
+        process::ensure_instance_rebindable_for(&state, &input.id, &field).await?;
     }
     state.commit(|c| {
         let (_, pos) = validate_inst_update(c, &input, host_id.as_deref())?;
@@ -1524,6 +1557,65 @@ pub async fn start_instance(
     });
     process::start_instance_process(&app, &state, &id, &profile).await
 }
+
+#[tauri::command]
+pub async fn preview_launch_address(
+    state: State<'_, AppState>,
+    host_id: Option<String>,
+    mode: String,
+    value: Option<String>,
+    port: Option<u16>,
+) -> Res<crate::launch_address::LaunchAddressPreview> {
+    let host = {
+        let c = state.cfg();
+        resolve_host(&c, host_id.as_deref())?.clone()
+    };
+    let sel = crate::launch_address::LaunchAddressSelection::parse(Some(&mode), value.as_deref())?;
+    let mut out = crate::launch_address::LaunchAddressPreview {
+        mode: sel.storage().0.unwrap_or_else(|| "default".into()),
+        ..Default::default()
+    };
+    if sel == crate::launch_address::LaunchAddressSelection::Default {
+        out.access_host = Some("127.0.0.1".into());
+        return Ok(out);
+    }
+    let (ts_ip, ts_err) = match &sel {
+        crate::launch_address::LaunchAddressSelection::Tailscale(Some(ip)) => {
+            (Some(ip.clone()), None)
+        }
+        crate::launch_address::LaunchAddressSelection::Tailscale(None) => {
+            crate::launch_address::detect_tailscale_for_host(&state, &host).await
+        }
+        crate::launch_address::LaunchAddressSelection::Custom(_)
+        | crate::launch_address::LaunchAddressSelection::Default => (None, None),
+    };
+    out.tailscale_ip = ts_ip.clone();
+    out.tailscale_error = ts_err;
+    match crate::launch_address::plan_for_selection(&sel, port.unwrap_or(0), ts_ip.as_deref()) {
+        Ok(p) => {
+            out.listen_port = Some(p.listen_port(port.filter(|p| *p > 0)));
+            out.bind_host = p.bind_host;
+            out.public_url = p.public_url;
+            out.trusted_hosts = p.trusted_hosts;
+            out.access_host = p.access_host;
+            if out.public_url.is_none()
+                && out.access_host.is_some()
+                && out.listen_port.unwrap_or(0) > 0
+            {
+                let ah = out.access_host.clone().unwrap_or_default();
+                let hp = if ah.contains(':') {
+                    format!("[{ah}]")
+                } else {
+                    ah
+                };
+                out.public_url = Some(format!("http://{hp}:{}/", out.listen_port.unwrap()));
+            }
+        }
+        Err(e) => out.error = Some(e),
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn stop_instance(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
     process::stop_instance_process(&app, &state, &id).await
@@ -2134,6 +2226,31 @@ mod tests {
         let inst = create_instance(st.clone(), "dev".into(), "v".into(), "hm".into(), None)
             .await
             .unwrap();
+        let mut bad_la = inst.clone();
+        bad_la.launch_address_mode = Some("tailscale".into());
+        bad_la.launch_address_value = Some("192.168.1.1".into());
+        assert!(update_instance(st.clone(), bad_la, None).await.is_err());
+        let mut ok_la = inst.clone();
+        ok_la.launch_address_mode = Some("tailscale".into());
+        ok_la.launch_address_value = Some(" 100.64.1.2 ".into());
+        let saved = update_instance(st.clone(), ok_la, None).await.unwrap();
+        assert_eq!(saved.launch_address_mode.as_deref(), Some("tailscale"));
+        assert_eq!(saved.launch_address_value.as_deref(), Some("100.64.1.2"));
+        let on_disk: Config = serde_json::from_str(
+            &std::fs::read_to_string(&app.state::<AppState>().config_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            on_disk
+                .instances
+                .iter()
+                .find(|i| i.id == saved.id)
+                .unwrap()
+                .launch_address_value
+                .as_deref(),
+            Some("100.64.1.2")
+        );
+
         assert_eq!(
             list_instances(st.clone(), None, Some(true)).unwrap().len(),
             2
@@ -2234,5 +2351,55 @@ mod tests {
         )
         .unwrap();
         assert!(opened && out.ends_with("a.log"));
+    }
+
+    #[tokio::test]
+    async fn running_update_rejects_with_specific_field_names() {
+        let d = TempDir::new("cmd-run-fields");
+        let inst = ts::instance("ri-f", LOCAL_HOST_ID, "v1", "h1");
+        let mut cfg = Config {
+            homes: vec![
+                ts::home("h1", LOCAL_HOST_ID, "/tmp/h1"),
+                ts::home("h2", LOCAL_HOST_ID, "/tmp/h2"),
+            ],
+            versions: vec![ts::version("v1", "1.0.0", LOCAL_HOST_ID, "/tmp/v1")],
+            instances: vec![inst.clone()],
+            ..Default::default()
+        };
+        cfg.instances[0].port = Some(3080);
+        let app = mk_app(ts::state_with(d.0.clone(), cfg, FakeTransport::new()));
+        let st = app.state::<AppState>();
+        st.run().await.insert(
+            inst.id.clone(),
+            crate::process::RunningInstance {
+                home_id: "h1".into(),
+                ..Default::default()
+            },
+        );
+
+        let mut la = inst.clone();
+        la.launch_address_mode = Some("tailscale".into());
+        la.launch_address_value = Some("100.64.1.2".into());
+        let err = update_instance(st.clone(), la, None).await.unwrap_err();
+        assert!(
+            err.contains("启动地址") && !err.contains("DSH_HOME"),
+            "{err}"
+        );
+
+        let mut pt = inst.clone();
+        pt.port = Some(3090);
+        let err = update_instance(st.clone(), pt, None).await.unwrap_err();
+        assert!(
+            err.contains("监听端口") && !err.contains("启动地址") && !err.contains("DSH_HOME"),
+            "{err}"
+        );
+
+        let mut hm = inst.clone();
+        hm.home_id = "h2".into();
+        let err = update_instance(st.clone(), hm, None).await.unwrap_err();
+        assert!(
+            err.contains("DSH_HOME") && !err.contains("启动地址"),
+            "{err}"
+        );
     }
 }

@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod doctor;
 mod launch;
+mod launch_address;
 mod native;
 mod pathlink;
 mod permissions;
@@ -257,6 +258,8 @@ pub(crate) mod test_support {
             default_profile: None,
             last_profile: None,
             port: None,
+            launch_address_mode: None,
+            launch_address_value: None,
         }
     }
     pub fn state_with(
@@ -530,6 +533,7 @@ pub fn run() {
             commands::rename_profile,
             commands::delete_profile,
             commands::start_instance,
+            commands::preview_launch_address,
             commands::stop_instance,
             commands::restart_instance,
             commands::check_instance_health,

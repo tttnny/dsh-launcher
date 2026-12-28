@@ -39,6 +39,10 @@ pub struct DshInstance {
     pub last_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_address_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_address_value: Option<String>,
 }
 pub fn user_dsh_home_id(h: &Host) -> String {
     if h.builtin {
