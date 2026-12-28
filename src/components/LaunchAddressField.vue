@@ -4,15 +4,17 @@ import { api } from '@/api'
 import type { LaunchAddressPreview } from '@/api/types'
 import { R } from '@/components/ui'
 
+type LaunchAddrMode = 'default' | 'tailscale' | 'custom'
+
 const props = defineProps<{
-  mode: 'default' | 'tailscale' | 'custom'
+  mode: LaunchAddrMode
   value: string
   hostId?: string
   port: string
   disabled?: boolean
 }>()
 const emit = defineEmits<{
-  'update:mode': ['default' | 'tailscale' | 'custom']
+  'update:mode': [LaunchAddrMode]
   'update:value': [string]
   'update:validity': [boolean]
 }>()
@@ -32,7 +34,7 @@ function isTailscaleIpv4Input(raw: string): boolean {
 }
 
 function onModeChange(v: unknown) {
-  const next = v as 'default' | 'tailscale' | 'custom'
+  const next = v as LaunchAddrMode
   emit('update:mode', next)
   if (
     next === 'tailscale' &&
@@ -116,17 +118,9 @@ watch(
   { immediate: true },
 )
 
-const errorMsg = c(() => {
-  if (props.mode === 'default') return ''
-  if (preview.value?.error) return preview.value.error
-  if (
-    props.mode === 'tailscale' &&
-    preview.value?.tailscale_error &&
-    !preview.value?.tailscale_ip
-  )
-    return ''
-  return ''
-})
+const errorMsg = c(() =>
+  props.mode === 'default' ? '' : (preview.value?.error ?? ''),
+)
 
 const showManualInput = c(
   () => props.mode === 'custom' || props.mode === 'tailscale',
@@ -147,7 +141,7 @@ const listenDesc = c(() => {
 const accessDesc = c(() => {
   if (props.mode === 'default') return '默认回环地址（含 token）'
   const pub = preview.value?.public_url
-  if (pub) return (pub.endsWith('/') ? pub : pub + '/') + '?token=…'
+  if (pub) return `${pub}?token=…`
   const ah = preview.value?.access_host
   const p = preview.value?.listen_port
   if (ah && p)

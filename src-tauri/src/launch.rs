@@ -90,9 +90,17 @@ pub struct LaunchAddressArgs {
 pub fn supports_flag(raw: &str, flag: &str) -> bool {
     raw.contains(flag)
 }
-pub fn web_app_supports_flag(vdir: &Path, flag: &str) -> bool {
+pub fn address_flag_support(raw: &str) -> (bool, bool, bool) {
+    (
+        supports_flag(raw, "--host"),
+        supports_flag(raw, "--public-url"),
+        supports_flag(raw, "--trusted-host"),
+    )
+}
+pub fn web_app_addr_flag_support(vdir: &Path) -> (bool, bool, bool) {
     std::fs::read_to_string(web_app_startup_for_layout(vdir, is_repo_checkout(vdir)))
-        .is_ok_and(|s| supports_flag(&s, flag))
+        .map(|s| address_flag_support(&s))
+        .unwrap_or((false, false, false))
 }
 pub fn address_overlay_yaml(bind_host: &str, port: u16) -> String {
     format!("- id: webserver\n  config:\n    host: '{bind_host}'\n    port: {port}\n")

@@ -1,5 +1,5 @@
 use crate::config::{DshInstance, Host};
-use crate::ssh::{RemoteCall, RemoteHost};
+use crate::ssh::RemoteHost;
 use crate::{ensure, pstr, AppState};
 use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -254,15 +254,29 @@ impl AddressPlan {
             if u.set_host(Some(ah)).is_err() {
                 return raw.to_string();
             }
-            if u.port().is_none() {
-                if let Some(p) = self.explicit_port {
-                    let _ = u.set_port(Some(p));
-                }
-            }
+            let _ = u.set_port(self.explicit_port.or_else(|| u.port()));
             return u.to_string();
         }
         raw.to_string()
     }
+
+    pub fn is_custom(&self) -> bool {
+        self.bind_host.is_some() || self.public_url.is_some() || !self.trusted_hosts.is_empty()
+    }
+}
+
+pub(crate) fn remote_url_plan(
+    access_host: Option<&str>,
+    public_url: Option<String>,
+    explicit_port: Option<u16>,
+) -> Option<AddressPlan> {
+    access_host.map(|ah| AddressPlan {
+        bind_host: None,
+        public_url,
+        trusted_hosts: Vec::new(),
+        access_host: Some(ah.to_string()),
+        explicit_port,
+    })
 }
 
 pub fn plan_for_selection(
@@ -303,7 +317,6 @@ fn plan_custom(raw: &str, port: u16) -> Result<AddressPlan, String> {
         let host = u.host_str().unwrap_or("");
         let bare = host.trim_matches(['[', ']']).to_string();
         let is_ip = bare.parse::<IpAddr>().is_ok();
-        let explicit_port = u.port().or(if port != 0 { Some(port) } else { None });
         return Ok(AddressPlan {
             bind_host: None,
             public_url: Some(pub_url),
@@ -313,7 +326,7 @@ fn plan_custom(raw: &str, port: u16) -> Result<AddressPlan, String> {
                 vec![bare.clone()]
             },
             access_host: Some(bare),
-            explicit_port,
+            explicit_port: u.port(),
         });
     }
     let (host_part, port_opt) = if let Some(rest) = v.strip_prefix('[') {
@@ -352,13 +365,6 @@ fn root_url(host: &str, port: u16) -> String {
     } else {
         format!("http://{}:{port}/", url_host(host))
     }
-}
-
-#[cfg(test)]
-fn rewrite_url_host(raw_url: &str, access_host: &str) -> Option<String> {
-    let mut u = reqwest::Url::parse(raw_url.trim()).ok()?;
-    u.set_host(Some(access_host)).ok()?;
-    Some(u.to_string())
 }
 
 pub fn parse_tailscale_ip_output(raw: &str) -> Option<String> {
@@ -498,21 +504,6 @@ pub async fn detect_local_tailscale() -> (Option<String>, Option<String>) {
     }
 }
 
-pub const REMOTE_TS_SCRIPT: &str = r#"
-for b in "$(command -v tailscale 2>/dev/null)" /usr/bin/tailscale /usr/local/bin/tailscale /usr/sbin/tailscale; do
-  if [ -n "$b" ] && [ -x "$b" ]; then
-    st_out=$("$b" status --json 2>/dev/null | head -c 65536 | tr '\n' ' ')
-    ip_out=$("$b" ip -4 2>/dev/null)
-    st_txt=$("$b" status 2>&1 | head -n 3 | tr '\n' ' ')
-    if [ -n "$st_out" ]; then printf '__DSH_TS_JSON__%s\n' "$st_out"; fi
-    if [ -n "$ip_out" ]; then printf '__DSH_TS_IP__%s\n' "$ip_out"; fi
-    printf '__DSH_TS_STATUS__%s\n' "$st_txt"
-    exit 0
-  fi
-done
-printf '__DSH_TS_MISSING__1\n'
-"#;
-
 pub fn parse_remote_ts_script_output(raw: &str) -> (Option<String>, Option<String>) {
     let (mut js, mut ip, mut st) = (None::<String>, String::new(), String::new());
     for line in raw.lines() {
@@ -564,8 +555,7 @@ pub async fn detect_tailscale_for_host(
             )
         }
     };
-    let call = RemoteCall::within(REMOTE_TS_SCRIPT, Duration::from_secs(15)).with_login_shell();
-    match state.tr().run(&rh, call).await {
+    match state.rem(&rh).tailscale_probe().await {
         Ok(o) if o.status == 0 => parse_remote_ts_script_output(&o.stdout),
         Ok(o) => (
             None,
@@ -785,10 +775,38 @@ mod tests {
         );
         let (ip_none, err_msg) = parse_remote_ts_script_output("__DSH_TS_MISSING__1\n");
         assert!(ip_none.is_none() && err_msg.unwrap().contains("Tailscale"));
+        let ts_p = plan_for_selection(
+            &LaunchAddressSelection::Tailscale(None),
+            3088,
+            Some("100.64.5.6"),
+        )
+        .unwrap();
         assert_eq!(
-            rewrite_url_host("http://127.0.0.1:3088/?token=abc", "100.64.5.6").as_deref(),
-            Some("http://100.64.5.6:3088/?token=abc")
+            ts_p.format_url("http://127.0.0.1:3088/?token=abc"),
+            "http://100.64.5.6:3088/?token=abc"
         );
+        let ts0 = plan_for_selection(
+            &LaunchAddressSelection::Tailscale(None),
+            0,
+            Some("100.64.5.6"),
+        )
+        .unwrap();
+        assert_eq!(
+            ts0.format_url("http://127.0.0.1:3123/?token=abc"),
+            "http://100.64.5.6:3123/?token=abc"
+        );
+        let dom = plan_for_selection(
+            &LaunchAddressSelection::Custom("dsh.example.com".into()),
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            dom.format_url("http://127.0.0.1:45123/?token=abc"),
+            "http://dsh.example.com:45123/?token=abc"
+        );
+        let dp = plan_for_selection(&LaunchAddressSelection::Default, 0, None).unwrap();
+        assert!(ts0.is_custom() && !dp.is_custom());
     }
 
     #[test]

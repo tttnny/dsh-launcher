@@ -52,15 +52,29 @@ test('plugin state, remote protocol, and DSH invocation boundaries stay centrali
   const allow = new Set(['src-tauri/src/remote.rs', 'src-tauri/src/ssh.rs'])
   for (const f of walk('src-tauri/src', ['.rs'])) {
     if (allow.has(f)) continue
-    const p = prod(f)
+    const full = read(f)
     assert.ok(
-      !p.includes('RemoteCall::new') && !p.includes('RemoteCall::within'),
+      !full.includes('RemoteCall::new') && !full.includes('RemoteCall::within'),
       f,
     )
+    if (f !== 'src-tauri/src/launch.rs') {
+      const p = prod(f)
+      assert.ok(
+        !p.includes('"--public-url"') && !p.includes('"--trusted-host"'),
+        f,
+      )
+    }
   }
   const launch = prod('src-tauri/src/launch.rs')
-  assert.ok(launch.includes('"--host"'))
-  assert.ok(launch.includes('address_overlay_yaml'))
+  const blk = launch.match(/pub fn instance_flags[\s\S]*?\n\}/)?.[0] ?? ''
+  for (const flag of [
+    '"--host"',
+    '"--public-url"',
+    '"--trusted-host"',
+    '"--patch"',
+  ])
+    assert.ok(blk.includes(flag), 'instance_flags: ' + flag)
+  assert.ok(launch.includes('pub fn address_overlay_yaml'))
 })
 
 test('verify.sh is the single verification gate and all shell scripts parse cleanly', () => {

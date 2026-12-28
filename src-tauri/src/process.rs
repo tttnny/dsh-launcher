@@ -210,6 +210,8 @@ pub struct RemoteRun {
     pub host: RemoteHost,
     pub remote_url: Option<String>,
     pub access_host: Option<String>,
+    pub public_url: Option<String>,
+    pub explicit_port: Option<u16>,
     pub pid: i32,
     pub started_at: Option<u64>,
     pub data_dir: PathBuf,
@@ -233,6 +235,8 @@ impl RemoteRun {
             host: rh,
             remote_url: None,
             access_host: None,
+            public_url: None,
+            explicit_port: None,
             pid,
             started_at,
             data_dir: dd,
@@ -246,6 +250,12 @@ pub struct RemoteRunRecord {
     pub url: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
+    #[serde(default)]
+    pub access_host: Option<String>,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub explicit_port: Option<u16>,
     pub profile: String,
     pub pid: i32,
     #[serde(default)]
@@ -757,11 +767,6 @@ fn plan_bind_ip(plan: &crate::launch_address::AddressPlan) -> Option<IpAddr> {
 fn port_free_on(ip: IpAddr, port: u16) -> bool {
     TcpListener::bind(SocketAddr::new(ip, port)).is_ok()
 }
-struct ResolvedAddr {
-    plan: crate::launch_address::AddressPlan,
-    port: u16,
-    args: LaunchAddressArgs,
-}
 fn build_launch_args(
     plan: &crate::launch_address::AddressPlan,
     supports_host: bool,
@@ -784,11 +789,7 @@ fn build_launch_args(
         } else {
             Vec::new()
         },
-        patch_file: if supports_host {
-            Some("needed".into())
-        } else {
-            None
-        },
+        patch_file: None,
     }
 }
 fn is_web_manifest(prof: &str, doc: Option<&str>) -> bool {
@@ -911,8 +912,17 @@ fn remote_parts(h: &Host, dir: &Path) -> Res<(RemoteHost, PathBuf)> {
 fn rec_matches(rec: &serde_json::Value, run: &RemoteRun) -> bool {
     rec["pid"].as_i64() == Some(i64::from(run.pid)) && rec["started_at"].as_u64() == run.started_at
 }
-fn rec_json(prof: &str, pid: i32, started_at: Option<u64>, url: Option<&str>) -> serde_json::Value {
-    serde_json::json!({"url": url, "token": url.and_then(token_of), "profile": prof, "pid": pid, "started_at": started_at})
+fn rec_json(
+    prof: &str,
+    pid: i32,
+    started_at: Option<u64>,
+    url: Option<&str>,
+    run: Option<&RemoteRun>,
+) -> serde_json::Value {
+    let (ah, pu, ep) = run.map_or((None, None, None), |r| {
+        (r.access_host.clone(), r.public_url.clone(), r.explicit_port)
+    });
+    serde_json::json!({"url": url, "token": url.and_then(token_of), "profile": prof, "pid": pid, "started_at": started_at, "access_host": ah, "public_url": pu, "explicit_port": ep})
 }
 fn recall_rec(recs: &RecMap, id: &str) -> Res<Option<RemoteRunRecord>> {
     recs.get(id)
@@ -1036,7 +1046,7 @@ async fn warn_save_rec(
     url: Option<&str>,
     prev: &RemoteRun,
 ) {
-    let v = rec_json(prof, run.pid, run.started_at, url);
+    let v = rec_json(prof, run.pid, run.started_at, url, Some(run));
     warn_mutate_recs(
         s,
         run,
@@ -1114,10 +1124,20 @@ async fn repair_remote_addr(s: &AppState, id: &str, prof: &str, run: &RemoteRun)
     let mut r = s.run().await;
     let cur = r.get_mut(id)?.remote.as_mut().filter(|c| c.same(run))?;
     if let Some(ex) = &cur.remote_url {
-        return Some(ex.clone());
+        return Some(remote_display_url(run, ex));
     }
     cur.remote_url = Some(rurl.clone());
     Some(rurl)
+}
+fn remote_display_url(run: &RemoteRun, rurl: &str) -> String {
+    match crate::launch_address::remote_url_plan(
+        run.access_host.as_deref(),
+        run.public_url.clone(),
+        run.explicit_port,
+    ) {
+        Some(p) => p.format_url(rurl),
+        None => rurl.to_string(),
+    }
 }
 fn needs_direct_url(run: &RemoteRun) -> bool {
     let Some(ah) = run.access_host.as_deref() else {
@@ -1137,7 +1157,7 @@ async fn publish_remote_url(
     chg: &str,
 ) -> Res<String> {
     let reach: Result<String, String> = if needs_direct_url(run) {
-        Ok(rurl.to_string())
+        Ok(remote_display_url(run, rurl))
     } else {
         crate::tunnel::reachable_url(s, &run.host, rurl).await
     };
@@ -1243,17 +1263,6 @@ async fn write_remote_warn(s: &AppState, rh: &RemoteHost, path: &Path, body: Str
         crate::log_warn!("{what}（{p}）: {e}");
     }
 }
-#[cfg(test)]
-pub(crate) async fn spawn_remote_instance(
-    s: &AppState,
-    cfg: &Config,
-    host: &Host,
-    inst: &DshInstance,
-    ver: &DshVersion,
-    prof: &str,
-) -> Res<(RemoteRun, u64)> {
-    spawn_remote_instance_with(s, cfg, host, inst, ver, prof, None).await
-}
 async fn spawn_remote_instance_with(
     s: &AppState,
     cfg: &Config,
@@ -1261,7 +1270,7 @@ async fn spawn_remote_instance_with(
     inst: &DshInstance,
     ver: &DshVersion,
     prof: &str,
-    launch: Option<&ResolvedAddr>,
+    launch: Option<&crate::launch_address::AddressPlan>,
 ) -> Res<(RemoteRun, u64)> {
     let ((rh, dd), dn) = (remote_parts(host, &s.data_dir)?, &host.display_name);
     let (bin, co) = remote_version_bin(s, &rh, ver).await?;
@@ -1312,15 +1321,20 @@ async fn spawn_remote_instance_with(
     let is_web = is_web_manifest(prof, pdoc.as_deref());
     let web_port = is_web.then(|| {
         launch
-            .map(|l| l.port)
+            .map(|l| l.listen_port(inst.port))
             .unwrap_or_else(|| inst.port.unwrap_or(0))
     });
-    let mut launch_args = launch.map(|l| l.args.clone()).unwrap_or_default();
-    if launch_args.bind_host.is_some()
-        && !profile::patch_has_webserver_host(&patch_doc.clone().unwrap_or_default())
-    {
-        launch_args.patch_file = None;
+    let sraw = sdoc.as_deref().map(|b| String::from_utf8_lossy(b));
+    let (shost, spub, strust) = sraw
+        .as_deref()
+        .map(crate::launch::address_flag_support)
+        .unwrap_or((false, false, false));
+    if launch.is_some_and(|p| p.bind_host.is_some()) && !shost {
+        bail!("远端 DSH 版本不支持 --host 参数，无法绑定所选启动地址，请升级远端 DSH 版本或改用默认启动地址");
     }
+    let mut launch_args = launch
+        .map(|p| build_launch_args(p, shost, spub, strust))
+        .unwrap_or_default();
     if let (true, Some(p), Some(raw)) = (is_web, patch.as_deref(), patch_doc.as_deref()) {
         let upd = profile::set_lan_bind_port(raw, inst.port.unwrap_or(0));
         if upd != raw {
@@ -1365,32 +1379,22 @@ async fn spawn_remote_instance_with(
             .into_iter()
             .map(|(k, v)| format!("{k}={v}")),
     );
-    if let (Some(bind), Some(p)) = (
-        launch_args
-            .patch_file
-            .as_ref()
-            .and(launch_args.bind_host.as_deref()),
-        web_port,
-    ) {
-        let _ = bind;
-        let pf = pstr(
-            &dd.join("run")
-                .join(format!("launch-{}-{p}.patch.yml", inst.id)),
-        );
-        let body =
-            crate::launch::address_overlay_yaml(launch_args.bind_host.as_deref().unwrap_or(""), p);
-        if let Some(parent) = Path::new(&pf).parent() {
-            let mkdir_cmd = format!("mkdir -p {}", remote::quote(&pstr(parent)));
-            let _ = s
-                .tr()
-                .run(&rh, crate::ssh::RemoteCall::new(mkdir_cmd))
-                .await;
+    if let (Some(bh), Some(p)) = (launch_args.bind_host.as_deref(), web_port) {
+        if patch_doc
+            .as_deref()
+            .is_some_and(profile::patch_has_webserver_host)
+        {
+            let pf = pstr(
+                &dd.join("run")
+                    .join(format!("launch-{}-{p}.patch.yml", inst.id)),
+            );
+            let body = crate::launch::address_overlay_yaml(bh, p);
+            s.tr()
+                .write_file(&rh, &pf, body.into_bytes())
+                .await
+                .map_err(|e| format!("写入远端监听地址配置文件失败：{e}"))?;
+            launch_args.patch_file = Some(pf);
         }
-        s.tr()
-            .write_file(&rh, &pf, body.into_bytes())
-            .await
-            .map_err(|e| format!("写入远端监听地址配置文件失败：{e}"))?;
-        launch_args.patch_file = Some(pf);
     }
     argv.extend(crate::launch::instance_argv(
         &node,
@@ -1404,8 +1408,10 @@ async fn spawn_remote_instance_with(
     let (pid, st, offset) =
         spawn_remote_proc(s, host, &rh, &node, argv, &log, Some(&pdirs)).await?;
     let mut run = RemoteRun::of(host, rh, dd, &inst.id, pid, st);
-    run.access_host = launch.and_then(|l| l.plan.access_host.clone());
-    let val = rec_json(prof, pid, st, None);
+    run.access_host = launch.and_then(|l| l.access_host.clone());
+    run.public_url = launch.and_then(|l| l.public_url.clone());
+    run.explicit_port = launch.and_then(|l| l.explicit_port);
+    let val = rec_json(prof, pid, st, None, Some(&run));
     warn_mutate_recs(
         s,
         &run,
@@ -1652,9 +1658,18 @@ async fn register_remote_adoption(
     s: &AppState,
     inst: &DshInstance,
     prof: &str,
-    run: &RemoteRun,
+    run: &mut RemoteRun,
     repl: Option<i32>,
 ) -> bool {
+    if run.access_host.is_none() {
+        if let Ok((_, recs)) = read_recs(s, &run.host, &run.data_dir).await {
+            if let Ok(Some(rec)) = recall_rec(&recs, &inst.id) {
+                run.access_host = rec.access_host;
+                run.public_url = rec.public_url;
+                run.explicit_port = rec.explicit_port;
+            }
+        }
+    }
     let mut e = RunningInstance::new(&inst.home_id, prof, inst.port);
     e.remote = Some(run.clone());
     let mut r = s.run().await;
@@ -2162,7 +2177,7 @@ impl<R: Runtime> Ctx<'_, R> {
             return;
         }
         let local = match run.remote_url.as_deref() {
-            Some(u) if needs_direct_url(&run) => Some(u.to_string()),
+            Some(u) if needs_direct_url(&run) => Some(remote_display_url(&run, u)),
             Some(u) => crate::tunnel::reachable_url(self.1, &run.host, u)
                 .await
                 .map_err(|e| crate::log_warn!("实例 {id} 的端口转发没建起来：{e}"))
@@ -2255,7 +2270,7 @@ impl<R: Runtime> Ctx<'_, R> {
             };
             c.remote_url = Some(rurl.clone());
         }
-        let val = rec_json(prof, run.pid, run.started_at, Some(&rurl));
+        let val = rec_json(prof, run.pid, run.started_at, Some(&rurl), Some(run));
         warn_mutate_recs(
             self.1,
             run,
@@ -2270,7 +2285,7 @@ impl<R: Runtime> Ctx<'_, R> {
         )
         .await;
         let local = if needs_direct_url(run) {
-            Some(rurl.clone())
+            Some(remote_display_url(run, &rurl))
         } else {
             crate::tunnel::reachable_url(self.1, &run.host, &rurl)
                 .await
@@ -2324,13 +2339,14 @@ impl<R: Runtime> Ctx<'_, R> {
         }
         match probe {
             Ok(Some((pid, st, rurl))) => {
-                let run = RemoteRun {
+                let mut run = RemoteRun {
                     pid,
                     started_at: st,
                     remote_url: rurl,
                     ..gone.clone()
                 };
-                if register_remote_adoption(self.1, &binding, &prof, &run, Some(gone.pid)).await {
+                if register_remote_adoption(self.1, &binding, &prof, &mut run, Some(gone.pid)).await
+                {
                     drop(commit);
                     warn_save_rec(self.1, id, &prof, &run, run.remote_url.as_deref(), &gone).await;
                     self.finish_remote_adoption(id, &prof, run, true).await;
@@ -2389,23 +2405,22 @@ impl<R: Runtime> Ctx<'_, R> {
             cfg.home_path(&inst.home_id),
         )
         .await?;
-        let addr_custom =
-            plan.bind_host.is_some() || plan.public_url.is_some() || !plan.trusted_hosts.is_empty();
-        let mut rem_inst = inst.clone();
-        if addr_custom && plan.explicit_port.is_some() && inst.port.is_none() {
-            rem_inst.port = plan.explicit_port;
-        }
-        if let Some(p) = rem_inst.port {
+        let addr_custom = plan.is_custom();
+        let rem_port = addr_custom
+            .then(|| plan.listen_port(inst.port))
+            .filter(|p| *p > 0)
+            .or(inst.port);
+        if let Some(p) = rem_port {
             check_fixed_port(self.1, id, Some(&rh.target), p).await?;
         }
         self.emit_s(id, S::Starting, Some(prof.into()));
         let res = async {
-            match check_remote(self.1, &rem_inst, host, false).await {
+            match check_remote(self.1, inst, host, false).await {
                 Verdict::Running(pid, st, url, rp) => {
                     self.host(&host.id, None);
                     let mut run = RemoteRun::of(host, rh, dd, id, pid, st);
                     run.remote_url = url;
-                    if register_remote_adoption(self.1, inst, &rp, &run, None).await {
+                    if register_remote_adoption(self.1, inst, &rp, &mut run, None).await {
                         self.finish_remote_adoption(id, &rp, run, false).await;
                         return Ok(());
                     }
@@ -2427,18 +2442,14 @@ impl<R: Runtime> Ctx<'_, R> {
                 }
             }
             let resolved = if addr_custom {
-                let wp = rem_inst.port.unwrap_or(0);
-                Some(ResolvedAddr {
-                    port: wp,
-                    args: build_launch_args(&plan, true, true, true),
-                    plan: plan.clone(),
-                })
+                Some(plan.clone())
             } else {
                 None
             };
-            let (run, offset) = spawn_remote_instance_with(self.1, cfg, host, &rem_inst, ver, prof, resolved.as_ref()).await?;
+            let (run, offset) = spawn_remote_instance_with(self.1, cfg, host, inst, ver, prof, resolved.as_ref()).await?;
             crate::log_info!("实例 {id} 已在「{dn}」上拉起（pid {}，profile: {prof}）", run.pid);
-            let mut e = RunningInstance::new(&inst.home_id, prof, rem_inst.port);
+            let mut e = RunningInstance::new(&inst.home_id, prof, inst.port);
+            if addr_custom && rem_port.is_some() { e.fixed_port = rem_port; }
             e.remote = Some(run.clone());
             if let Err(e) = self.register_running(id, e).await {
                 crate::log_warn!("实例 {id} 在「{dn}」上已拉起，但登记运行状态失败：{e}");
@@ -2489,8 +2500,7 @@ impl<R: Runtime> Ctx<'_, R> {
                 None,
             )?
         };
-        let addr_custom =
-            plan.bind_host.is_some() || plan.public_url.is_some() || !plan.trusted_hosts.is_empty();
+        let addr_custom = plan.is_custom();
         let bind_ip = plan_bind_ip(&plan);
         let plan_port = plan.listen_port(inst.port);
         if let Some(ip) = bind_ip {
@@ -2555,12 +2565,8 @@ impl<R: Runtime> Ctx<'_, R> {
             }
         }
         let node = crate::runtime::node_for_spawn_checked_for(self.1, None).await?;
-        let mut launch_args = build_launch_args(
-            &plan,
-            crate::launch::web_app_supports_flag(&ver.dir, "--host"),
-            crate::launch::web_app_supports_flag(&ver.dir, "--public-url"),
-            crate::launch::web_app_supports_flag(&ver.dir, "--trusted-host"),
-        );
+        let (shost, spub, strust) = crate::launch::web_app_addr_flag_support(&ver.dir);
+        let mut launch_args = build_launch_args(&plan, shost, spub, strust);
         if launch_args.bind_host.is_some() {
             let patch_raw = home
                 .and_then(|h| profile_dir(h, prof).ok())
@@ -3226,7 +3232,7 @@ pub(crate) async fn settle_remote_instance<R: Runtime>(
             ctx.host(&host.id, None);
             let mut run = RemoteRun::of(&host, rh, dd, &inst.id, pid, st);
             run.remote_url = url;
-            if !register_remote_adoption(s, &inst, &prof, &run, None).await {
+            if !register_remote_adoption(s, &inst, &prof, &mut run, None).await {
                 ctx.emit_s(&inst.id, S::Stopped, prof_hint(&inst));
                 return S::Stopped;
             }
@@ -3611,6 +3617,17 @@ pub(crate) async fn release_host_runs(s: &AppState, host_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn spawn_remote_instance(
+        s: &AppState,
+        cfg: &Config,
+        host: &Host,
+        inst: &DshInstance,
+        ver: &DshVersion,
+        prof: &str,
+    ) -> Res<(RemoteRun, u64)> {
+        spawn_remote_instance_with(s, cfg, host, inst, ver, prof, None).await
+    }
     use crate::config::{DshHome, HostState, InstanceState, LauncherSettings};
     use crate::remote::testing::{
         environment_stdout, file_stdout, files_stdout, marked, prime_home_answers, remote_tool,
@@ -3691,6 +3708,8 @@ mod tests {
     }
     fn rrun() -> RemoteRun {
         RemoteRun {
+            public_url: None,
+            explicit_port: None,
             host_id: "host-server".into(),
             host: RemoteHost {
                 id: "host-server".into(),
@@ -3859,6 +3878,28 @@ mod tests {
                 panic!("missing {needle:?} in {:?}", std::fs::read_to_string(&log))
             });
         }
+    }
+
+    #[test]
+    fn remote_non_loopback_url_uses_access_host_and_public_url() {
+        let mut run = rrun();
+        assert!(!needs_direct_url(&run));
+        run.access_host = Some("100.64.5.6".into());
+        assert!(needs_direct_url(&run));
+        assert_eq!(
+            remote_display_url(&run, "http://127.0.0.1:3080/?token=abc"),
+            "http://100.64.5.6:3080/?token=abc"
+        );
+        run.explicit_port = Some(8443);
+        assert_eq!(
+            remote_display_url(&run, "http://127.0.0.1:3080/?token=abc"),
+            "http://100.64.5.6:8443/?token=abc"
+        );
+        run.public_url = Some("https://app.example.com/dsh/".into());
+        assert_eq!(
+            remote_display_url(&run, "http://127.0.0.1:3080/?token=abc"),
+            "https://app.example.com/dsh/?token=abc"
+        );
     }
 
     #[tokio::test]
@@ -4069,7 +4110,7 @@ mod tests {
             .answering(FakeAnswer::Done)
             .answering(FakeAnswer::failed(3, "denied"));
         let st2 = lstate(vec![], vec![], f2.clone());
-        let val = rec_json("web", run.pid, run.started_at, Some(READY_URL));
+        let val = rec_json("web", run.pid, run.started_at, Some(READY_URL), Some(&run));
         mutate_recs(&st2, &run, None, |m| {
             m.insert("i-remote".into(), val.clone());
             true

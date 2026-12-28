@@ -256,6 +256,10 @@ impl Rem<'_> {
     pub async fn mint_headers(self, url: &str) -> Res<RemoteMint> {
         self.rj(fq(MINT_REMOTE, "%%URL%%", url)).await
     }
+    pub async fn tailscale_probe(self) -> Res<RemoteOutput> {
+        let c = RemoteCall::within(TAILSCALE_PROBE, Duration::from_secs(15)).with_login_shell();
+        self.0.run(self.1, c).await
+    }
     pub async fn log_size(self, log: &str) -> Res<u64> {
         self.fld(fq(LOG_SIZE, "%%LOG%%", log), "offset").await
     }
@@ -1000,6 +1004,21 @@ dsh_tmp="$dsh_stage/${dsh_path##*/}"; trap 'rm -f -- "$dsh_tmp"; rmdir -- "$dsh_
 const LOCKED_REPLACEMENT_DIR: &str = r#"dsh_lock="$dsh_path.lock.d"; dsh_wait=0; until dsh_err=$(mkdir -- "$dsh_lock" 2>&1); do if [ -L "$dsh_lock" ] || { [ -e "$dsh_lock" ] && [ ! -d "$dsh_lock" ]; }; then printf '远端文件锁不是普通目录：%s\n' "$dsh_lock" >&2; exit 3; fi; if [ "$dsh_wait" -ge 100 ] || [ ! -w "$dsh_dir" ] || [ ! -x "$dsh_dir" ]; then printf '无法锁定远端文件（%s）：%s\n' "$dsh_lock" "$dsh_err" >&2; exit 3; fi; sleep 0.1 || exit 3; dsh_wait=$((dsh_wait + 1)); done; dsh_stage="$dsh_lock""#;
 const INSTALL_REPLACEMENT_DIR: &str =
     r#"dsh_stage=$(mktemp -d "$dsh_dir/.dsh-workspace.XXXXXXXX") || exit 3"#;
+const TAILSCALE_PROBE: &str = r#"
+for b in "$(command -v tailscale 2>/dev/null)" /usr/bin/tailscale /usr/local/bin/tailscale /usr/sbin/tailscale; do
+  if [ -n "$b" ] && [ -x "$b" ]; then
+    st_out=$("$b" status --json 2>/dev/null | head -c 65536 | tr '\n' ' ')
+    ip_out=$("$b" ip -4 2>/dev/null)
+    st_txt=$("$b" status 2>&1 | head -n 3 | tr '\n' ' ')
+    if [ -n "$st_out" ]; then printf '__DSH_TS_JSON__%s\n' "$st_out"; fi
+    if [ -n "$ip_out" ]; then printf '__DSH_TS_IP__%s\n' "$ip_out"; fi
+    printf '__DSH_TS_STATUS__%s\n' "$st_txt"
+    exit 0
+  fi
+done
+printf '__DSH_TS_MISSING__1\n'
+"#;
+
 const WRITE_FILE: &str = r#"set -u; dsh_path=%%PATH%%; mkdir -p "$(dirname "$dsh_path")" || exit 2; printf %s %%BASE64%% | base64 -d > "$dsh_path" || exit 3; printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'"#;
 const LIST_DIR: &str = r#"set -u; %%ESC%%; dsh_path=%%PATH%%; [ -d "$dsh_path" ] || { printf '远端没有这个目录：%s\n' "$dsh_path" >&2; exit 2; }; dsh_names=; dsh_sep=; for e in "$dsh_path"/* "$dsh_path"/.[!.]*; do [ -e "$e" ] || continue; dsh_names="$dsh_names$dsh_sep\"$(dsh_esc "${e##*/}")\""; dsh_sep=,; done; printf '<<<DSH-JSON>>>{"entries":[%s]}<<<DSH-END>>>' "$dsh_names""#;
 const STOP_PID: &str = r#"set -u; kill -TERM %%PID%% 2>/dev/null || { printf '不能给进程 %s 发信号\n' %%PID%% >&2; exit 3; }; printf '<<<DSH-JSON>>>{"ok":true}<<<DSH-END>>>'"#;

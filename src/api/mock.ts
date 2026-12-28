@@ -723,9 +723,11 @@ export async function mockCall<R>(cmd: string, a?: Args): Promise<R> {
         inp.launch_address_mode === 'custom'
           ? inp.launch_address_mode
           : null
+      const nextP = okP ? p : null
+      if (runOn && cur.port !== nextP) fail('请先停止实例，再更改监听端口')
       const next = {
         ...inp,
-        port: okP ? p : null,
+        port: nextP,
         host_id: cur.host_id,
         launch_address_mode: laMode,
         launch_address_value: laMode
