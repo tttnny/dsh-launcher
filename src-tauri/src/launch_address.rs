@@ -6,14 +6,11 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
-pub const MODE_PORT_FORWARD: &str = "default";
+pub const MODE_PORT_FORWARD: &str = "forward";
 pub const MODE_DIRECT: &str = "direct";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaunchAddressSelection {
-    PortForward,
-    Direct,
-}
+pub const MODE_LOOPBACK: &str = "loopback";
+pub const MODE_LAN: &str = "lan";
+pub const MODE_PUBLIC: &str = "public";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct LaunchAddressPreview {
@@ -25,37 +22,114 @@ pub struct LaunchAddressPreview {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchAddressSelection {
+    Loopback,
+    Lan,
+    Public,
+    PortForward,
+    Direct,
+}
+
 impl LaunchAddressSelection {
-    pub fn from_instance(inst: &DshInstance) -> Self {
-        Self::normalize(inst.launch_address_mode.as_deref())
+    pub fn default_for(is_local: bool) -> Self {
+        if is_local {
+            Self::Loopback
+        } else {
+            Self::Direct
+        }
     }
 
-    pub fn normalize(mode: Option<&str>) -> Self {
-        match mode.map(str::trim) {
-            Some(MODE_DIRECT) | Some("tailscale") => Self::Direct,
-            _ => Self::PortForward,
+    pub fn from_mode(mode: Option<&str>, is_local: bool) -> Self {
+        match mode.map(str::trim).filter(|m| !m.is_empty()) {
+            None => Self::default_for(is_local),
+            Some(MODE_LOOPBACK) => {
+                if is_local {
+                    Self::Loopback
+                } else {
+                    Self::PortForward
+                }
+            }
+            Some(MODE_LAN) | Some(MODE_TAILSCALE_LEGACY) => {
+                if is_local {
+                    Self::Lan
+                } else {
+                    Self::Direct
+                }
+            }
+            Some(MODE_PUBLIC) => {
+                if is_local {
+                    Self::Public
+                } else {
+                    Self::Direct
+                }
+            }
+            Some(MODE_DIRECT) => {
+                if is_local {
+                    Self::Lan
+                } else {
+                    Self::Direct
+                }
+            }
+            Some(MODE_PORT_FORWARD) | Some("default") | Some("custom") => {
+                if is_local {
+                    Self::Loopback
+                } else {
+                    Self::PortForward
+                }
+            }
+            Some(_) => Self::default_for(is_local),
         }
+    }
+
+    pub fn for_host(mode: Option<&str>, host: &Host) -> Self {
+        Self::from_mode(mode, host.builtin)
+    }
+
+    pub fn from_instance(inst: &DshInstance, host: &Host) -> Self {
+        Self::for_host(inst.launch_address_mode.as_deref(), host)
     }
 
     pub fn storage(self) -> (Option<String>, Option<String>) {
-        match self {
-            Self::PortForward => (None, None),
-            Self::Direct => (Some(MODE_DIRECT.into()), None),
-        }
+        let m = match self {
+            Self::Loopback => MODE_LOOPBACK,
+            Self::Lan => MODE_LAN,
+            Self::Public => MODE_PUBLIC,
+            Self::PortForward => MODE_PORT_FORWARD,
+            Self::Direct => MODE_DIRECT,
+        };
+        (Some(m.into()), None)
     }
 }
+
+const MODE_TAILSCALE_LEGACY: &str = "tailscale";
 
 pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 100 && (64..128).contains(&o[1])
 }
 
+pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || is_tailscale_ipv4(ip)
+        || o[0] == 0
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99))
+}
+
 pub fn address_kind_of(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) if is_tailscale_ipv4(v4) => "Tailscale 地址".into(),
         IpAddr::V4(v4) if v4.is_private() => "局域网地址".into(),
+        IpAddr::V4(v4) if is_public_ipv4(v4) => "公网地址".into(),
         IpAddr::V6(v6) if v6.is_unicast_link_local() => "局域网地址".into(),
-        _ => "公网地址".into(),
+        _ => "其他地址".into(),
     }
 }
 
@@ -104,25 +178,6 @@ fn direct_plan_for_ip(ip: IpAddr) -> AddressPlan {
     }
 }
 
-fn pick_direct_ip_from(
-    host: &Host,
-    ssh_ip: Option<IpAddr>,
-    local_lan: Option<IpAddr>,
-    local_ts: Option<IpAddr>,
-) -> Result<IpAddr, String> {
-    if !host.builtin {
-        return ssh_ip.ok_or_else(|| {
-            format!(
-                "无法确定「{}」的 SSH 实际连接地址 IP，请检查 SSH 目标地址配置",
-                host.display_name
-            )
-        });
-    }
-    local_lan.or(local_ts).ok_or_else(|| {
-        "未探测到本机可用的局域网 IP 或 Tailscale IPv4 地址，无法使用 IP 直连".into()
-    })
-}
-
 pub fn local_lan_ipv4() -> Option<Ipv4Addr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:80").ok()?;
@@ -132,7 +187,42 @@ pub fn local_lan_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
-pub fn parse_tailscale_ip_output(raw: &str) -> Option<String> {
+fn local_iface_ipv4s() -> Vec<Ipv4Addr> {
+    #[cfg(unix)]
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            let a = &*cur;
+            if !a.ifa_addr.is_null() && (*a.ifa_addr).sa_family as libc::c_int == libc::AF_INET {
+                let sa = &*(a.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+                out.push(ip);
+            }
+            cur = a.ifa_next;
+        }
+        libc::freeifaddrs(head);
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        local_lan_ipv4().into_iter().collect()
+    }
+}
+
+pub fn pick_local_public_ipv4(candidates: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    candidates.iter().copied().find(|ip| is_public_ipv4(*ip))
+}
+
+pub fn local_public_ipv4() -> Option<Ipv4Addr> {
+    pick_local_public_ipv4(&local_iface_ipv4s())
+}
+
+fn parse_tailscale_ip_output(raw: &str) -> Option<String> {
     for tok in raw.split_whitespace() {
         if let Ok(ip) = tok.parse::<Ipv4Addr>() {
             if is_tailscale_ipv4(ip) {
@@ -143,7 +233,7 @@ pub fn parse_tailscale_ip_output(raw: &str) -> Option<String> {
     None
 }
 
-pub fn parse_tailscale_status_json(raw: &str) -> Option<String> {
+fn parse_tailscale_status_json(raw: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     if let Some(s) = v.get("BackendState").and_then(|b| b.as_str()) {
         if s != "Running" {
@@ -347,17 +437,10 @@ pub async fn detect_tailscale_for_host(
     }
 }
 
-pub(crate) async fn resolve_connection_ip(
+pub(crate) async fn resolve_remote_ip(
     state: &AppState,
     host: &Host,
 ) -> Result<(IpAddr, String), String> {
-    if host.builtin {
-        let ts = detect_local_tailscale().await.0;
-        let ts_ip = ts.and_then(|s| s.parse::<Ipv4Addr>().ok()).map(IpAddr::V4);
-        let ip = pick_direct_ip_from(host, None, local_lan_ipv4().map(IpAddr::V4), ts_ip)?;
-        let kind = address_kind_of(ip);
-        return Ok((ip, kind));
-    }
     let rh = RemoteHost::of(host, &state.data_dir).map_err(|e| e.to_string())?;
     let target = rh.target.clone();
     let ip = tokio::task::spawn_blocking(move || crate::ssh::ssh_connection_ip(&target))
@@ -384,6 +467,42 @@ pub(crate) async fn resolve_connection_ip(
     Ok((ip, kind))
 }
 
+pub(crate) async fn resolve_selection_target(
+    state: &AppState,
+    host: &Host,
+    sel: LaunchAddressSelection,
+) -> Result<(Option<IpAddr>, String), String> {
+    match sel {
+        LaunchAddressSelection::Loopback => {
+            Ok((Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), "回环地址".into()))
+        }
+        LaunchAddressSelection::PortForward => Ok((None, String::new())),
+        LaunchAddressSelection::Lan => {
+            if let Some(ip) = local_lan_ipv4().map(IpAddr::V4) {
+                return Ok((Some(ip), address_kind_of(ip)));
+            }
+            let ts = detect_local_tailscale().await.0;
+            let ts_ip = ts.and_then(|s| s.parse::<Ipv4Addr>().ok()).map(IpAddr::V4);
+            ts_ip
+                .map(|ip| {
+                    let k = address_kind_of(ip);
+                    (Some(ip), k)
+                })
+                .ok_or_else(|| "未探测到本机可用的局域网 IPv4 地址，无法使用局域网模式".to_string())
+        }
+        LaunchAddressSelection::Public => {
+            let ip = local_public_ipv4()
+                .map(IpAddr::V4)
+                .ok_or_else(|| "本机未检测到公网 IP，请改用局域网".to_string())?;
+            Ok((Some(ip), address_kind_of(ip)))
+        }
+        LaunchAddressSelection::Direct => {
+            let (ip, kind) = resolve_remote_ip(state, host).await?;
+            Ok((Some(ip), kind))
+        }
+    }
+}
+
 pub async fn resolve_plan_for_instance(
     state: &AppState,
     host: &Host,
@@ -391,16 +510,24 @@ pub async fn resolve_plan_for_instance(
     prof: &str,
     remote_home: Option<&Path>,
 ) -> Result<AddressPlan, String> {
-    let sel = LaunchAddressSelection::from_instance(inst);
-    if sel == LaunchAddressSelection::PortForward {
+    let sel = LaunchAddressSelection::from_instance(inst, host);
+    if matches!(
+        sel,
+        LaunchAddressSelection::PortForward | LaunchAddressSelection::Loopback
+    ) {
         return Ok(port_forward_plan());
     }
     let web = is_web_instance(inst, prof, state, host, remote_home).await;
     if !web {
-        crate::bail!("IP 直连仅对 Web 类型的 Profile 生效（当前 Profile「{prof}」不是 Web 应用）");
+        crate::bail!(
+            "启动地址直连仅对 Web 类型的 Profile 生效（当前 Profile「{prof}」不是 Web 应用）"
+        );
     }
-    let (ip, _) = resolve_connection_ip(state, host).await?;
-    Ok(direct_plan_for_ip(ip))
+    let (ip, _) = resolve_selection_target(state, host, sel).await?;
+    Ok(match ip {
+        Some(ip) => direct_plan_for_ip(ip),
+        None => port_forward_plan(),
+    })
 }
 
 async fn is_web_instance(
@@ -437,32 +564,142 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selection_legacy_migration_and_storage() {
-        for m in [
-            None,
-            Some("default"),
-            Some("custom"),
-            Some("unknown"),
-            Some(""),
+    fn selection_local_and_remote_modes_and_legacy_migration() {
+        assert_eq!(
+            LaunchAddressSelection::from_mode(None, true),
+            LaunchAddressSelection::Loopback
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some(""), true),
+            LaunchAddressSelection::Loopback
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("default"), true),
+            LaunchAddressSelection::Loopback
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("custom"), true),
+            LaunchAddressSelection::Loopback
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("direct"), true),
+            LaunchAddressSelection::Lan
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("tailscale"), true),
+            LaunchAddressSelection::Lan
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("lan"), true),
+            LaunchAddressSelection::Lan
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("public"), true),
+            LaunchAddressSelection::Public
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("loopback"), true),
+            LaunchAddressSelection::Loopback
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("forward"), true),
+            LaunchAddressSelection::Loopback
+        );
+
+        assert_eq!(
+            LaunchAddressSelection::from_mode(None, false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some(""), false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("default"), false),
+            LaunchAddressSelection::PortForward
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("forward"), false),
+            LaunchAddressSelection::PortForward
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("direct"), false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("tailscale"), false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("loopback"), false),
+            LaunchAddressSelection::PortForward
+        );
+
+        assert_eq!(
+            LaunchAddressSelection::Loopback.storage().0.as_deref(),
+            Some("loopback")
+        );
+        assert_eq!(
+            LaunchAddressSelection::Lan.storage().0.as_deref(),
+            Some("lan")
+        );
+        assert_eq!(
+            LaunchAddressSelection::Public.storage().0.as_deref(),
+            Some("public")
+        );
+        assert_eq!(
+            LaunchAddressSelection::PortForward.storage().0.as_deref(),
+            Some("forward")
+        );
+        assert_eq!(
+            LaunchAddressSelection::Direct.storage().0.as_deref(),
+            Some("direct")
+        );
+    }
+
+    #[test]
+    fn public_ipv4_classification_excludes_private_and_tailscale() {
+        for s in [
+            "8.8.8.8",
+            "47.98.1.2",
+            "93.184.216.34",
+            "100.63.1.5",
+            "100.128.1.5",
         ] {
-            assert_eq!(
-                LaunchAddressSelection::normalize(m),
-                LaunchAddressSelection::PortForward
+            assert!(is_public_ipv4(s.parse().unwrap()), "{s} should be public");
+        }
+        for s in [
+            "127.0.0.1",
+            "10.0.0.7",
+            "172.20.148.15",
+            "192.168.1.20",
+            "169.254.1.5",
+            "100.64.0.1",
+            "100.100.1.2",
+            "100.127.255.255",
+            "0.0.0.0",
+            "224.0.0.1",
+        ] {
+            assert!(
+                !is_public_ipv4(s.parse().unwrap()),
+                "{s} should not be public"
             );
-            assert_eq!(LaunchAddressSelection::normalize(m).storage(), (None, None));
         }
         assert_eq!(
-            LaunchAddressSelection::normalize(Some("tailscale")),
-            LaunchAddressSelection::Direct
+            pick_local_public_ipv4(&[
+                "127.0.0.1".parse().unwrap(),
+                "172.20.10.2".parse().unwrap(),
+                "100.90.1.2".parse().unwrap(),
+                "47.98.1.9".parse().unwrap(),
+            ])
+            .map(|ip| ip.to_string()),
+            Some("47.98.1.9".into())
         );
-        assert_eq!(
-            LaunchAddressSelection::normalize(Some("direct")),
-            LaunchAddressSelection::Direct
-        );
-        assert_eq!(
-            LaunchAddressSelection::Direct.storage(),
-            (Some("direct".into()), None)
-        );
+        assert!(pick_local_public_ipv4(&[
+            "192.168.1.10".parse().unwrap(),
+            "100.64.1.2".parse().unwrap(),
+        ])
+        .is_none());
     }
 
     #[test]
@@ -476,8 +713,8 @@ mod tests {
             "局域网地址"
         );
         assert_eq!(address_kind_of("10.0.0.7".parse().unwrap()), "局域网地址");
-        assert_eq!(address_kind_of("203.0.113.7".parse().unwrap()), "公网地址");
-        for ip_s in ["100.64.5.6", "192.168.1.20", "203.0.113.7"] {
+        assert_eq!(address_kind_of("47.98.1.2".parse().unwrap()), "公网地址");
+        for ip_s in ["100.64.5.6", "192.168.1.20", "47.98.1.2", "127.0.0.1"] {
             let plan = direct_plan_for_ip(ip_s.parse().unwrap());
             assert_eq!(plan.bind_host.as_deref(), Some(ip_s));
             assert_eq!(
@@ -521,29 +758,5 @@ mod tests {
         let remote_out = format!("__DSH_TS_JSON__{stopped_json}\n__DSH_TS_IP__100.65.204.99\n");
         assert_eq!(parse_remote_ts_script_output(&remote_out).0, None);
         assert!(parse_tailscale_backend_state("not json").is_none());
-    }
-
-    #[test]
-    fn direct_ip_pick_rules() {
-        let mut local = Host::local();
-        local.builtin = true;
-        let lan: IpAddr = "192.168.31.9".parse().unwrap();
-        let ts: IpAddr = "100.90.1.2".parse().unwrap();
-        assert_eq!(
-            pick_direct_ip_from(&local, None, Some(lan), Some(ts)).unwrap(),
-            lan
-        );
-        assert_eq!(
-            pick_direct_ip_from(&local, None, None, Some(ts)).unwrap(),
-            ts
-        );
-        assert!(pick_direct_ip_from(&local, None, None, None).is_err());
-        let rem = crate::test_support::host("h1", "lab", None);
-        assert!(pick_direct_ip_from(&rem, None, Some(lan), Some(ts)).is_err());
-        assert_eq!(
-            pick_direct_ip_from(&rem, Some(ts), Some(lan), None).unwrap(),
-            ts
-        );
-        assert!("not-an-ip".parse::<IpAddr>().is_err());
     }
 }

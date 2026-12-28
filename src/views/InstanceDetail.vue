@@ -14,6 +14,7 @@ import {
 } from '@/composables'
 import { I, B, C, S, R, M, N, E, St, PP, type MenuItem } from '@/components/ui'
 import PluginPanel from '@/components/PluginPanel.vue'
+import { normalizeLaunchMode, type LaunchMode } from '@/launchAddress'
 import LaunchAddressField from '@/components/LaunchAddressField.vue'
 import avatar from '@/assets/launcher-icon.png'
 
@@ -29,6 +30,7 @@ const home = c(() =>
   inst.value ? store.homeById(inst.value.home_id) : undefined,
 )
 const remote = c(() => !!host.value && !host.value.builtin)
+const isLocalHost = c(() => !remote.value)
 const connErr = c(() => store.hostUnavailable(hid.value))
 const stTitle = c(() =>
   st.value.state === 'unreachable'
@@ -144,9 +146,14 @@ const menuItems = c<MenuItem[]>(() => [
   },
 ])
 const launchAddrLabel = c(() => {
-  const m = inst.value?.launch_address_mode
-  if (m === 'direct' || m === 'tailscale') return 'IP 直连'
-  return ''
+  const m = normalizeLaunchMode(
+    inst.value?.launch_address_mode,
+    isLocalHost.value,
+  )
+  if (!isLocalHost.value) return m === 'direct' ? 'IP 直连' : '端口转发'
+  if (m === 'lan') return '局域网'
+  if (m === 'public') return '公网'
+  return '回环'
 })
 const infoRows = c(() => [
   ['端口', String(inst.value?.port ?? '自动分配'), '', 'mono'],
@@ -184,7 +191,7 @@ const f = reactive({
   home: '',
   prof: undefined as string | undefined,
   port: '',
-  laMode: 'default' as 'default' | 'direct',
+  laMode: 'loopback' as LaunchMode,
   laValid: true,
   env: [] as { key: string; value: string }[],
 })
@@ -239,11 +246,7 @@ function resetForm() {
     home: i.home_id,
     prof: i.default_profile ?? undefined,
     port: i.port != null ? String(i.port) : '',
-    laMode:
-      i.launch_address_mode === 'direct' ||
-      i.launch_address_mode === 'tailscale'
-        ? 'direct'
-        : 'default',
+    laMode: normalizeLaunchMode(i.launch_address_mode, isLocalHost.value),
     laValid: true,
     env: Object.entries(i.env_overrides ?? {}).map(([key, value]) => ({
       key,
@@ -264,8 +267,7 @@ const saveAct = useAction(async () => {
   const name = f.name.trim()
   if (!name) throw new Error('实例名称不能为空')
   if (!envValid.value) throw new Error('请修正环境变量后再保存')
-  if (!f.laValid)
-    throw new Error('当前连接配置暂不支持 IP 直连，请查看提示或改用端口转发')
+  if (!f.laValid) throw new Error('当前启动地址不可用，请查看提示或更换模式')
   const port = f.port.trim() ? Number(f.port.trim()) : null
   if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))
     throw new Error('端口需在 1–65535 之间，留空表示自动分配')
@@ -277,7 +279,7 @@ const saveAct = useAction(async () => {
     home_id: f.home,
     default_profile: f.prof || null,
     port,
-    launch_address_mode: f.laMode === 'default' ? null : f.laMode,
+    launch_address_mode: f.laMode,
     launch_address_value: null,
     env_overrides: envObj(),
   }
@@ -508,7 +510,8 @@ watch(
           <LaunchAddressField
             v-model:mode="f.laMode"
             v-model:validity="f.laValid"
-            :host-id="hid"
+            :local="isLocalHost"
+            :host-id="hid || LOCAL_HOST_ID"
             :port="f.port"
           />
           <R l="环境变量覆写" class="env-row">

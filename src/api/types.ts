@@ -35,12 +35,15 @@ export type DshVersion = R<'id' | 'version' | 'dir' | 'dedicated_home'> &
     dedicated_home_users?: S[]
     host_id?: S
   }
+export type LaunchAddressMode =
+  'loopback' | 'lan' | 'public' | 'forward' | 'direct'
 export type DshInstance = R<'id' | 'name' | 'version_id' | 'home_id'> &
   R<'default_profile' | 'last_profile', O> & {
     host_id?: S
     env_overrides: R<S>
     port?: N | null
-    launch_address_mode?: 'default' | 'direct' | 'tailscale' | 'custom' | null
+    launch_address_mode?:
+      LaunchAddressMode | 'default' | 'tailscale' | 'custom' | null
     launch_address_value?: O
   }
 export type LaunchAddressPreview = {

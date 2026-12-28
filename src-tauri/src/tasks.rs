@@ -1426,7 +1426,11 @@ async fn commit_instance(
             default_profile: dp,
             last_profile: lp,
             port: pt,
-            launch_address_mode: None,
+            launch_address_mode: crate::launch_address::LaunchAddressSelection::default_for(
+                host.builtin,
+            )
+            .storage()
+            .0,
             launch_address_value: None,
         });
         Ok(id)

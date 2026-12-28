@@ -1,26 +1,33 @@
 <script setup lang="ts">
 import { computed as c, ref, watch } from 'vue'
 import { api } from '@/api'
-import type { LaunchAddressPreview } from '@/api/types'
-import { R } from '@/components/ui'
-
-type LaunchAddrMode = 'default' | 'direct'
+import { LOCAL_HOST_ID, type LaunchAddressPreview } from '@/api/types'
+import { needsAddressProbe, type LaunchMode } from '@/launchAddress'
 
 const props = defineProps<{
-  mode: LaunchAddrMode
+  mode: LaunchMode
+  local: boolean
   hostId?: string
   port: string
   disabled?: boolean
 }>()
 const emit = defineEmits<{
-  'update:mode': [LaunchAddrMode]
+  'update:mode': [LaunchMode]
   'update:validity': [boolean]
 }>()
 
-const modeOpts = [
-  { value: 'default', label: '端口转发' },
-  { value: 'direct', label: 'IP 直连' },
-]
+const modeOpts = c(() =>
+  props.local
+    ? [
+        { value: 'loopback', label: '回环' },
+        { value: 'lan', label: '局域网' },
+        { value: 'public', label: '公网' },
+      ]
+    : [
+        { value: 'forward', label: '端口转发' },
+        { value: 'direct', label: 'IP 直连' },
+      ],
+)
 
 const preview = ref<LaunchAddressPreview | null>(null)
 const loading = ref(false)
@@ -33,8 +40,10 @@ const numPort = c(() => {
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null
 })
 
+const probeable = c(() => needsAddressProbe(props.mode))
+
 function emitValidity() {
-  if (props.mode === 'default') return emit('update:validity', true)
+  if (!probeable.value) return emit('update:validity', true)
   if (!preview.value) return emit('update:validity', false)
   emit('update:validity', !preview.value.error && !!preview.value.access_host)
 }
@@ -69,113 +78,121 @@ async function runPreview(expectedSeq?: number) {
   }
 }
 
-function schedule() {
-  const s = ++seq
-  if (props.mode === 'default') {
-    preview.value = null
-    loading.value = false
-    emit('update:validity', true)
-    return
-  }
-  void runPreview(s)
-}
-
 watch(
-  () => [props.mode, props.hostId, props.port] as const,
-  () => schedule(),
+  () => [props.mode, props.local, props.hostId, props.port] as const,
+  () => {
+    const s = ++seq
+    if (!probeable.value) {
+      preview.value = null
+      loading.value = false
+      emit('update:validity', true)
+      return
+    }
+    void runPreview(s)
+  },
   { immediate: true },
 )
 
-const errorMsg = c(() =>
-  props.mode === 'default' ? '' : (preview.value?.error ?? ''),
-)
+const errorMsg = c(() => (probeable.value ? (preview.value?.error ?? '') : ''))
 
-const listenDesc = c(() => {
-  if (props.mode === 'default') return '127.0.0.1（回环监听，经端口转发访问）'
-  const b = preview.value?.bind_host
-  const p = preview.value?.listen_port
-  if (b) return p ? `${b}:${p}（--host）` : b
-  return ''
-})
-const accessDesc = c(() => {
-  if (props.mode === 'default')
-    return '127.0.0.1（经端口转发访问，含启动 token）'
+const accessUrl = c(() => {
   const ah = preview.value?.access_host
+  if (!ah) return ''
   const p = preview.value?.listen_port
-  if (ah && p)
-    return `http://${ah.includes(':') ? '[' + ah + ']' : ah}:${p}/?token=…`
-  return ah ? `http://${ah}/?token=…` : ''
+  const host = ah.includes(':') ? '[' + ah + ']' : ah
+  return p ? `http://${host}:${p}/?token=…` : `http://${host}/?token=…`
+})
+
+const kindLabel = c(() => {
+  if (props.mode === 'lan') return '局域网地址'
+  if (props.mode === 'public') return '公网地址'
+  return preview.value?.address_kind || '连接地址'
+})
+
+const previewText = c(() => {
+  if (!probeable.value || errorMsg.value) return ''
+  if (loading.value && !preview.value) return ''
+  if (!accessUrl.value) return ''
+  return `${kindLabel.value} · 访问 ${accessUrl.value}`
 })
 </script>
 
 <template>
-  <R l="启动地址" class="launch-addr-row" val>
-    <div class="addr-box">
+  <div class="field-row launch-addr-row">
+    <span class="field-label">启动地址</span>
+    <div class="field-value launch-addr-value">
       <a-select
         :model-value="mode"
         :options="modeOpts"
-        style="width: 280px"
+        style="width: 240px"
         :disabled="disabled"
-        @change="(v) => emit('update:mode', v as LaunchAddrMode)"
+        @change="(v) => emit('update:mode', v as LaunchMode)"
       />
-      <template v-if="mode === 'direct'">
-        <div v-if="loading" class="muted sm addr-preview">
-          正在根据连接配置探测直连 IP…
-        </div>
-        <div v-if="errorMsg" class="error-text">{{ errorMsg }}</div>
-        <div v-if="!errorMsg && preview" class="addr-preview muted sm">
-          <div>
-            连接地址类型：{{ preview.address_kind || 'IP 直连' }}
-            <button type="button" class="btn-text" @click="() => runPreview()">
-              重新探测
-            </button>
-          </div>
-          <div>监听地址：{{ listenDesc }}</div>
-          <div>
-            访问地址：<span class="mono">{{ accessDesc }}</span>
-            <span class="muted">（启动后自动生成带真实 token 的完整链接）</span>
-          </div>
-        </div>
-      </template>
-      <p class="muted sm addr-hint">
-        {{
-          mode === 'default'
-            ? '沿用 127.0.0.1 回环监听与端口转发访问。'
-            : '自动使用当前连接该机器所用的 IP（Tailscale、局域网或公网 IP）绑定并生成访问链接。'
-        }}
-      </p>
     </div>
-  </R>
+    <div
+      v-if="probeable && (loading || errorMsg || previewText || preview)"
+      class="launch-addr-sub addr-preview"
+    >
+      <span v-if="loading && !errorMsg && !previewText" class="muted sm"
+        >正在探测…</span
+      >
+      <span v-if="errorMsg" class="error-text">{{ errorMsg }}</span>
+      <span v-else-if="previewText" class="muted sm addr-preview-text">{{
+        previewText
+      }}</span>
+      <button
+        type="button"
+        class="btn-text"
+        :disabled="loading"
+        @click="() => runPreview()"
+      >
+        重新探测
+      </button>
+    </div>
+  </div>
 </template>
 
 <style scoped>
-.addr-box {
+.launch-addr-row {
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 20px;
+  row-gap: 6px;
+}
+.launch-addr-value {
+  max-width: none;
+  flex: 0 0 auto;
+}
+.launch-addr-sub {
+  flex: 0 0 100%;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  width: 320px;
-  max-width: 100%;
+  min-width: 0;
   text-align: left;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.addr-preview-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .btn-text {
+  flex-shrink: 0;
+  margin-left: auto;
   border: none;
   background: transparent;
-  color: inherit;
-  text-decoration: underline;
+  color: var(--dl-accent-ink);
   cursor: pointer;
-  font-size: inherit;
-  padding: 0;
-  margin-left: 8px;
-}
-.addr-preview {
-  line-height: 1.5;
   font-size: 12px;
-  word-break: break-all;
-}
-.addr-hint {
-  margin: 0;
+  padding: 0 2px;
   line-height: 1.5;
-  font-size: 12px;
+}
+.btn-text:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.btn-text:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>

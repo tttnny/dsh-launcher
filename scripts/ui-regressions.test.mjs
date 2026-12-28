@@ -332,7 +332,7 @@ const SC = {
   async 'launchaddr#/instances/i-remote|launch address select has port-forward and IP-direct only, no input, URL follows connection IP'() {
     await toSet()
     await E("F.q('.settings-body .launch-addr-row')")
-    await T('端口转发', '.launch-addr-row')
+    await T('IP 直连', '.launch-addr-row')
     await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
     await EQ("!!F.q('.launch-addr-row .error-text')", false)
 
@@ -379,6 +379,10 @@ const SC = {
         'http://' + ip + ':3099/?token=…',
         '.launch-addr-row .addr-preview',
       )
+      await EQ(
+        "F.q('.launch-addr-row .addr-preview').getBoundingClientRect().width > 350",
+        true,
+      )
     }
 
     await E(
@@ -413,17 +417,98 @@ const SC = {
     await E("F.btn('.save-bar button', '保存').click()")
     await T('设置已保存')
     await K(
-      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === null",
+      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === 'forward'",
     )
-  },
-  async 'launchaddr-legacy#/instances/i-remote|legacy mode without value renders port forwarding without input or error'() {
-    await toSet()
+
+    await E(`(async () => {
+      const db = JSON.parse(localStorage.getItem('dsh-launcher.mock.v1'))
+      db.instances.find(i => i.id === 'i-remote').launch_address_mode = null
+      localStorage.setItem('dsh-launcher.mock.v1', JSON.stringify(db))
+      await (await F.store()).refreshInstances()
+    })()`)
+    await pickLa('端口转发')
     await T('端口转发', '.launch-addr-row')
+    await pickLa('IP 直连')
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+  },
+  async 'launchaddr-local#/instances/i-main|local instance offers loopback, LAN, and public modes without input and blocks save when no public IP'() {
+    await toSet()
+    await T('启动地址', '.launch-addr-row')
+    await T('回环', '.launch-addr-row')
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+
+    const pickLa = async (label) => {
+      const cur = await E(
+        "F.q('.launch-addr-row .arco-select-view-value')?.innerText.trim()",
+      )
+      if (cur !== label) {
+        await E("F.q('.launch-addr-row .arco-select').click()")
+        await C(OPT, label)
+        await T(label, '.launch-addr-row')
+        await E('new Promise(r => setTimeout(r, 200))')
+      }
+    }
+
+    await E("F.q('.launch-addr-row .arco-select').click()")
+    await E('new Promise(r => setTimeout(r, 150))')
+    const optsJson =
+      "JSON.stringify(Array.from(document.querySelectorAll('.arco-select-dropdown li')).filter(e => e.offsetParent !== null).map(e => e.innerText.trim()))"
+    await EQ(optsJson, JSON.stringify(['回环', '局域网', '公网']))
+    await E('document.body.click()')
+
+    await pickLa('局域网')
+    await K("F.q('.launch-addr-row').innerText.includes('http://172.20.10.2')")
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+    await EQ(
+      "F.q('.launch-addr-row').getBoundingClientRect().height < 110",
+      true,
+    )
+    await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-main')?.launch_address_mode === 'lan'",
+    )
+
+    await E('window.__mockLocalPublicIp = null')
+    await pickLa('公网')
+    await T('本机未检测到公网 IP，请改用局域网', '.launch-addr-row')
+    await EQ("F.btn('.save-bar button','保存').disabled", true)
+
+    await E("window.__mockLocalPublicIp = '47.98.1.9'")
+    await E("F.btn('.launch-addr-row button', '重新探测').click()")
+    await K("F.q('.launch-addr-row').innerText.includes('47.98.1.9')")
+    await K("!F.btn('.save-bar button', '保存').disabled")
+    await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-main')?.launch_address_mode === 'public'",
+    )
+
+    await pickLa('回环')
+    await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-main')?.launch_address_mode === 'loopback'",
+    )
+    await E('window.__mockLocalPublicIp = undefined')
+  },
+  async 'launchaddr-legacy#/instances/i-remote|remote null defaults to IP direct and explicit forward stays port forward without input'() {
+    await toSet()
+    await T('IP 直连', '.launch-addr-row')
     await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
     await NT('启动地址不能为空', '.launch-addr-row')
     await L('.settings-body .name-input', '服务器实例改名')
     await K("!F.btn('.save-bar button', '保存').disabled")
     await L('.settings-body .name-input', '服务器实例')
+
+    await E("F.q('.launch-addr-row .arco-select').click()")
+    await C(OPT, '端口转发')
+    await T('端口转发', '.launch-addr-row')
+    await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === 'forward'",
+    )
   },
   async 'save#/instances/i-main|60 and 66 reject duplicate variables and keep edits made during save dirty'() {
     await toSet()

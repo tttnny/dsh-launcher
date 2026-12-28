@@ -2517,7 +2517,7 @@ impl<R: Runtime> Ctx<'_, R> {
         let node = crate::runtime::node_for_spawn_checked_for(self.1, None).await?;
         let shost = crate::launch::web_app_supports_host(&ver.dir);
         if direct_mode && !shost {
-            bail!("本地 DSH 版本不支持 --host 参数，无法使用 IP 直连，请改用端口转发");
+            bail!("本地 DSH 版本不支持 --host 参数，无法使用该启动地址");
         }
         let mut launch_args = build_launch_args(&plan, shost);
         if launch_args.bind_host.is_some() {
@@ -4148,7 +4148,7 @@ mod tests {
         let node = d.0.write_exe("fake-node", "#!/usr/bin/env python3\nimport signal, json, os, socket, sys\nopen(os.environ['DSH_HOME'] + '/argv.txt', 'w').write(json.dumps(sys.argv[1:]))\nargs = sys.argv[1:]\nhost = args[args.index('--host') + 1] if '--host' in args else '127.0.0.1'\nport = int(args[args.index('--port') + 1]) if '--port' in args else 0\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((host, port))\nsrv.listen(5)\nprint(f'dsh web: http://{host}:{srv.getsockname()[1]}/?token=custom-token-123', flush=True)\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nimport time\nwhile True: time.sleep(1)\n");
         let port = free_port();
         let (st, mut inst) = d.fixed(port, None, "");
-        inst.launch_address_mode = Some("direct".into());
+        inst.launch_address_mode = Some("lan".into());
         inst.launch_address_value = None;
         {
             let mut c = st.config.lock().unwrap();
