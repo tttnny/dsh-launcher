@@ -40,16 +40,13 @@ export type DshInstance = R<'id' | 'name' | 'version_id' | 'home_id'> &
     host_id?: S
     env_overrides: R<S>
     port?: N | null
-    launch_address_mode?: 'default' | 'tailscale' | 'custom' | null
+    launch_address_mode?: 'default' | 'direct' | 'tailscale' | 'custom' | null
     launch_address_value?: O
   }
 export type LaunchAddressPreview = {
   mode: S
-  tailscale_ip: O
-  tailscale_error: O
+  address_kind: O
   bind_host: O
-  public_url: O
-  trusted_hosts: S[]
   access_host: O
   listen_port: N | null
   error: O

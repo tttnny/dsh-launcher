@@ -92,16 +92,11 @@ export const api = {
   acknowledgeWindowAction: (id: S) =>
     call<void>('acknowledge_window_action', { id }),
   subscribeWindowActions: (cb: () => void) => subV('window-actions-ready', cb),
-  previewLaunchAddress: (
-    hostId: O | undefined,
-    mode: S,
-    value: O,
-    port: number | null,
-  ) =>
+  previewLaunchAddress: (hostId: O | undefined, mode: S, port: number | null) =>
     call<T.LaunchAddressPreview>('preview_launch_address', {
       hostId: hostId ?? null,
       mode,
-      value,
+      value: null,
       port,
     }),
   startInstance: (id: S, profile: S) =>

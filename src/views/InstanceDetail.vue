@@ -144,13 +144,9 @@ const menuItems = c<MenuItem[]>(() => [
   },
 ])
 const launchAddrLabel = c(() => {
-  const i = inst.value
-  if (!i || !i.launch_address_mode || i.launch_address_mode === 'default')
-    return ''
-  const v = i.launch_address_value?.trim()
-  if (i.launch_address_mode === 'tailscale')
-    return v ? `Tailscale（${v}）` : 'Tailscale（自动探测）'
-  return `自定义（${v ?? ''}）`
+  const m = inst.value?.launch_address_mode
+  if (m === 'direct' || m === 'tailscale') return 'IP 直连'
+  return ''
 })
 const infoRows = c(() => [
   ['端口', String(inst.value?.port ?? '自动分配'), '', 'mono'],
@@ -188,8 +184,7 @@ const f = reactive({
   home: '',
   prof: undefined as string | undefined,
   port: '',
-  laMode: 'default' as 'default' | 'tailscale' | 'custom',
-  laValue: '',
+  laMode: 'default' as 'default' | 'direct',
   laValid: true,
   env: [] as { key: string; value: string }[],
 })
@@ -215,7 +210,6 @@ const snap = () =>
     f.prof || null,
     f.port.trim(),
     f.laMode,
-    f.laMode === 'default' ? '' : f.laValue.trim(),
     Object.entries(envObj()).sort(([a], [b]) => a.localeCompare(b)),
   ])
 const dirty = c(() => snap() !== baseSnap.value)
@@ -246,11 +240,10 @@ function resetForm() {
     prof: i.default_profile ?? undefined,
     port: i.port != null ? String(i.port) : '',
     laMode:
-      i.launch_address_mode === 'tailscale' ||
-      i.launch_address_mode === 'custom'
-        ? i.launch_address_mode
+      i.launch_address_mode === 'direct' ||
+      i.launch_address_mode === 'tailscale'
+        ? 'direct'
         : 'default',
-    laValue: i.launch_address_value ?? '',
     laValid: true,
     env: Object.entries(i.env_overrides ?? {}).map(([key, value]) => ({
       key,
@@ -272,9 +265,7 @@ const saveAct = useAction(async () => {
   if (!name) throw new Error('实例名称不能为空')
   if (!envValid.value) throw new Error('请修正环境变量后再保存')
   if (!f.laValid)
-    throw new Error(
-      '请检查启动地址配置（Tailscale 地址不可用时请手填 100.x.x.x）',
-    )
+    throw new Error('当前连接配置暂不支持 IP 直连，请查看提示或改用端口转发')
   const port = f.port.trim() ? Number(f.port.trim()) : null
   if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))
     throw new Error('端口需在 1–65535 之间，留空表示自动分配')
@@ -287,8 +278,7 @@ const saveAct = useAction(async () => {
     default_profile: f.prof || null,
     port,
     launch_address_mode: f.laMode === 'default' ? null : f.laMode,
-    launch_address_value:
-      f.laMode === 'default' ? null : f.laValue.trim() || null,
+    launch_address_value: null,
     env_overrides: envObj(),
   }
   const out = await api.updateInstance(inp, i.host_id)
@@ -517,7 +507,6 @@ watch(
           /></R>
           <LaunchAddressField
             v-model:mode="f.laMode"
-            v-model:value="f.laValue"
             v-model:validity="f.laValid"
             :host-id="hid"
             :port="f.port"

@@ -82,25 +82,15 @@ pub fn instance_env_for(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchAddressArgs {
     pub bind_host: Option<String>,
-    pub public_url: Option<String>,
-    pub trusted_hosts: Vec<String>,
     pub patch_file: Option<String>,
 }
 
-pub fn supports_flag(raw: &str, flag: &str) -> bool {
-    raw.contains(flag)
+pub fn supports_host(raw: &str) -> bool {
+    raw.contains("--host")
 }
-pub fn address_flag_support(raw: &str) -> (bool, bool, bool) {
-    (
-        supports_flag(raw, "--host"),
-        supports_flag(raw, "--public-url"),
-        supports_flag(raw, "--trusted-host"),
-    )
-}
-pub fn web_app_addr_flag_support(vdir: &Path) -> (bool, bool, bool) {
+pub fn web_app_supports_host(vdir: &Path) -> bool {
     std::fs::read_to_string(web_app_startup_for_layout(vdir, is_repo_checkout(vdir)))
-        .map(|s| address_flag_support(&s))
-        .unwrap_or((false, false, false))
+        .is_ok_and(|s| supports_host(&s))
 }
 pub fn address_overlay_yaml(bind_host: &str, port: u16) -> String {
     format!("- id: webserver\n  config:\n    host: '{bind_host}'\n    port: {port}\n")
@@ -125,12 +115,6 @@ pub fn instance_flags(
         if let Some(a) = addr {
             if let Some(h) = &a.bind_host {
                 args.extend(["--host".into(), h.clone()]);
-            }
-            if let Some(u) = &a.public_url {
-                args.extend(["--public-url".into(), u.clone()]);
-            }
-            for th in &a.trusted_hosts {
-                args.extend(["--trusted-host".into(), th.clone()]);
             }
         }
     }
@@ -245,8 +229,6 @@ mod tests {
     fn launch_address_args_build_expected_flags() {
         let plan = LaunchAddressArgs {
             bind_host: Some("100.64.5.6".into()),
-            public_url: None,
-            trusted_hosts: Vec::new(),
             patch_file: None,
         };
         assert_eq!(
@@ -265,10 +247,8 @@ mod tests {
             instance_flags("web", None, false, Some(&plan)),
             vec!["--profile", "web"]
         );
-        let domain_plan = LaunchAddressArgs {
-            bind_host: None,
-            public_url: Some("http://app.example.com:3088/".into()),
-            trusted_hosts: vec!["app.example.com".into()],
+        let ov_plan = LaunchAddressArgs {
+            bind_host: Some("192.168.1.20".into()),
             patch_file: Some("/tmp/ov.yml".into()),
         };
         let argv = instance_argv(
@@ -277,10 +257,17 @@ mod tests {
             "web",
             Some(3088),
             true,
-            Some(&domain_plan),
+            Some(&ov_plan),
         );
         let s = argv.join(" ");
-        assert!(s.contains("--patch /tmp/ov.yml --port 3088 --no-open --public-url http://app.example.com:3088/ --trusted-host app.example.com"), "{s}");
+        assert!(
+            s.contains("--patch /tmp/ov.yml --port 3088 --no-open --host 192.168.1.20"),
+            "{s}"
+        );
+        assert!(
+            !s.contains("--public-url") && !s.contains("--trusted-host"),
+            "{s}"
+        );
         assert_eq!(
             address_overlay_yaml("100.64.5.6", 3088),
             "- id: webserver\n  config:\n    host: '100.64.5.6'\n    port: 3088\n"
