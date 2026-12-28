@@ -210,8 +210,6 @@ pub struct RemoteRun {
     pub host: RemoteHost,
     pub remote_url: Option<String>,
     pub access_host: Option<String>,
-    pub public_url: Option<String>,
-    pub explicit_port: Option<u16>,
     pub pid: i32,
     pub started_at: Option<u64>,
     pub data_dir: PathBuf,
@@ -235,8 +233,6 @@ impl RemoteRun {
             host: rh,
             remote_url: None,
             access_host: None,
-            public_url: None,
-            explicit_port: None,
             pid,
             started_at,
             data_dir: dd,
@@ -252,10 +248,6 @@ pub struct RemoteRunRecord {
     pub token: Option<String>,
     #[serde(default)]
     pub access_host: Option<String>,
-    #[serde(default)]
-    pub public_url: Option<String>,
-    #[serde(default)]
-    pub explicit_port: Option<u16>,
     pub profile: String,
     pub pid: i32,
     #[serde(default)]
@@ -770,24 +762,12 @@ fn port_free_on(ip: IpAddr, port: u16) -> bool {
 fn build_launch_args(
     plan: &crate::launch_address::AddressPlan,
     supports_host: bool,
-    supports_pub: bool,
-    supports_trust: bool,
 ) -> LaunchAddressArgs {
     LaunchAddressArgs {
         bind_host: if supports_host {
             plan.bind_host.clone()
         } else {
             None
-        },
-        public_url: if supports_pub {
-            plan.public_url.clone()
-        } else {
-            None
-        },
-        trusted_hosts: if supports_trust {
-            plan.trusted_hosts.clone()
-        } else {
-            Vec::new()
         },
         patch_file: None,
     }
@@ -919,10 +899,8 @@ fn rec_json(
     url: Option<&str>,
     run: Option<&RemoteRun>,
 ) -> serde_json::Value {
-    let (ah, pu, ep) = run.map_or((None, None, None), |r| {
-        (r.access_host.clone(), r.public_url.clone(), r.explicit_port)
-    });
-    serde_json::json!({"url": url, "token": url.and_then(token_of), "profile": prof, "pid": pid, "started_at": started_at, "access_host": ah, "public_url": pu, "explicit_port": ep})
+    let ah = run.and_then(|r| r.access_host.clone());
+    serde_json::json!({"url": url, "token": url.and_then(token_of), "profile": prof, "pid": pid, "started_at": started_at, "access_host": ah})
 }
 fn recall_rec(recs: &RecMap, id: &str) -> Res<Option<RemoteRunRecord>> {
     recs.get(id)
@@ -1130,14 +1108,7 @@ async fn repair_remote_addr(s: &AppState, id: &str, prof: &str, run: &RemoteRun)
     Some(rurl)
 }
 fn remote_display_url(run: &RemoteRun, rurl: &str) -> String {
-    match crate::launch_address::remote_url_plan(
-        run.access_host.as_deref(),
-        run.public_url.clone(),
-        run.explicit_port,
-    ) {
-        Some(p) => p.format_url(rurl),
-        None => rurl.to_string(),
-    }
+    crate::launch_address::format_url_with_host(rurl, run.access_host.as_deref())
 }
 fn needs_direct_url(run: &RemoteRun) -> bool {
     let Some(ah) = run.access_host.as_deref() else {
@@ -1319,21 +1290,17 @@ async fn spawn_remote_instance_with(
         txt(next(pdir.is_some())),
     );
     let is_web = is_web_manifest(prof, pdoc.as_deref());
-    let web_port = is_web.then(|| {
-        launch
-            .map(|l| l.listen_port(inst.port))
-            .unwrap_or_else(|| inst.port.unwrap_or(0))
-    });
-    let sraw = sdoc.as_deref().map(|b| String::from_utf8_lossy(b));
-    let (shost, spub, strust) = sraw
+    let web_port = is_web.then(|| inst.port.unwrap_or(0));
+    let shost = sdoc
         .as_deref()
-        .map(crate::launch::address_flag_support)
-        .unwrap_or((false, false, false));
-    if launch.is_some_and(|p| p.bind_host.is_some()) && !shost {
-        bail!("远端 DSH 版本不支持 --host 参数，无法绑定所选启动地址，请升级远端 DSH 版本或改用默认启动地址");
+        .is_some_and(|b| crate::launch::supports_host(&String::from_utf8_lossy(b)));
+    if launch.is_some() && !shost {
+        bail!(
+            "远端 DSH 版本不支持 --host 参数，无法使用 IP 直连，请升级远端 DSH 版本或改用端口转发"
+        );
     }
     let mut launch_args = launch
-        .map(|p| build_launch_args(p, shost, spub, strust))
+        .map(|p| build_launch_args(p, shost))
         .unwrap_or_default();
     if let (true, Some(p), Some(raw)) = (is_web, patch.as_deref(), patch_doc.as_deref()) {
         let upd = profile::set_lan_bind_port(raw, inst.port.unwrap_or(0));
@@ -1409,8 +1376,6 @@ async fn spawn_remote_instance_with(
         spawn_remote_proc(s, host, &rh, &node, argv, &log, Some(&pdirs)).await?;
     let mut run = RemoteRun::of(host, rh, dd, &inst.id, pid, st);
     run.access_host = launch.and_then(|l| l.access_host.clone());
-    run.public_url = launch.and_then(|l| l.public_url.clone());
-    run.explicit_port = launch.and_then(|l| l.explicit_port);
     let val = rec_json(prof, pid, st, None, Some(&run));
     warn_mutate_recs(
         s,
@@ -1665,8 +1630,6 @@ async fn register_remote_adoption(
         if let Ok((_, recs)) = read_recs(s, &run.host, &run.data_dir).await {
             if let Ok(Some(rec)) = recall_rec(&recs, &inst.id) {
                 run.access_host = rec.access_host;
-                run.public_url = rec.public_url;
-                run.explicit_port = rec.explicit_port;
             }
         }
     }
@@ -2405,12 +2368,8 @@ impl<R: Runtime> Ctx<'_, R> {
             cfg.home_path(&inst.home_id),
         )
         .await?;
-        let addr_custom = plan.is_custom();
-        let rem_port = addr_custom
-            .then(|| plan.listen_port(inst.port))
-            .filter(|p| *p > 0)
-            .or(inst.port);
-        if let Some(p) = rem_port {
+        let direct_mode = plan.is_direct();
+        if let Some(p) = inst.port {
             check_fixed_port(self.1, id, Some(&rh.target), p).await?;
         }
         self.emit_s(id, S::Starting, Some(prof.into()));
@@ -2441,15 +2400,10 @@ impl<R: Runtime> Ctx<'_, R> {
                     bail!("无法确认「{dn}」上的端口状态，已停止启动：{r}");
                 }
             }
-            let resolved = if addr_custom {
-                Some(plan.clone())
-            } else {
-                None
-            };
-            let (run, offset) = spawn_remote_instance_with(self.1, cfg, host, inst, ver, prof, resolved.as_ref()).await?;
+            let resolved = if direct_mode { Some(&plan) } else { None };
+            let (run, offset) = spawn_remote_instance_with(self.1, cfg, host, inst, ver, prof, resolved).await?;
             crate::log_info!("实例 {id} 已在「{dn}」上拉起（pid {}，profile: {prof}）", run.pid);
             let mut e = RunningInstance::new(&inst.home_id, prof, inst.port);
-            if addr_custom && rem_port.is_some() { e.fixed_port = rem_port; }
             e.remote = Some(run.clone());
             if let Err(e) = self.register_running(id, e).await {
                 crate::log_warn!("实例 {id} 在「{dn}」上已拉起，但登记运行状态失败：{e}");
@@ -2494,27 +2448,23 @@ impl<R: Runtime> Ctx<'_, R> {
             )
             .await?
         } else {
-            crate::launch_address::plan_for_selection(
-                &crate::launch_address::LaunchAddressSelection::Default,
-                0,
-                None,
-            )?
+            crate::launch_address::port_forward_plan()
         };
-        let addr_custom = plan.is_custom();
+        let direct_mode = plan.is_direct();
         let bind_ip = plan_bind_ip(&plan);
-        let plan_port = plan.listen_port(inst.port);
+        let plan_port = inst.port.unwrap_or(0);
         if let Some(ip) = bind_ip {
             if !port_free_on(ip, 0) {
                 bail!("无法在本机绑定所选监听地址 {ip}：请确认本机网卡或 Tailscale 接口已启用并拥有该地址");
             }
         }
-        let web_port = if addr_custom {
+        let web_port = if direct_mode {
             Some(plan_port)
         } else {
             web_base
         };
         let port_for_bind = web_port.unwrap_or(0);
-        let pinned = if addr_custom && port_for_bind != 0 {
+        let pinned = if direct_mode && port_for_bind != 0 {
             let ip = bind_ip.unwrap_or(IpAddr::from([127, 0, 0, 1]));
             Some(local_web_addr(home, prof, port_for_bind, Some(ip))?)
         } else {
@@ -2528,14 +2478,14 @@ impl<R: Runtime> Ctx<'_, R> {
             match TcpListener::bind(addr) {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::AddrInUse => {
-                    if !addr_custom {
+                    if !direct_mode {
                         return self.adopt_occupied_local(inst, prof, addr).await;
                     }
                     bail!("本机监听地址 {addr} 已被占用，请修改端口后重试");
                 }
                 Err(e) => bail!("无法确认端口状态（{addr}）：{e}"),
             }
-        } else if addr_custom {
+        } else if direct_mode {
             check_fixed_port(self.1, id, None, plan_port).await?;
         }
         if let (Some(h), Some(port)) = (home, web_port) {
@@ -2565,8 +2515,11 @@ impl<R: Runtime> Ctx<'_, R> {
             }
         }
         let node = crate::runtime::node_for_spawn_checked_for(self.1, None).await?;
-        let (shost, spub, strust) = crate::launch::web_app_addr_flag_support(&ver.dir);
-        let mut launch_args = build_launch_args(&plan, shost, spub, strust);
+        let shost = crate::launch::web_app_supports_host(&ver.dir);
+        if direct_mode && !shost {
+            bail!("本地 DSH 版本不支持 --host 参数，无法使用该启动地址");
+        }
+        let mut launch_args = build_launch_args(&plan, shost);
         if launch_args.bind_host.is_some() {
             let patch_raw = home
                 .and_then(|h| profile_dir(h, prof).ok())
@@ -2614,12 +2567,12 @@ impl<R: Runtime> Ctx<'_, R> {
             prof,
             pinned
                 .map(|a| a.port())
-                .or(if addr_custom { web_port } else { None }),
+                .or(if direct_mode { web_port } else { None }),
         );
         (entry.local_pid, entry.local_started_at, entry.kill) =
             (lpid, launched.map(|(_, t)| t), kill.clone());
         entry.access_host = plan.access_host.clone();
-        if addr_custom {
+        if direct_mode {
             entry.fixed_port = Some(port_for_bind);
         }
         if let Err(e) = self.register_running(id, entry).await {
@@ -2641,7 +2594,7 @@ impl<R: Runtime> Ctx<'_, R> {
                 (stdout, stderr),
                 pinned,
                 launched,
-                if addr_custom {
+                if direct_mode {
                     Some(plan.clone())
                 } else {
                     None
@@ -3708,8 +3661,6 @@ mod tests {
     }
     fn rrun() -> RemoteRun {
         RemoteRun {
-            public_url: None,
-            explicit_port: None,
             host_id: "host-server".into(),
             host: RemoteHost {
                 id: "host-server".into(),
@@ -3881,25 +3832,17 @@ mod tests {
     }
 
     #[test]
-    fn remote_non_loopback_url_uses_access_host_and_public_url() {
+    fn remote_direct_url_uses_connection_ip_host() {
         let mut run = rrun();
         assert!(!needs_direct_url(&run));
-        run.access_host = Some("100.64.5.6".into());
-        assert!(needs_direct_url(&run));
-        assert_eq!(
-            remote_display_url(&run, "http://127.0.0.1:3080/?token=abc"),
-            "http://100.64.5.6:3080/?token=abc"
-        );
-        run.explicit_port = Some(8443);
-        assert_eq!(
-            remote_display_url(&run, "http://127.0.0.1:3080/?token=abc"),
-            "http://100.64.5.6:8443/?token=abc"
-        );
-        run.public_url = Some("https://app.example.com/dsh/".into());
-        assert_eq!(
-            remote_display_url(&run, "http://127.0.0.1:3080/?token=abc"),
-            "https://app.example.com/dsh/?token=abc"
-        );
+        for host_ip in ["100.64.5.6", "192.168.31.10", "203.0.113.9"] {
+            run.access_host = Some(host_ip.into());
+            assert!(needs_direct_url(&run));
+            assert_eq!(
+                remote_display_url(&run, "http://127.0.0.1:3080/?token=abc"),
+                format!("http://{host_ip}:3080/?token=abc")
+            );
+        }
     }
 
     #[tokio::test]
@@ -4205,8 +4148,8 @@ mod tests {
         let node = d.0.write_exe("fake-node", "#!/usr/bin/env python3\nimport signal, json, os, socket, sys\nopen(os.environ['DSH_HOME'] + '/argv.txt', 'w').write(json.dumps(sys.argv[1:]))\nargs = sys.argv[1:]\nhost = args[args.index('--host') + 1] if '--host' in args else '127.0.0.1'\nport = int(args[args.index('--port') + 1]) if '--port' in args else 0\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((host, port))\nsrv.listen(5)\nprint(f'dsh web: http://{host}:{srv.getsockname()[1]}/?token=custom-token-123', flush=True)\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nimport time\nwhile True: time.sleep(1)\n");
         let port = free_port();
         let (st, mut inst) = d.fixed(port, None, "");
-        inst.launch_address_mode = Some("custom".into());
-        inst.launch_address_value = Some(lan_ip.to_string());
+        inst.launch_address_mode = Some("lan".into());
+        inst.launch_address_value = None;
         {
             let mut c = st.config.lock().unwrap();
             c.instances[0] = inst.clone();

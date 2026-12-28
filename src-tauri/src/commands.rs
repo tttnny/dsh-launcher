@@ -1052,7 +1052,21 @@ pub fn list_instances(
                 .iter()
                 .find(|v| v.id == i.version_id && v.host_id == i.host_id)
                 .map(|v| v.version.as_str());
-            merge_json(i, [("version_name", json!(vn))])
+            let la = crate::launch_address::LaunchAddressSelection::from_instance(
+                i,
+                c.host(Some(i.host_id.as_str()))
+                    .or_else(|_| resolve_host(&c, None))
+                    .expect("host exists"),
+            )
+            .storage()
+            .0;
+            merge_json(
+                i,
+                [
+                    ("version_name", json!(vn)),
+                    ("launch_address_mode", json!(la)),
+                ],
+            )
         })
         .collect())
 }
@@ -1094,7 +1108,11 @@ pub async fn create_instance(
         default_profile: None,
         last_profile: None,
         port: None,
-        launch_address_mode: None,
+        launch_address_mode: crate::launch_address::LaunchAddressSelection::default_for(
+            host.builtin,
+        )
+        .storage()
+        .0,
         launch_address_value: None,
     };
     state.commit(|c| {
@@ -1155,19 +1173,20 @@ pub async fn update_instance(
 ) -> Res<DshInstance> {
     input.name = check_name(&input.name, "实例名称不能为空")?;
     let _lc = lock_lifecycle(&state).await?;
-    let (hid, home_ch) = {
+    let (hid, is_local, home_ch) = {
         let c = state.cfg();
         let (h, pos) = validate_inst_update(&c, &input, host_id.as_deref())?;
-        (h.id.clone(), c.instances[pos].home_id != input.home_id)
+        (
+            h.id.clone(),
+            h.builtin,
+            c.instances[pos].home_id != input.home_id,
+        )
     };
     (input.host_id, input.port) = (hid, input.port.filter(|p| *p > 0));
-    input.launch_address_mode = input
-        .launch_address_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "default")
-        .map(str::to_string);
-    let sel = crate::launch_address::LaunchAddressSelection::from_instance(&input)?;
+    let sel = crate::launch_address::LaunchAddressSelection::from_mode(
+        input.launch_address_mode.as_deref(),
+        is_local,
+    );
     (input.launch_address_mode, input.launch_address_value) = sel.storage();
     let (la_ch, port_ch) = {
         let c = state.cfg();
@@ -1566,50 +1585,32 @@ pub async fn preview_launch_address(
     value: Option<String>,
     port: Option<u16>,
 ) -> Res<crate::launch_address::LaunchAddressPreview> {
+    let _ = value;
     let host = {
         let c = state.cfg();
         resolve_host(&c, host_id.as_deref())?.clone()
     };
-    let sel = crate::launch_address::LaunchAddressSelection::parse(Some(&mode), value.as_deref())?;
+    let sel = crate::launch_address::LaunchAddressSelection::for_host(Some(&mode), &host);
     let mut out = crate::launch_address::LaunchAddressPreview {
-        mode: sel.storage().0.unwrap_or_else(|| "default".into()),
+        mode: sel.storage().0.unwrap_or_default(),
         ..Default::default()
     };
-    if sel == crate::launch_address::LaunchAddressSelection::Default {
+    out.listen_port = port.filter(|p| *p > 0);
+    if sel == crate::launch_address::LaunchAddressSelection::PortForward {
         out.access_host = Some("127.0.0.1".into());
+        out.address_kind = Some("回环地址".into());
         return Ok(out);
     }
-    let (ts_ip, ts_err) = match &sel {
-        crate::launch_address::LaunchAddressSelection::Tailscale(Some(ip)) => {
-            (Some(ip.clone()), None)
+    match crate::launch_address::resolve_selection_target(&state, &host, sel).await {
+        Ok((Some(ip), kind)) => {
+            let ip_s = ip.to_string();
+            out.access_host = Some(ip_s.clone());
+            out.bind_host = Some(ip_s);
+            out.address_kind = Some(kind);
         }
-        crate::launch_address::LaunchAddressSelection::Tailscale(None) => {
-            crate::launch_address::detect_tailscale_for_host(&state, &host).await
-        }
-        crate::launch_address::LaunchAddressSelection::Custom(_)
-        | crate::launch_address::LaunchAddressSelection::Default => (None, None),
-    };
-    out.tailscale_ip = ts_ip.clone();
-    out.tailscale_error = ts_err;
-    match crate::launch_address::plan_for_selection(&sel, port.unwrap_or(0), ts_ip.as_deref()) {
-        Ok(p) => {
-            out.listen_port = Some(p.listen_port(port.filter(|p| *p > 0)));
-            out.bind_host = p.bind_host;
-            out.public_url = p.public_url;
-            out.trusted_hosts = p.trusted_hosts;
-            out.access_host = p.access_host;
-            if out.public_url.is_none()
-                && out.access_host.is_some()
-                && out.listen_port.unwrap_or(0) > 0
-            {
-                let ah = out.access_host.clone().unwrap_or_default();
-                let hp = if ah.contains(':') {
-                    format!("[{ah}]")
-                } else {
-                    ah
-                };
-                out.public_url = Some(format!("http://{hp}:{}/", out.listen_port.unwrap()));
-            }
+        Ok((None, _)) => {
+            out.access_host = Some("127.0.0.1".into());
+            out.address_kind = Some("回环地址".into());
         }
         Err(e) => out.error = Some(e),
     }
@@ -2226,30 +2227,51 @@ mod tests {
         let inst = create_instance(st.clone(), "dev".into(), "v".into(), "hm".into(), None)
             .await
             .unwrap();
-        let mut bad_la = inst.clone();
-        bad_la.launch_address_mode = Some("tailscale".into());
-        bad_la.launch_address_value = Some("192.168.1.1".into());
-        assert!(update_instance(st.clone(), bad_la, None).await.is_err());
-        let mut ok_la = inst.clone();
-        ok_la.launch_address_mode = Some("tailscale".into());
-        ok_la.launch_address_value = Some(" 100.64.1.2 ".into());
-        let saved = update_instance(st.clone(), ok_la, None).await.unwrap();
-        assert_eq!(saved.launch_address_mode.as_deref(), Some("tailscale"));
-        assert_eq!(saved.launch_address_value.as_deref(), Some("100.64.1.2"));
+        assert_eq!(inst.launch_address_mode.as_deref(), Some("loopback"));
+        for (legacy, expected) in [
+            ("default", "loopback"),
+            ("custom", "loopback"),
+            ("unknown", "loopback"),
+            ("loopback", "loopback"),
+            ("direct", "lan"),
+            ("tailscale", "lan"),
+            ("lan", "lan"),
+            ("public", "public"),
+            ("forward", "loopback"),
+        ] {
+            let mut legacy_in = inst.clone();
+            legacy_in.launch_address_mode = Some(legacy.into());
+            legacy_in.launch_address_value = Some("https://example.com/dsh".into());
+            let saved = update_instance(st.clone(), legacy_in, None).await.unwrap();
+            assert_eq!(
+                saved.launch_address_mode.as_deref(),
+                Some(expected),
+                "local {legacy}"
+            );
+            assert_eq!(saved.launch_address_value, None);
+        }
+        let mut unset_local = inst.clone();
+        unset_local.launch_address_mode = None;
+        let saved_ul = update_instance(st.clone(), unset_local, None)
+            .await
+            .unwrap();
+        assert_eq!(saved_ul.launch_address_mode.as_deref(), Some("loopback"));
+
+        let mut direct_in = inst.clone();
+        direct_in.launch_address_mode = Some("lan".into());
+        let saved_d = update_instance(st.clone(), direct_in, None).await.unwrap();
+        assert_eq!(saved_d.launch_address_mode.as_deref(), Some("lan"));
         let on_disk: Config = serde_json::from_str(
             &std::fs::read_to_string(&app.state::<AppState>().config_path).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            on_disk
-                .instances
-                .iter()
-                .find(|i| i.id == saved.id)
-                .unwrap()
-                .launch_address_value
-                .as_deref(),
-            Some("100.64.1.2")
-        );
+        let found = on_disk
+            .instances
+            .iter()
+            .find(|i| i.id == saved_d.id)
+            .unwrap();
+        assert_eq!(found.launch_address_mode.as_deref(), Some("lan"));
+        assert_eq!(found.launch_address_value, None);
 
         assert_eq!(
             list_instances(st.clone(), None, Some(true)).unwrap().len(),
@@ -2304,6 +2326,73 @@ mod tests {
         assert!(std::fs::read_to_string(log_copy)
             .unwrap()
             .contains("[已隐藏]"));
+    }
+
+    #[tokio::test]
+    async fn remote_launch_address_defaults_and_legacy_migration() {
+        let d = TempDir::new("cmd-remote-la");
+        let rh = ts::host("h1", "lab", Some(REMOTE_DATA));
+        let rhm_id = crate::config::user_dsh_home_id(&rh);
+        let cfg = Config {
+            hosts: vec![Host::local(), rh],
+            homes: vec![ts::home(&rhm_id, "h1", "/srv/home")],
+            versions: vec![ts::version("rv", "1.0.0", "h1", "/srv/v")],
+            ..Default::default()
+        };
+        let f = FakeTransport::new();
+        for _ in 0..12 {
+            f.clone().answering(FakeAnswer::failed(2, "missing"));
+        }
+        let app = mk_app(ts::state_with(d.0.clone(), cfg, f));
+        let st = app.state::<AppState>();
+        let ri = create_instance(
+            st.clone(),
+            "rdev".into(),
+            "rv".into(),
+            rhm_id.clone(),
+            Some("h1".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ri.launch_address_mode.as_deref(), Some("direct"));
+        for (legacy, expected) in [
+            ("default", "forward"),
+            ("forward", "forward"),
+            ("custom", "forward"),
+            ("tailscale", "direct"),
+            ("direct", "direct"),
+            ("lan", "direct"),
+            ("loopback", "forward"),
+        ] {
+            let mut legacy_in = ri.clone();
+            legacy_in.launch_address_mode = Some(legacy.into());
+            legacy_in.launch_address_value = Some("100.64.1.2".into());
+            let saved = update_instance(st.clone(), legacy_in, Some("h1".into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                saved.launch_address_mode.as_deref(),
+                Some(expected),
+                "remote {legacy}"
+            );
+            assert_eq!(saved.launch_address_value, None);
+        }
+        let mut unset_remote = ri.clone();
+        unset_remote.launch_address_mode = None;
+        let saved_ur = update_instance(st.clone(), unset_remote, Some("h1".into()))
+            .await
+            .unwrap();
+        assert_eq!(saved_ur.launch_address_mode.as_deref(), Some("direct"));
+
+        let mut legacy_disk = st.cfg().instances[0].clone();
+        legacy_disk.launch_address_mode = None;
+        st.config.lock().unwrap().instances[0] = legacy_disk;
+        let listed = list_instances(st.clone(), None, Some(true)).unwrap();
+        let item = listed
+            .iter()
+            .find(|v| v["id"] == json!(ri.id))
+            .expect("listed remote instance");
+        assert_eq!(item["launch_address_mode"], json!("direct"));
     }
 
     #[test]
@@ -2367,6 +2456,7 @@ mod tests {
             ..Default::default()
         };
         cfg.instances[0].port = Some(3080);
+        cfg.instances[0].launch_address_mode = Some("loopback".into());
         let app = mk_app(ts::state_with(d.0.clone(), cfg, FakeTransport::new()));
         let st = app.state::<AppState>();
         st.run().await.insert(
@@ -2378,8 +2468,7 @@ mod tests {
         );
 
         let mut la = inst.clone();
-        la.launch_address_mode = Some("tailscale".into());
-        la.launch_address_value = Some("100.64.1.2".into());
+        la.launch_address_mode = Some("lan".into());
         let err = update_instance(st.clone(), la, None).await.unwrap_err();
         assert!(
             err.contains("启动地址") && !err.contains("DSH_HOME"),

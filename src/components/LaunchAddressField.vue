@@ -1,54 +1,37 @@
 <script setup lang="ts">
 import { computed as c, ref, watch } from 'vue'
 import { api } from '@/api'
-import type { LaunchAddressPreview } from '@/api/types'
-import { R } from '@/components/ui'
-
-type LaunchAddrMode = 'default' | 'tailscale' | 'custom'
+import { LOCAL_HOST_ID, type LaunchAddressPreview } from '@/api/types'
+import { needsAddressProbe, type LaunchMode } from '@/launchAddress'
 
 const props = defineProps<{
-  mode: LaunchAddrMode
-  value: string
+  mode: LaunchMode
+  local: boolean
   hostId?: string
   port: string
   disabled?: boolean
 }>()
 const emit = defineEmits<{
-  'update:mode': [LaunchAddrMode]
-  'update:value': [string]
+  'update:mode': [LaunchMode]
   'update:validity': [boolean]
 }>()
 
-const modeOpts = [
-  { value: 'default', label: '默认（本机回环 127.0.0.1）' },
-  { value: 'tailscale', label: 'Tailscale 局域网地址' },
-  { value: 'custom', label: '公网 / 自定义地址' },
-]
-
-function isTailscaleIpv4Input(raw: string): boolean {
-  const m = raw.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
-  if (!m) return false
-  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
-  if (octets.some((n) => n > 255)) return false
-  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127
-}
-
-function onModeChange(v: unknown) {
-  const next = v as LaunchAddrMode
-  emit('update:mode', next)
-  if (
-    next === 'tailscale' &&
-    props.value.trim() &&
-    !isTailscaleIpv4Input(props.value)
-  ) {
-    emit('update:value', '')
-  }
-}
+const modeOpts = c(() =>
+  props.local
+    ? [
+        { value: 'loopback', label: '回环' },
+        { value: 'lan', label: '局域网' },
+        { value: 'public', label: '公网' },
+      ]
+    : [
+        { value: 'forward', label: '端口转发' },
+        { value: 'direct', label: 'IP 直连' },
+      ],
+)
 
 const preview = ref<LaunchAddressPreview | null>(null)
 const loading = ref(false)
 let seq = 0
-let timer: ReturnType<typeof setTimeout> | undefined
 
 const numPort = c(() => {
   const t = props.port.trim()
@@ -57,24 +40,21 @@ const numPort = c(() => {
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null
 })
 
-const tsMissing = c(
-  () => props.mode === 'tailscale' && !preview.value?.tailscale_ip,
-)
+const probeable = c(() => needsAddressProbe(props.mode))
 
 function emitValidity() {
-  if (props.mode === 'default') return emit('update:validity', true)
+  if (!probeable.value) return emit('update:validity', true)
   if (!preview.value) return emit('update:validity', false)
-  emit('update:validity', !preview.value.error && !tsMissing.value)
+  emit('update:validity', !preview.value.error && !!preview.value.access_host)
 }
 
-async function runPreview() {
-  const s = ++seq
+async function runPreview(expectedSeq?: number) {
+  const s = typeof expectedSeq === 'number' ? expectedSeq : ++seq
   loading.value = true
   try {
     const p = await api.previewLaunchAddress(
       props.hostId,
       props.mode,
-      props.value.trim() || null,
       numPort.value,
     )
     if (s === seq) {
@@ -85,11 +65,8 @@ async function runPreview() {
     if (s === seq) {
       preview.value = {
         mode: props.mode,
-        tailscale_ip: null,
-        tailscale_error: null,
+        address_kind: null,
         bind_host: null,
-        public_url: null,
-        trusted_hosts: [],
         access_host: null,
         listen_port: null,
         error: String(e).replace(/^Error:\s*/, ''),
@@ -101,152 +78,121 @@ async function runPreview() {
   }
 }
 
-function schedule(immediate = false) {
-  if (timer) clearTimeout(timer)
-  if (props.mode === 'default') {
-    preview.value = null
-    emit('update:validity', true)
-    return
-  }
-  if (immediate) void runPreview()
-  else timer = setTimeout(() => void runPreview(), 250)
-}
-
 watch(
-  () => [props.mode, props.value, props.hostId, props.port] as const,
-  (cur, prev) => schedule(cur.join('|') !== (prev ?? []).join('|')),
+  () => [props.mode, props.local, props.hostId, props.port] as const,
+  () => {
+    const s = ++seq
+    if (!probeable.value) {
+      preview.value = null
+      loading.value = false
+      emit('update:validity', true)
+      return
+    }
+    void runPreview(s)
+  },
   { immediate: true },
 )
 
-const errorMsg = c(() =>
-  props.mode === 'default' ? '' : (preview.value?.error ?? ''),
-)
+const errorMsg = c(() => (probeable.value ? (preview.value?.error ?? '') : ''))
 
-const showManualInput = c(
-  () => props.mode === 'custom' || props.mode === 'tailscale',
-)
-
-const listenDesc = c(() => {
-  if (props.mode === 'default') return '沿用默认（通常为 127.0.0.1）'
-  const b = preview.value?.bind_host
-  const p = preview.value?.listen_port
-  if (b) return p ? `${b}:${p}（--host）` : b
-  if (
-    preview.value?.public_url ||
-    (preview.value?.trusted_hosts?.length ?? 0) > 0
-  )
-    return '本机默认监听地址（用 --public-url / --trusted-host 宣告对外入口）'
-  return ''
-})
-const accessDesc = c(() => {
-  if (props.mode === 'default') return '默认回环地址（含 token）'
-  const pub = preview.value?.public_url
-  if (pub) return `${pub}?token=…`
+const accessUrl = c(() => {
   const ah = preview.value?.access_host
+  if (!ah) return ''
   const p = preview.value?.listen_port
-  if (ah && p)
-    return `http://${ah.includes(':') ? '[' + ah + ']' : ah}:${p}/?token=…`
-  return ah ? `${ah}/?token=…` : ''
+  const host = ah.includes(':') ? '[' + ah + ']' : ah
+  return p ? `http://${host}:${p}/?token=…` : `http://${host}/?token=…`
+})
+
+const kindLabel = c(() => {
+  if (props.mode === 'lan') return '局域网地址'
+  if (props.mode === 'public') return '公网地址'
+  return preview.value?.address_kind || '连接地址'
+})
+
+const previewText = c(() => {
+  if (!probeable.value || errorMsg.value) return ''
+  if (loading.value && !preview.value) return ''
+  if (!accessUrl.value) return ''
+  return `${kindLabel.value} · 访问 ${accessUrl.value}`
 })
 </script>
 
 <template>
-  <R l="启动地址" class="launch-addr-row" val>
-    <div class="addr-box">
+  <div class="field-row launch-addr-row">
+    <span class="field-label">启动地址</span>
+    <div class="field-value launch-addr-value">
       <a-select
         :model-value="mode"
         :options="modeOpts"
-        style="width: 280px"
+        style="width: 240px"
         :disabled="disabled"
-        @change="onModeChange"
+        @change="(v) => emit('update:mode', v as LaunchMode)"
       />
-      <template v-if="mode !== 'default'">
-        <input
-          v-if="showManualInput"
-          :value="value"
-          class="input mono addr-input"
-          :placeholder="
-            mode === 'tailscale'
-              ? '自动探测失败时手动填写 100.x.x.x'
-              : '公网 IP、域名:端口 或 https://域名/前缀'
-          "
-          @input="
-            (e) => emit('update:value', (e.target as HTMLInputElement).value)
-          "
-        />
-        <div v-if="mode === 'tailscale'" class="addr-status muted sm">
-          <span v-if="loading">正在探测 Tailscale IPv4 地址…</span>
-          <template v-else>
-            <span v-if="preview?.tailscale_ip && !value">
-              已自动探测：<span class="mono">{{ preview.tailscale_ip }}</span>
-            </span>
-            <button type="button" class="btn-text" @click="schedule(true)">
-              重新探测
-            </button>
-          </template>
-        </div>
-        <div
-          v-if="mode === 'tailscale' && preview?.tailscale_error && !value"
-          class="error-text"
-        >
-          {{ preview.tailscale_error }}
-        </div>
-        <div v-if="errorMsg" class="error-text">{{ errorMsg }}</div>
-        <div
-          v-if="!errorMsg && !(mode === 'tailscale' && tsMissing)"
-          class="addr-preview muted sm"
-        >
-          <div>监听地址：{{ listenDesc }}</div>
-          <div>
-            访问地址：<span class="mono">{{ accessDesc }}</span>
-            <span class="muted">（启动后自动生成带真实 token 的完整链接）</span>
-          </div>
-        </div>
-      </template>
-      <p class="muted sm addr-hint">
-        IP 直接作为 --host 监听；域名或 http(s):// 地址用 --public-url
-        对外宣告。底层不支持 0.0.0.0 监听。
-      </p>
     </div>
-  </R>
+    <div
+      v-if="probeable && (loading || errorMsg || previewText || preview)"
+      class="launch-addr-sub addr-preview"
+    >
+      <span v-if="loading && !errorMsg && !previewText" class="muted sm"
+        >正在探测…</span
+      >
+      <span v-if="errorMsg" class="error-text">{{ errorMsg }}</span>
+      <span v-else-if="previewText" class="muted sm addr-preview-text">{{
+        previewText
+      }}</span>
+      <button
+        type="button"
+        class="btn-text"
+        :disabled="loading"
+        @click="() => runPreview()"
+      >
+        重新探测
+      </button>
+    </div>
+  </div>
 </template>
 
 <style scoped>
-.addr-box {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  width: 320px;
-  max-width: 100%;
-  text-align: left;
-}
-.addr-box :deep(.input) {
-  width: 100%;
-}
-.addr-status {
-  display: flex;
-  gap: 8px;
+.launch-addr-row {
+  flex-wrap: wrap;
   align-items: center;
+  column-gap: 20px;
+  row-gap: 6px;
+}
+.launch-addr-value {
+  max-width: none;
+  flex: 0 0 auto;
+}
+.launch-addr-sub {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  text-align: left;
   font-size: 12px;
+  line-height: 1.5;
+}
+.addr-preview-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .btn-text {
+  flex-shrink: 0;
+  margin-left: auto;
   border: none;
   background: transparent;
-  color: inherit;
-  text-decoration: underline;
+  color: var(--dl-accent-ink);
   cursor: pointer;
-  font-size: inherit;
-  padding: 0;
-}
-.addr-preview {
-  line-height: 1.5;
   font-size: 12px;
-  word-break: break-all;
-}
-.addr-hint {
-  margin: 0;
+  padding: 0 2px;
   line-height: 1.5;
-  font-size: 12px;
+}
+.btn-text:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.btn-text:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>

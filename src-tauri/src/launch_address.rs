@@ -1,373 +1,228 @@
 use crate::config::{DshInstance, Host};
 use crate::ssh::RemoteHost;
-use crate::{ensure, pstr, AppState};
+use crate::{pstr, AppState};
 use serde::Serialize;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
-pub const MODE_DEFAULT: &str = "default";
-pub const MODE_TAILSCALE: &str = "tailscale";
-pub const MODE_CUSTOM: &str = "custom";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LaunchAddressSelection {
-    Default,
-    Tailscale(Option<String>),
-    Custom(String),
-}
+pub const MODE_PORT_FORWARD: &str = "forward";
+pub const MODE_DIRECT: &str = "direct";
+pub const MODE_LOOPBACK: &str = "loopback";
+pub const MODE_LAN: &str = "lan";
+pub const MODE_PUBLIC: &str = "public";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct LaunchAddressPreview {
     pub mode: String,
-    pub tailscale_ip: Option<String>,
-    pub tailscale_error: Option<String>,
+    pub address_kind: Option<String>,
     pub bind_host: Option<String>,
-    pub public_url: Option<String>,
-    pub trusted_hosts: Vec<String>,
     pub access_host: Option<String>,
     pub listen_port: Option<u16>,
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchAddressSelection {
+    Loopback,
+    Lan,
+    Public,
+    PortForward,
+    Direct,
+}
+
 impl LaunchAddressSelection {
-    pub fn from_instance(inst: &DshInstance) -> Result<Self, String> {
-        Self::parse(
-            inst.launch_address_mode.as_deref(),
-            inst.launch_address_value.as_deref(),
-        )
+    pub fn default_for(is_local: bool) -> Self {
+        if is_local {
+            Self::Loopback
+        } else {
+            Self::Direct
+        }
     }
 
-    pub fn parse(mode: Option<&str>, value: Option<&str>) -> Result<Self, String> {
-        let m = mode
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(MODE_DEFAULT);
-        let v = value.unwrap_or("").trim();
-        match m {
-            MODE_DEFAULT => Ok(Self::Default),
-            MODE_TAILSCALE => {
-                if v.is_empty() {
-                    Ok(Self::Tailscale(None))
+    pub fn from_mode(mode: Option<&str>, is_local: bool) -> Self {
+        match mode.map(str::trim).filter(|m| !m.is_empty()) {
+            None => Self::default_for(is_local),
+            Some(MODE_LOOPBACK) => {
+                if is_local {
+                    Self::Loopback
                 } else {
-                    Ok(Self::Tailscale(Some(normalize_tailscale_ip(v)?)))
+                    Self::PortForward
                 }
             }
-            MODE_CUSTOM => {
-                ensure!(
-                    !v.is_empty(),
-                    "启动地址不能为空：请填写公网 IP、域名或 http(s):// 地址"
-                );
-                Ok(Self::Custom(validate_custom_input(v)?))
+            Some(MODE_LAN) | Some(MODE_TAILSCALE_LEGACY) => {
+                if is_local {
+                    Self::Lan
+                } else {
+                    Self::Direct
+                }
             }
-            other => Err(format!("未知的启动地址方式：{other}")),
+            Some(MODE_PUBLIC) => {
+                if is_local {
+                    Self::Public
+                } else {
+                    Self::Direct
+                }
+            }
+            Some(MODE_DIRECT) => {
+                if is_local {
+                    Self::Lan
+                } else {
+                    Self::Direct
+                }
+            }
+            Some(MODE_PORT_FORWARD) | Some("default") | Some("custom") => {
+                if is_local {
+                    Self::Loopback
+                } else {
+                    Self::PortForward
+                }
+            }
+            Some(_) => Self::default_for(is_local),
         }
     }
 
-    pub fn storage(&self) -> (Option<String>, Option<String>) {
-        match self {
-            Self::Default => (None, None),
-            Self::Tailscale(Some(ip)) => (Some(MODE_TAILSCALE.into()), Some(ip.clone())),
-            Self::Tailscale(None) => (Some(MODE_TAILSCALE.into()), None),
-            Self::Custom(v) => (Some(MODE_CUSTOM.into()), Some(v.clone())),
-        }
+    pub fn for_host(mode: Option<&str>, host: &Host) -> Self {
+        Self::from_mode(mode, host.builtin)
+    }
+
+    pub fn from_instance(inst: &DshInstance, host: &Host) -> Self {
+        Self::for_host(inst.launch_address_mode.as_deref(), host)
+    }
+
+    pub fn storage(self) -> (Option<String>, Option<String>) {
+        let m = match self {
+            Self::Loopback => MODE_LOOPBACK,
+            Self::Lan => MODE_LAN,
+            Self::Public => MODE_PUBLIC,
+            Self::PortForward => MODE_PORT_FORWARD,
+            Self::Direct => MODE_DIRECT,
+        };
+        (Some(m.into()), None)
     }
 }
+
+const MODE_TAILSCALE_LEGACY: &str = "tailscale";
 
 pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 100 && (64..128).contains(&o[1])
 }
 
-fn url_host(host: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    }
+pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || is_tailscale_ipv4(ip)
+        || o[0] == 0
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99))
 }
 
-pub fn normalize_tailscale_ip(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    ensure!(!s.is_empty(), "Tailscale 地址为空");
-    ensure!(
-        s.parse::<Ipv4Addr>().ok().is_some_and(is_tailscale_ipv4),
-        "「{s}」不是 Tailscale IPv4 地址（应在 100.64.0.0 到 100.127.255.255 之间），请核对"
-    );
-    Ok(s.to_string())
-}
-
-fn validate_public_url(raw: &str) -> Result<String, String> {
-    ensure!(
-        !raw.chars().any(|c| (c as u32) <= 0x20 || c as u32 == 0x7f),
-        "地址不能包含空格或控制字符"
-    );
-    ensure!(
-        raw.starts_with("http://") || raw.starts_with("https://"),
-        "对外地址必须是 http:// 或 https:// 开头的绝对地址：{raw}"
-    );
-    ensure!(
-        !raw.contains('?') && !raw.contains('#'),
-        "对外地址不能包含 ? 或 #"
-    );
-    let after = &raw[raw.find("://").unwrap() + 3..];
-    let authority = after.split(['/', '\\']).next().unwrap_or("");
-    ensure!(
-        !authority.is_empty(),
-        "对外地址在 http(s):// 后必须带主机名"
-    );
-    ensure!(!authority.contains('@'), "对外地址不能包含用户名或密码");
-    let mut u = reqwest::Url::parse(raw).map_err(|e| format!("对外地址无法解析：{e}"))?;
-    ensure!(
-        matches!(u.scheme(), "http" | "https"),
-        "对外地址只支持 http 或 https"
-    );
-    let h = u.host_str().unwrap_or("");
-    ensure!(!h.is_empty(), "对外地址缺少有效主机名");
-    ensure!(
-        !h.eq_ignore_ascii_case("localhost"),
-        "对外地址不能是 localhost：跨设备访问请填写局域网/公网 IP 或域名"
-    );
-    if let Ok(ip) = h.parse::<IpAddr>() {
-        ensure!(
-            !ip.is_unspecified(),
-            "对外地址不能是 0.0.0.0 或 :: 通配地址"
-        );
-    }
-    u.set_query(None);
-    u.set_fragment(None);
-    if !u.path().ends_with('/') {
-        let p = format!("{}/", u.path());
-        u.set_path(&p);
-    }
-    Ok(u.to_string())
-}
-
-fn is_domain(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && !s.starts_with('.')
-        && !s.ends_with('.')
-        && !s.contains("..")
-        && s.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
-}
-
-fn validate_port(raw: &str) -> Result<u16, String> {
-    ensure!(
-        !raw.is_empty()
-            && raw.bytes().all(|b| b.is_ascii_digit())
-            && (raw == "0" || !raw.starts_with('0')),
-        "端口必须是数字：{raw}"
-    );
-    let p: u16 = raw
-        .parse()
-        .map_err(|_| format!("端口超出范围（1-65535）：{raw}"))?;
-    ensure!(p > 0, "端口必须在 1-65535 之间");
-    Ok(p)
-}
-
-pub fn validate_custom_input(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    if s.starts_with("http://") || s.starts_with("https://") {
-        return validate_public_url(s);
-    }
-    ensure!(
-        !s.chars().any(|c| (c as u32) <= 0x20 || c as u32 == 0x7f),
-        "地址不能包含空格或控制字符"
-    );
-    ensure!(
-        !s.contains(['/', '\\', '@', '?', '#']),
-        "自定义地址只能是 IP、域名（可带端口）或 http(s):// 地址，不能包含路径或多余字符"
-    );
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        ensure!(
-            !ip.is_unspecified(),
-            "监听地址不能是 {s} 通配地址（dsh 拒绝 0.0.0.0 / ::）"
-        );
-        return Ok(ip.to_string());
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        let (ip_s, port_part) = rest
-            .split_once(']')
-            .ok_or_else(|| format!("IPv6 地址的方括号没有闭合：{s}"))?;
-        let ip: Ipv6Addr = ip_s.parse().map_err(|_| format!("无效的 IPv6 地址：{s}"))?;
-        ensure!(!ip.is_unspecified(), "监听地址不能是 :: 通配地址");
-        if port_part.is_empty() {
-            return Ok(format!("[{ip}]"));
-        }
-        let port_s = port_part
-            .strip_prefix(':')
-            .ok_or_else(|| format!("IPv6 地址括号后只能跟端口：{s}"))?;
-        return Ok(format!("[{ip}]:{}", validate_port(port_s)?));
-    }
-    ensure!(s.matches(':').count() <= 1, "无效的地址格式：{s}");
-    let (host_s, port_opt) = match s.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (s, None),
-    };
-    ensure!(
-        host_s.parse::<Ipv4Addr>().is_ok()
-            || (is_domain(host_s) && !host_s.eq_ignore_ascii_case("localhost")),
-        "「{host_s}」不是有效的非本机 IP 或域名"
-    );
-    let host_out = host_s
-        .parse::<Ipv4Addr>()
-        .map(|v| v.to_string())
-        .unwrap_or_else(|_| host_s.to_ascii_lowercase());
-    match port_opt {
-        Some(p) => Ok(format!("{host_out}:{}", validate_port(p)?)),
-        None => Ok(host_out),
+pub fn address_kind_of(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) if is_tailscale_ipv4(v4) => "Tailscale 地址".into(),
+        IpAddr::V4(v4) if v4.is_private() => "局域网地址".into(),
+        IpAddr::V4(v4) if is_public_ipv4(v4) => "公网地址".into(),
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => "局域网地址".into(),
+        _ => "其他地址".into(),
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddressPlan {
     pub bind_host: Option<String>,
-    pub public_url: Option<String>,
-    pub trusted_hosts: Vec<String>,
     pub access_host: Option<String>,
-    pub explicit_port: Option<u16>,
 }
 
 impl AddressPlan {
     pub fn listen_port(&self, configured: Option<u16>) -> u16 {
-        configured.or(self.explicit_port).unwrap_or(0)
+        configured.unwrap_or(0)
     }
 
     pub fn format_url(&self, raw: &str) -> String {
-        let Ok(mut u) = reqwest::Url::parse(raw.trim()) else {
-            return raw.to_string();
-        };
-        if let Some(pub_root) = &self.public_url {
-            if let Ok(mut target) = reqwest::Url::parse(pub_root) {
-                target.set_query(u.query());
-                return target.to_string();
-            }
-        }
-        if let Some(ah) = self.access_host.as_deref() {
-            if u.set_host(Some(ah)).is_err() {
-                return raw.to_string();
-            }
-            let _ = u.set_port(self.explicit_port.or_else(|| u.port()));
-            return u.to_string();
-        }
-        raw.to_string()
+        format_url_with_host(raw, self.access_host.as_deref())
     }
 
-    pub fn is_custom(&self) -> bool {
-        self.bind_host.is_some() || self.public_url.is_some() || !self.trusted_hosts.is_empty()
+    pub fn is_direct(&self) -> bool {
+        self.bind_host.is_some()
     }
 }
 
-pub(crate) fn remote_url_plan(
-    access_host: Option<&str>,
-    public_url: Option<String>,
-    explicit_port: Option<u16>,
-) -> Option<AddressPlan> {
-    access_host.map(|ah| AddressPlan {
+pub fn format_url_with_host(raw: &str, access_host: Option<&str>) -> String {
+    let (Some(ah), Ok(mut u)) = (access_host, reqwest::Url::parse(raw.trim())) else {
+        return raw.to_string();
+    };
+    if u.set_host(Some(ah)).is_err() {
+        return raw.to_string();
+    }
+    u.to_string()
+}
+
+pub fn port_forward_plan() -> AddressPlan {
+    AddressPlan {
         bind_host: None,
-        public_url,
-        trusted_hosts: Vec::new(),
-        access_host: Some(ah.to_string()),
-        explicit_port,
-    })
+        access_host: None,
+    }
 }
 
-pub fn plan_for_selection(
-    sel: &LaunchAddressSelection,
-    port: u16,
-    tailscale_ip: Option<&str>,
-) -> Result<AddressPlan, String> {
-    match sel {
-        LaunchAddressSelection::Default => Ok(AddressPlan {
-            bind_host: None,
-            public_url: None,
-            trusted_hosts: Vec::new(),
-            access_host: None,
-            explicit_port: None,
-        }),
-        LaunchAddressSelection::Tailscale(manual) => {
-            let ip = match manual {
-                Some(m) => normalize_tailscale_ip(m)?,
-                None => normalize_tailscale_ip(tailscale_ip.ok_or("未探测到 Tailscale IPv4 地址：请确认 Tailscale 已启动并连接，或在输入框手动填写 100.x.x.x 地址")?)?,
-            };
-            Ok(AddressPlan {
-                bind_host: Some(ip.clone()),
-                public_url: None,
-                trusted_hosts: Vec::new(),
-                access_host: Some(ip),
-                explicit_port: None,
-            })
+fn direct_plan_for_ip(ip: IpAddr) -> AddressPlan {
+    let s = ip.to_string();
+    AddressPlan {
+        bind_host: Some(s.clone()),
+        access_host: Some(s),
+    }
+}
+
+pub fn local_lan_ipv4() -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:80").ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(v) if !v.is_loopback() => Some(v),
+        _ => None,
+    }
+}
+
+fn local_iface_ipv4s() -> Vec<Ipv4Addr> {
+    #[cfg(unix)]
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return Vec::new();
         }
-        LaunchAddressSelection::Custom(v) => plan_custom(v, port),
+        let mut out = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            let a = &*cur;
+            if !a.ifa_addr.is_null() && (*a.ifa_addr).sa_family as libc::c_int == libc::AF_INET {
+                let sa = &*(a.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+                out.push(ip);
+            }
+            cur = a.ifa_next;
+        }
+        libc::freeifaddrs(head);
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        local_lan_ipv4().into_iter().collect()
     }
 }
 
-fn plan_custom(raw: &str, port: u16) -> Result<AddressPlan, String> {
-    let v = validate_custom_input(raw)?;
-    if v.starts_with("http://") || v.starts_with("https://") {
-        let pub_url = validate_public_url(&v)?;
-        let u = reqwest::Url::parse(&pub_url).map_err(|e| format!("对外地址无法解析：{e}"))?;
-        let host = u.host_str().unwrap_or("");
-        let bare = host.trim_matches(['[', ']']).to_string();
-        let is_ip = bare.parse::<IpAddr>().is_ok();
-        return Ok(AddressPlan {
-            bind_host: None,
-            public_url: Some(pub_url),
-            trusted_hosts: if is_ip {
-                Vec::new()
-            } else {
-                vec![bare.clone()]
-            },
-            access_host: Some(bare),
-            explicit_port: u.port(),
-        });
-    }
-    let (host_part, port_opt) = if let Some(rest) = v.strip_prefix('[') {
-        let end = rest.find(']').unwrap();
-        let ip = &rest[..end];
-        let p = rest[end + 1..]
-            .strip_prefix(':')
-            .map(validate_port)
-            .transpose()?;
-        (ip.to_string(), p)
-    } else if let Some((h, p)) = v.split_once(':') {
-        (h.to_string(), Some(validate_port(p)?))
-    } else {
-        (v.clone(), None)
-    };
-    let is_ip = host_part.parse::<IpAddr>().is_ok();
-    let eff_port = if port != 0 { Some(port) } else { port_opt };
-    let (bind_host, public_url, trusted_hosts) = if is_ip {
-        (Some(host_part.clone()), None, Vec::new())
-    } else {
-        let pub_u = eff_port.map(|p| root_url(&host_part, p));
-        (None, pub_u, vec![host_part.clone()])
-    };
-    Ok(AddressPlan {
-        bind_host,
-        public_url,
-        trusted_hosts,
-        access_host: Some(host_part),
-        explicit_port: port_opt,
-    })
+pub fn pick_local_public_ipv4(candidates: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    candidates.iter().copied().find(|ip| is_public_ipv4(*ip))
 }
 
-fn root_url(host: &str, port: u16) -> String {
-    if port == 80 {
-        format!("http://{}/", url_host(host))
-    } else {
-        format!("http://{}:{port}/", url_host(host))
-    }
+pub fn local_public_ipv4() -> Option<Ipv4Addr> {
+    pick_local_public_ipv4(&local_iface_ipv4s())
 }
 
-pub fn parse_tailscale_ip_output(raw: &str) -> Option<String> {
+fn parse_tailscale_ip_output(raw: &str) -> Option<String> {
     for tok in raw.split_whitespace() {
         if let Ok(ip) = tok.parse::<Ipv4Addr>() {
             if is_tailscale_ipv4(ip) {
@@ -378,7 +233,7 @@ pub fn parse_tailscale_ip_output(raw: &str) -> Option<String> {
     None
 }
 
-pub fn parse_tailscale_status_json(raw: &str) -> Option<String> {
+fn parse_tailscale_status_json(raw: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     if let Some(s) = v.get("BackendState").and_then(|b| b.as_str()) {
         if s != "Running" {
@@ -418,7 +273,7 @@ pub fn parse_tailscale_backend_state(raw: &str) -> Option<String> {
 }
 
 fn tailscale_stopped_message(scope: &str, state: &str) -> String {
-    format!("{scope}Tailscale 未连接（当前状态 {state}），请先开启 Tailscale 或在输入框手动填写 100.x.x.x 地址")
+    format!("{scope}Tailscale 未连接（当前状态 {state}），请先开启 Tailscale 后重试")
 }
 
 pub fn decide_tailscale_probe(
@@ -437,7 +292,9 @@ pub fn decide_tailscale_probe(
             }
             return Some((
                 None,
-                Some(format!("{scope}Tailscale 状态为 Running，但未分配到可用的 IPv4 地址，可手动填写 100.x.x.x 地址")),
+                Some(format!(
+                    "{scope}Tailscale 状态为 Running，但未分配到可用的 IPv4 地址"
+                )),
             ));
         }
     }
@@ -498,9 +355,15 @@ pub async fn detect_local_tailscale() -> (Option<String>, Option<String>) {
         }
     }
     if saw_binary {
-        (None, Some("未能获取 Tailscale IPv4 地址（Tailscale 可能未连接），可在输入框手动填写 100.x.x.x 地址".into()))
+        (
+            None,
+            Some("未能获取 Tailscale IPv4 地址（Tailscale 可能未连接）".into()),
+        )
     } else {
-        (None, Some("未找到 Tailscale 命令（未安装或不在常见路径），可在输入框手动填写 Tailscale 的 100.x.x.x 地址".into()))
+        (
+            None,
+            Some("未找到 Tailscale 命令（未安装或不在常见路径）".into()),
+        )
     }
 }
 
@@ -515,7 +378,10 @@ pub fn parse_remote_ts_script_output(raw: &str) -> (Option<String>, Option<Strin
         } else if let Some(rest) = l.strip_prefix("__DSH_TS_STATUS__") {
             st = rest.to_string();
         } else if l.starts_with("__DSH_TS_MISSING__") {
-            return (None, Some("远程机器上未找到 Tailscale（tailscale CLI 不存在），可手动填写该机的 Tailscale 100.x.x.x 地址".into()));
+            return (
+                None,
+                Some("远程机器上未找到 Tailscale（tailscale CLI 不存在）".into()),
+            );
         }
     }
     if let Some(d) = decide_tailscale_probe(js.as_deref(), &ip, &st, "远程机器的 ") {
@@ -525,15 +391,15 @@ pub fn parse_remote_ts_script_output(raw: &str) -> (Option<String>, Option<Strin
         return (Some(found), None);
     }
     if js.is_some() || !st.is_empty() || !ip.is_empty() {
-        return (None, Some("远程机器的 Tailscale 未连接或未分配 IPv4 地址，请在那台机器上连接 Tailscale，或手动填写 100.x.x.x 地址".into()));
+        return (
+            None,
+            Some(
+                "远程机器的 Tailscale 未连接或未分配 IPv4 地址，请在那台机器上开启 Tailscale"
+                    .into(),
+            ),
+        );
     }
-    (
-        None,
-        Some(
-            "远程机器上探测 Tailscale 没有返回结果，可手动填写该机的 Tailscale 100.x.x.x 地址"
-                .into(),
-        ),
-    )
+    (None, Some("远程机器上探测 Tailscale 没有返回结果".into()))
 }
 
 pub async fn detect_tailscale_for_host(
@@ -548,11 +414,8 @@ pub async fn detect_tailscale_for_host(
         Err(e) => {
             return (
                 None,
-                Some(format!(
-                    "无法连接远程主机探测 Tailscale：{}（可手动填写）",
-                    e.message
-                )),
-            )
+                Some(format!("无法连接远程主机探测 Tailscale：{}", e.message)),
+            );
         }
     };
     match state.rem(&rh).tailscale_probe().await {
@@ -560,17 +423,83 @@ pub async fn detect_tailscale_for_host(
         Ok(o) => (
             None,
             Some(format!(
-                "在「{}」上探测 Tailscale 失败（退出码 {}），可手动填写 100.x.x.x 地址",
+                "在「{}」上探测 Tailscale 失败（退出码 {}）",
                 host.display_name, o.status
             )),
         ),
         Err(e) => (
             None,
             Some(format!(
-                "无法通过 SSH 探测「{}」的 Tailscale：{e}（可手动填写）",
+                "无法通过 SSH 探测「{}」的 Tailscale：{e}",
                 host.display_name
             )),
         ),
+    }
+}
+
+pub(crate) async fn resolve_remote_ip(
+    state: &AppState,
+    host: &Host,
+) -> Result<(IpAddr, String), String> {
+    let rh = RemoteHost::of(host, &state.data_dir).map_err(|e| e.to_string())?;
+    let target = rh.target.clone();
+    let ip = tokio::task::spawn_blocking(move || crate::ssh::ssh_connection_ip(&target))
+        .await
+        .map_err(|e| format!("解析 SSH 连接地址任务异常：{e}"))??;
+    if !ip.is_loopback() {
+        if let IpAddr::V4(v4) = ip {
+            if is_tailscale_ipv4(v4) {
+                let (ts_ip, ts_err) = detect_tailscale_for_host(state, host).await;
+                if ts_ip.is_none() {
+                    return Err(ts_err.unwrap_or_else(|| {
+                        "SSH 使用 Tailscale 地址连接，但远程机器的 Tailscale 未连接或未分配到 IPv4 地址".into()
+                    }));
+                }
+            }
+        }
+    }
+    if ip.is_loopback() {
+        return Err(format!(
+            "SSH 目标解析为回环地址 {ip}（可能通过 ProxyCommand 转发），不支持 IP 直连，请改用端口转发"
+        ));
+    }
+    let kind = address_kind_of(ip);
+    Ok((ip, kind))
+}
+
+pub(crate) async fn resolve_selection_target(
+    state: &AppState,
+    host: &Host,
+    sel: LaunchAddressSelection,
+) -> Result<(Option<IpAddr>, String), String> {
+    match sel {
+        LaunchAddressSelection::Loopback => {
+            Ok((Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), "回环地址".into()))
+        }
+        LaunchAddressSelection::PortForward => Ok((None, String::new())),
+        LaunchAddressSelection::Lan => {
+            if let Some(ip) = local_lan_ipv4().map(IpAddr::V4) {
+                return Ok((Some(ip), address_kind_of(ip)));
+            }
+            let ts = detect_local_tailscale().await.0;
+            let ts_ip = ts.and_then(|s| s.parse::<Ipv4Addr>().ok()).map(IpAddr::V4);
+            ts_ip
+                .map(|ip| {
+                    let k = address_kind_of(ip);
+                    (Some(ip), k)
+                })
+                .ok_or_else(|| "未探测到本机可用的局域网 IPv4 地址，无法使用局域网模式".to_string())
+        }
+        LaunchAddressSelection::Public => {
+            let ip = local_public_ipv4()
+                .map(IpAddr::V4)
+                .ok_or_else(|| "本机未检测到公网 IP，请改用局域网".to_string())?;
+            Ok((Some(ip), address_kind_of(ip)))
+        }
+        LaunchAddressSelection::Direct => {
+            let (ip, kind) = resolve_remote_ip(state, host).await?;
+            Ok((Some(ip), kind))
+        }
     }
 }
 
@@ -581,36 +510,24 @@ pub async fn resolve_plan_for_instance(
     prof: &str,
     remote_home: Option<&Path>,
 ) -> Result<AddressPlan, String> {
-    let sel = LaunchAddressSelection::from_instance(inst)?;
-    if sel == LaunchAddressSelection::Default {
-        return plan_for_selection(&sel, 0, None);
+    let sel = LaunchAddressSelection::from_instance(inst, host);
+    if matches!(
+        sel,
+        LaunchAddressSelection::PortForward | LaunchAddressSelection::Loopback
+    ) {
+        return Ok(port_forward_plan());
     }
     let web = is_web_instance(inst, prof, state, host, remote_home).await;
     if !web {
-        crate::bail!("启动地址仅对 Web 类型的 Profile 生效（当前 Profile「{prof}」不是 Web 应用）");
+        crate::bail!(
+            "启动地址直连仅对 Web 类型的 Profile 生效（当前 Profile「{prof}」不是 Web 应用）"
+        );
     }
-    let port = inst.port.unwrap_or(0);
-    let ts = match &sel {
-        LaunchAddressSelection::Tailscale(Some(ip)) => Some(ip.clone()),
-        LaunchAddressSelection::Tailscale(None) => {
-            let (ip, err) = detect_tailscale_for_host(state, host).await;
-            if ip.is_none() {
-                crate::bail!(
-                    "{}",
-                    err.unwrap_or_else(|| "未探测到 Tailscale 地址".into())
-                );
-            }
-            ip
-        }
-        LaunchAddressSelection::Custom(_) | LaunchAddressSelection::Default => None,
-    };
-    let mut plan = plan_for_selection(&sel, port, ts.as_deref())?;
-    if let Some(eport) = plan.explicit_port {
-        if inst.port.is_none() {
-            plan.explicit_port = Some(eport);
-        }
-    }
-    Ok(plan)
+    let (ip, _) = resolve_selection_target(state, host, sel).await?;
+    Ok(match ip {
+        Some(ip) => direct_plan_for_ip(ip),
+        None => port_forward_plan(),
+    })
 }
 
 async fn is_web_instance(
@@ -647,114 +564,170 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selection_parse_and_storage_roundtrip() {
+    fn selection_local_and_remote_modes_and_legacy_migration() {
         assert_eq!(
-            LaunchAddressSelection::parse(None, None).unwrap(),
-            LaunchAddressSelection::Default
+            LaunchAddressSelection::from_mode(None, true),
+            LaunchAddressSelection::Loopback
         );
         assert_eq!(
-            LaunchAddressSelection::parse(Some("tailscale"), None).unwrap(),
-            LaunchAddressSelection::Tailscale(None)
+            LaunchAddressSelection::from_mode(Some(""), true),
+            LaunchAddressSelection::Loopback
         );
         assert_eq!(
-            LaunchAddressSelection::parse(Some("tailscale"), Some("100.101.2.3")).unwrap(),
-            LaunchAddressSelection::Tailscale(Some("100.101.2.3".into()))
+            LaunchAddressSelection::from_mode(Some("default"), true),
+            LaunchAddressSelection::Loopback
         );
-        assert!(LaunchAddressSelection::parse(Some("tailscale"), Some("192.168.1.5")).is_err());
-        assert!(LaunchAddressSelection::parse(Some("custom"), Some("")).is_err());
-        assert!(LaunchAddressSelection::parse(Some("bogus"), None).is_err());
         assert_eq!(
-            LaunchAddressSelection::Tailscale(None).storage(),
-            (Some("tailscale".into()), None)
+            LaunchAddressSelection::from_mode(Some("custom"), true),
+            LaunchAddressSelection::Loopback
         );
-        assert_eq!(LaunchAddressSelection::Default.storage(), (None, None));
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("direct"), true),
+            LaunchAddressSelection::Lan
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("tailscale"), true),
+            LaunchAddressSelection::Lan
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("lan"), true),
+            LaunchAddressSelection::Lan
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("public"), true),
+            LaunchAddressSelection::Public
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("loopback"), true),
+            LaunchAddressSelection::Loopback
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("forward"), true),
+            LaunchAddressSelection::Loopback
+        );
+
+        assert_eq!(
+            LaunchAddressSelection::from_mode(None, false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some(""), false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("default"), false),
+            LaunchAddressSelection::PortForward
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("forward"), false),
+            LaunchAddressSelection::PortForward
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("direct"), false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("tailscale"), false),
+            LaunchAddressSelection::Direct
+        );
+        assert_eq!(
+            LaunchAddressSelection::from_mode(Some("loopback"), false),
+            LaunchAddressSelection::PortForward
+        );
+
+        assert_eq!(
+            LaunchAddressSelection::Loopback.storage().0.as_deref(),
+            Some("loopback")
+        );
+        assert_eq!(
+            LaunchAddressSelection::Lan.storage().0.as_deref(),
+            Some("lan")
+        );
+        assert_eq!(
+            LaunchAddressSelection::Public.storage().0.as_deref(),
+            Some("public")
+        );
+        assert_eq!(
+            LaunchAddressSelection::PortForward.storage().0.as_deref(),
+            Some("forward")
+        );
+        assert_eq!(
+            LaunchAddressSelection::Direct.storage().0.as_deref(),
+            Some("direct")
+        );
     }
 
     #[test]
-    fn custom_validation_accepts_valid_and_rejects_bad() {
-        for ok in [
-            "1.2.3.4",
-            "example.com",
-            "example.com:8443",
-            "https://app.example.com/harness",
-            "http://203.0.113.7:8080",
-            "[2001:db8::1]:3080",
+    fn public_ipv4_classification_excludes_private_and_tailscale() {
+        for s in [
+            "8.8.8.8",
+            "47.98.1.2",
+            "93.184.216.34",
+            "100.63.1.5",
+            "100.128.1.5",
         ] {
-            assert!(validate_custom_input(ok).is_ok(), "{ok}");
+            assert!(is_public_ipv4(s.parse().unwrap()), "{s} should be public");
         }
-        for bad in [
-            "",
+        for s in [
+            "127.0.0.1",
+            "10.0.0.7",
+            "172.20.148.15",
+            "192.168.1.20",
+            "169.254.1.5",
+            "100.64.0.1",
+            "100.100.1.2",
+            "100.127.255.255",
             "0.0.0.0",
-            "::",
-            "localhost",
-            "http://localhost/",
-            "https://",
-            "http://u:p@example.com/",
-            "http://example.com/?x=1",
-            "example.com/path",
-            "example.com:0",
-            "example.com:65536",
-            "-evil.com",
+            "224.0.0.1",
         ] {
-            assert!(validate_custom_input(bad).is_err(), "{bad}");
+            assert!(
+                !is_public_ipv4(s.parse().unwrap()),
+                "{s} should not be public"
+            );
         }
+        assert_eq!(
+            pick_local_public_ipv4(&[
+                "127.0.0.1".parse().unwrap(),
+                "172.20.10.2".parse().unwrap(),
+                "100.90.1.2".parse().unwrap(),
+                "47.98.1.9".parse().unwrap(),
+            ])
+            .map(|ip| ip.to_string()),
+            Some("47.98.1.9".into())
+        );
+        assert!(pick_local_public_ipv4(&[
+            "192.168.1.10".parse().unwrap(),
+            "100.64.1.2".parse().unwrap(),
+        ])
+        .is_none());
     }
 
     #[test]
-    fn plans_bind_public_and_access_correctly() {
-        let d = plan_for_selection(&LaunchAddressSelection::Default, 0, None).unwrap();
-        assert_eq!(d.bind_host, None);
-        assert_eq!(d.public_url, None);
-
-        let ts = plan_for_selection(
-            &LaunchAddressSelection::Tailscale(None),
-            3088,
-            Some("100.64.5.6"),
-        )
-        .unwrap();
-        assert_eq!(ts.bind_host.as_deref(), Some("100.64.5.6"));
-        assert_eq!(ts.public_url, None);
-        assert_eq!(ts.access_host.as_deref(), Some("100.64.5.6"));
-        assert!(ts.trusted_hosts.is_empty());
-        assert!(plan_for_selection(&LaunchAddressSelection::Tailscale(None), 3088, None).is_err());
-
-        let cip = plan_for_selection(
-            &LaunchAddressSelection::Custom("203.0.113.7".into()),
-            3088,
-            None,
-        )
-        .unwrap();
-        assert_eq!(cip.bind_host.as_deref(), Some("203.0.113.7"));
-        assert_eq!(cip.access_host.as_deref(), Some("203.0.113.7"));
-
-        let curl = plan_for_selection(
-            &LaunchAddressSelection::Custom("https://app.example.com/dsh".into()),
-            3088,
-            None,
-        )
-        .unwrap();
+    fn direct_ip_classification_and_url_rewrite() {
         assert_eq!(
-            curl.public_url.as_deref(),
-            Some("https://app.example.com/dsh/")
+            address_kind_of("100.64.5.6".parse().unwrap()),
+            "Tailscale 地址"
         );
-        assert_eq!(curl.trusted_hosts, vec!["app.example.com"]);
-        assert_eq!(curl.access_host.as_deref(), Some("app.example.com"));
         assert_eq!(
-            curl.format_url("http://127.0.0.1:3088/?token=abc"),
-            "https://app.example.com/dsh/?token=abc"
+            address_kind_of("192.168.1.20".parse().unwrap()),
+            "局域网地址"
         );
-
-        let ts_fmt = ts.format_url("http://100.64.5.6:3123/?token=t1");
-        assert_eq!(ts_fmt, "http://100.64.5.6:3123/?token=t1");
+        assert_eq!(address_kind_of("10.0.0.7".parse().unwrap()), "局域网地址");
+        assert_eq!(address_kind_of("47.98.1.2".parse().unwrap()), "公网地址");
+        for ip_s in ["100.64.5.6", "192.168.1.20", "47.98.1.2", "127.0.0.1"] {
+            let plan = direct_plan_for_ip(ip_s.parse().unwrap());
+            assert_eq!(plan.bind_host.as_deref(), Some(ip_s));
+            assert_eq!(
+                plan.format_url("http://127.0.0.1:3123/?token=abc"),
+                format!("http://{ip_s}:3123/?token=abc")
+            );
+            assert!(plan.is_direct());
+        }
+        assert!(!port_forward_plan().is_direct());
     }
 
     #[test]
-    fn tailscale_parsing_and_script_parsing_work() {
-        assert_eq!(
-            parse_tailscale_ip_output("100.101.102.103\n"),
-            Some("100.101.102.103".into())
-        );
-        assert_eq!(parse_tailscale_ip_output("fd7a:115c::1 192.168.1.2"), None);
+    fn tailscale_backend_state_and_script_parsing() {
         assert_eq!(
             parse_tailscale_status_json(
                 r#"{"BackendState":"Running","TailscaleIPs":["100.90.1.2","fd7a::1"]}"#
@@ -773,87 +746,17 @@ mod tests {
                 .as_deref(),
             Some("100.120.30.40")
         );
-        let (ip_none, err_msg) = parse_remote_ts_script_output("__DSH_TS_MISSING__1\n");
-        assert!(ip_none.is_none() && err_msg.unwrap().contains("Tailscale"));
-        let ts_p = plan_for_selection(
-            &LaunchAddressSelection::Tailscale(None),
-            3088,
-            Some("100.64.5.6"),
-        )
-        .unwrap();
-        assert_eq!(
-            ts_p.format_url("http://127.0.0.1:3088/?token=abc"),
-            "http://100.64.5.6:3088/?token=abc"
-        );
-        let ts0 = plan_for_selection(
-            &LaunchAddressSelection::Tailscale(None),
-            0,
-            Some("100.64.5.6"),
-        )
-        .unwrap();
-        assert_eq!(
-            ts0.format_url("http://127.0.0.1:3123/?token=abc"),
-            "http://100.64.5.6:3123/?token=abc"
-        );
-        let dom = plan_for_selection(
-            &LaunchAddressSelection::Custom("dsh.example.com".into()),
-            0,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            dom.format_url("http://127.0.0.1:45123/?token=abc"),
-            "http://dsh.example.com:45123/?token=abc"
-        );
-        let dp = plan_for_selection(&LaunchAddressSelection::Default, 0, None).unwrap();
-        assert!(ts0.is_custom() && !dp.is_custom());
-    }
-
-    #[test]
-    fn tailscale_cached_ip_with_non_running_state_reports_error() {
+        assert!(parse_remote_ts_script_output("__DSH_TS_MISSING__1\n")
+            .0
+            .is_none());
         let stopped_json = r#"{"BackendState":"Stopped","TailscaleIPs":["100.65.204.99"]}"#;
-        let (ip, err) =
-            decide_tailscale_probe(Some(stopped_json), "100.65.204.99\n", "", "").unwrap();
-        assert_eq!(ip, None);
-        let msg = err.unwrap();
-        assert!(
-            msg.contains("Stopped") && msg.contains("Tailscale 未连接"),
-            "{msg}"
-        );
-
         let (ip, err) =
             decide_tailscale_probe(Some(stopped_json), "100.65.204.99\n", "", "远程机器的 ")
                 .unwrap();
         assert!(ip.is_none());
-        assert!(err
-            .unwrap()
-            .contains("远程机器的 Tailscale 未连接（当前状态 Stopped）"));
-
+        assert!(err.unwrap().contains("Stopped"));
         let remote_out = format!("__DSH_TS_JSON__{stopped_json}\n__DSH_TS_IP__100.65.204.99\n");
-        let (ip, err) = parse_remote_ts_script_output(&remote_out);
-        assert_eq!(ip, None);
-        assert!(err.unwrap().contains("Stopped"));
-
-        let (ip, err) =
-            decide_tailscale_probe(None, "100.65.204.99\n", "Tailscale is stopped.\n", "").unwrap();
-        assert!(ip.is_none());
-        assert!(err.unwrap().contains("Stopped"));
-
-        let running_json = r#"{"BackendState":"Running","TailscaleIPs":["100.65.204.99"]}"#;
-        let (ip, err) =
-            decide_tailscale_probe(Some(running_json), "100.65.204.99\n", "", "").unwrap();
-        assert_eq!(ip.as_deref(), Some("100.65.204.99"));
-        assert_eq!(err, None);
-        assert_eq!(
-            parse_tailscale_backend_state(running_json).as_deref(),
-            Some("Running")
-        );
-        assert_eq!(parse_tailscale_backend_state("not json"), None);
-
-        let remote_running = format!("__DSH_TS_JSON__{running_json}\n__DSH_TS_IP__100.65.204.99\n");
-        assert_eq!(
-            parse_remote_ts_script_output(&remote_running).0.as_deref(),
-            Some("100.65.204.99")
-        );
+        assert_eq!(parse_remote_ts_script_output(&remote_out).0, None);
+        assert!(parse_tailscale_backend_state("not json").is_none());
     }
 }

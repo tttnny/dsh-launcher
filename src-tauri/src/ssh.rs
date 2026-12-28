@@ -1,6 +1,7 @@
 use crate::config::Host;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -445,9 +446,58 @@ pub(crate) fn ssh_argv(t: &str, cmd: &[String]) -> HRes<Vec<String>> {
     a.extend(cmd.iter().cloned());
     Ok(a)
 }
+
 pub fn script_command(script: &str, shell: Shell) -> Vec<String> {
     let fl = if shell == Shell::Login { "-ilc" } else { "-c" };
     vec![REMOTE_SHELL.into(), fl.into(), crate::remote::quote(script)]
+}
+
+pub fn effective_ssh_hostname(t: &str) -> HRes<String> {
+    let argv = ssh_argv(t, &[])?;
+    let sock = std::env::temp_dir().join(format!("dsh-ssh-probe-{}.sock", std::process::id()));
+    let out = std::process::Command::new(SSH_BIN)
+        .args(["-G", "-T"])
+        .args(&argv)
+        .env(CONTROL_SOCKET_ENV, &sock)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| HostError::cfg(format!("无法运行 ssh -G 解析目标地址：{e}")))?;
+    if !out.status.success() {
+        return Err(HostError::cfg(format!(
+            "ssh -G 无法解析目标 {t}：{}",
+            stderr_tail(&String::from_utf8_lossy(&out.stderr))
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .find(|(k, v)| k.eq_ignore_ascii_case("hostname") && !v.trim().is_empty())
+        .map(|(_, v)| unbracket(v.trim()).to_string())
+        .ok_or_else(|| HostError::cfg(format!("ssh -G 未返回目标 {t} 的 hostname")))
+}
+
+pub fn ssh_connection_ip(target: &str) -> Result<std::net::IpAddr, String> {
+    let hn = effective_ssh_hostname(target).map_err(|e| e.to_string())?;
+    let raw = hn.split('%').next().unwrap_or(&hn);
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Ok(ip);
+    }
+    let mut addrs: Vec<std::net::IpAddr> = (hn.as_str(), 22)
+        .to_socket_addrs()
+        .map_err(|e| format!("无法解析 SSH 主机地址「{hn}」对应的 IP：{e}"))?
+        .map(|sa| sa.ip())
+        .collect();
+    addrs.sort_by_key(|ip| match ip {
+        std::net::IpAddr::V4(v4) if crate::launch_address::is_tailscale_ipv4(*v4) => 0,
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() => 1,
+        std::net::IpAddr::V4(_) => 2,
+        std::net::IpAddr::V6(v6) if v6.is_loopback() => 3,
+        std::net::IpAddr::V6(_) => 4,
+    });
+    addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("SSH 主机地址「{hn}」没有解析到可用 IP"))
 }
 fn hex_digest(b: &[u8], n: usize) -> String {
     Sha256::digest(b)
@@ -629,6 +679,18 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn effective_ssh_hostname_resolves_alias_and_literal() {
+        assert_eq!(
+            effective_ssh_hostname("100.64.5.6").as_deref().ok(),
+            Some("100.64.5.6")
+        );
+        assert_eq!(
+            effective_ssh_hostname("192.168.1.20").as_deref().ok(),
+            Some("192.168.1.20")
+        );
     }
 
     #[test]

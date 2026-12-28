@@ -329,104 +329,186 @@ const SC = {
     await more('复制远端命令', 3)
     am(await E('F.clipboard[2]'), /second-home/)
   },
-  async 'launchaddr#/instances/i-remote|launch address select, tailscale hint, custom save and link host'() {
+  async 'launchaddr#/instances/i-remote|launch address select has port-forward and IP-direct only, no input, URL follows connection IP'() {
     await toSet()
     await E("F.q('.settings-body .launch-addr-row')")
-    await T('默认（本机回环 127.0.0.1）', '.launch-addr-row')
+    await T('IP 直连', '.launch-addr-row')
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+    await EQ("!!F.q('.launch-addr-row .error-text')", false)
+
     const pickLa = async (label) => {
-      await E("F.q('.launch-addr-row .arco-select').click()")
-      await C(OPT, label)
-      await T(label, '.launch-addr-row')
+      const cur = await E(
+        "F.q('.launch-addr-row .arco-select-view-value')?.innerText.trim()",
+      )
+      if (cur !== label) {
+        await E("F.q('.launch-addr-row .arco-select').click()")
+        await C(OPT, label)
+        await T(label, '.launch-addr-row')
+        await E('new Promise(r => setTimeout(r, 200))')
+      }
     }
-    await pickLa('Tailscale 局域网地址')
-    await T('已自动探测', '.launch-addr-row')
-    await T('100.101.102.103', '.launch-addr-row')
+
+    await E("F.q('.launch-addr-row .arco-select').click()")
+    await E('new Promise(r => setTimeout(r, 150))')
+    const optsJson =
+      "JSON.stringify(Array.from(document.querySelectorAll('.arco-select-dropdown li')).filter(e => e.offsetParent !== null).map(e => e.innerText.trim()))"
+    await EQ(optsJson, JSON.stringify(['端口转发', 'IP 直连']))
+    await E('document.body.click()')
+
+    for (const [kind, ip] of [
+      ['tailscale', '100.101.102.103'],
+      ['lan', '172.20.148.15'],
+      ['public', '47.98.1.2'],
+    ]) {
+      await E(
+        "window.__mockSshAddrKind = '" +
+          kind +
+          "'; window.__mockSshDirectIp = '" +
+          ip +
+          "'",
+      )
+      await pickLa('IP 直连')
+      await E("F.btn('.launch-addr-row button', '重新探测').click()")
+      await K("F.q('.launch-addr-row').innerText.includes('" + ip + "')")
+      await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+      await E(
+        "F.q('.port-input').value = '3099'; F.q('.port-input').dispatchEvent(new Event('input', { bubbles: true }))",
+      )
+      await T('/?token=…', '.launch-addr-row .addr-preview')
+      await T(
+        'http://' + ip + ':3099/?token=…',
+        '.launch-addr-row .addr-preview',
+      )
+      await EQ(
+        "F.q('.launch-addr-row .addr-preview').getBoundingClientRect().width > 350",
+        true,
+      )
+    }
+
     await E(
-      "const origPrev = F.api.previewLaunchAddress; window.__origPrev = origPrev; F.api.previewLaunchAddress = async (h, m, v, p) => v ? origPrev(h, m, v, p) : ({ mode: m, tailscale_ip: null, tailscale_error: '未能探测到 Tailscale IPv4 地址：请确认 Tailscale 已启动并连接', bind_host: null, public_url: null, trusted_hosts: [], access_host: null, listen_port: null, error: null })",
+      "window.__mockTailscaleBackend = 'Stopped'; window.__mockSshAddrKind = 'tailscale'",
     )
     await E("F.btn('.launch-addr-row button', '重新探测').click()")
-    await T('未能探测到 Tailscale IPv4 地址', '.launch-addr-row')
-    await K("F.btn('.save-bar button', '保存').disabled")
-    await L('.launch-addr-row input.input', '192.168.1.1')
-    await T('不是 Tailscale IPv4 地址', '.launch-addr-row')
-    await L('.launch-addr-row input.input', '100.64.9.8')
+    await T('Tailscale 未连接（当前状态 Stopped）', '.launch-addr-row')
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+    await pickLa('端口转发')
+    await EQ("!!F.q('.launch-addr-row .error-text')", false)
+    await E(
+      'window.__mockTailscaleBackend = undefined; window.__mockSshAddrKind = undefined',
+    )
+
+    await E("window.__mockSshAddrKind = 'lan'")
+    await pickLa('IP 直连')
+    await T('172.20.148.15', '.launch-addr-row')
+    await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === 'direct'",
+    )
+    await EQ(
+      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_value",
+      null,
+    )
+    await E('window.__mockSshAddrKind = undefined')
+    await C('button.tab', '概览')
+    await C('button.tab', '设置')
+    await toSet()
+    await pickLa('端口转发')
+    await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === 'forward'",
+    )
+
+    await E(`(async () => {
+      const db = JSON.parse(localStorage.getItem('dsh-launcher.mock.v1'))
+      db.instances.find(i => i.id === 'i-remote').launch_address_mode = null
+      localStorage.setItem('dsh-launcher.mock.v1', JSON.stringify(db))
+      await (await F.store()).refreshInstances()
+    })()`)
+    await pickLa('端口转发')
+    await T('端口转发', '.launch-addr-row')
+    await pickLa('IP 直连')
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+  },
+  async 'launchaddr-local#/instances/i-main|local instance offers loopback, LAN, and public modes without input and blocks save when no public IP'() {
+    await toSet()
+    await T('启动地址', '.launch-addr-row')
+    await T('回环', '.launch-addr-row')
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+
+    const pickLa = async (label) => {
+      const cur = await E(
+        "F.q('.launch-addr-row .arco-select-view-value')?.innerText.trim()",
+      )
+      if (cur !== label) {
+        await E("F.q('.launch-addr-row .arco-select').click()")
+        await C(OPT, label)
+        await T(label, '.launch-addr-row')
+        await E('new Promise(r => setTimeout(r, 200))')
+      }
+    }
+
+    await E("F.q('.launch-addr-row .arco-select').click()")
+    await E('new Promise(r => setTimeout(r, 150))')
+    const optsJson =
+      "JSON.stringify(Array.from(document.querySelectorAll('.arco-select-dropdown li')).filter(e => e.offsetParent !== null).map(e => e.innerText.trim()))"
+    await EQ(optsJson, JSON.stringify(['回环', '局域网', '公网']))
+    await E('document.body.click()')
+
+    await pickLa('局域网')
+    await K("F.q('.launch-addr-row').innerText.includes('http://172.20.10.2')")
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+    await EQ(
+      "F.q('.launch-addr-row').getBoundingClientRect().height < 110",
+      true,
+    )
+    await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-main')?.launch_address_mode === 'lan'",
+    )
+
+    await E('window.__mockLocalPublicIp = null')
+    await pickLa('公网')
+    await T('本机未检测到公网 IP，请改用局域网', '.launch-addr-row')
+    await EQ("F.btn('.save-bar button','保存').disabled", true)
+
+    await E("window.__mockLocalPublicIp = '47.98.1.9'")
+    await E("F.btn('.launch-addr-row button', '重新探测').click()")
+    await K("F.q('.launch-addr-row').innerText.includes('47.98.1.9')")
     await K("!F.btn('.save-bar button', '保存').disabled")
     await E("F.btn('.save-bar button', '保存').click()")
     await T('设置已保存')
     await K(
-      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === 'tailscale'",
+      "(await F.insts()).find(i => i.id === 'i-main')?.launch_address_mode === 'public'",
     )
-    await EQ(
-      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_value",
-      '100.64.9.8',
-    )
-    await E('F.api.previewLaunchAddress = window.__origPrev')
-    await pickLa('公网 / 自定义地址')
-    await L('.launch-addr-row input.input', 'https://app.example.com/dsh')
-    await T('https://app.example.com/dsh/', '.launch-addr-row')
-    await K("!F.btn('.save-bar button', '保存').disabled")
+
+    await pickLa('回环')
     await E("F.btn('.save-bar button', '保存').click()")
+    await T('设置已保存')
     await K(
-      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === 'custom'",
+      "(await F.insts()).find(i => i.id === 'i-main')?.launch_address_mode === 'loopback'",
     )
-    await EQ(
-      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_value",
-      'https://app.example.com/dsh',
-    )
-    await C('button.tab', '概览')
-    await C('button', '启动')
-    await T('app.example.com', '.detail-body')
+    await E('window.__mockLocalPublicIp = undefined')
   },
-  async 'launchaddr-polish#/instances/i-remote|custom-to-tailscale clears stale value, stopped tailscale shows error, access preview includes token'() {
+  async 'launchaddr-legacy#/instances/i-remote|remote null defaults to IP direct and explicit forward stays port forward without input'() {
     await toSet()
-    await K("!!F.q('.settings-body .launch-addr-row')")
-    const pickLa = async (label) => {
-      await E("F.q('.launch-addr-row .arco-select').click()")
-      await C(OPT, label)
-      await T(label, '.launch-addr-row')
-    }
-    await pickLa('公网 / 自定义地址')
-    await L('.launch-addr-row input.input', '172.20.148.15')
-    await K("F.q('.launch-addr-row input.input').value === '172.20.148.15'")
-    await pickLa('Tailscale 局域网地址')
-    await K("F.q('.launch-addr-row input.input').value === ''")
-    await T('已自动探测', '.launch-addr-row')
-    await T('100.101.102.103', '.launch-addr-row')
-    await T('/?token=…', '.launch-addr-row .addr-preview')
-    await T('启动后自动生成带真实 token 的完整链接', '.launch-addr-row')
-
-    await E("window.__mockTailscaleBackend = 'Stopped'")
-    await E("F.btn('.launch-addr-row button', '重新探测').click()")
-    await T('Tailscale 未连接（当前状态 Stopped）', '.launch-addr-row')
-    await NT('已自动探测', '.launch-addr-row')
-    await K("F.btn('.save-bar button', '保存').disabled")
-
-    await L('.launch-addr-row input.input', '100.65.204.99')
+    await T('IP 直连', '.launch-addr-row')
+    await EQ("F.q('.launch-addr-row input.input') ? 1 : 0", 0)
+    await NT('启动地址不能为空', '.launch-addr-row')
+    await L('.settings-body .name-input', '服务器实例改名')
     await K("!F.btn('.save-bar button', '保存').disabled")
-    await L('.launch-addr-row input.input', '')
-    await T('Tailscale 未连接（当前状态 Stopped）', '.launch-addr-row')
-    await K("F.btn('.save-bar button', '保存').disabled")
-    await E('window.__mockTailscaleBackend = undefined')
+    await L('.settings-body .name-input', '服务器实例')
 
-    await pickLa('公网 / 自定义地址')
-    await L('.launch-addr-row input.input', '203.0.113.7')
-    await E(
-      "F.q('.port-input').value = '13881'; F.q('.port-input').dispatchEvent(new Event('input', { bubbles: true }))",
-    )
-    await T(
-      'http://203.0.113.7:13881/?token=…',
-      '.launch-addr-row .addr-preview',
-    )
-    await L('.launch-addr-row input.input', 'https://app.example.com/dsh')
-    await T(
-      'https://app.example.com/dsh/?token=…',
-      '.launch-addr-row .addr-preview',
-    )
-    await E(
-      "F.api.updateInstance = async () => { throw new Error('请先停止实例，再更改启动地址。') }",
-    )
+    await E("F.q('.launch-addr-row .arco-select').click()")
+    await C(OPT, '端口转发')
+    await T('端口转发', '.launch-addr-row')
     await E("F.btn('.save-bar button', '保存').click()")
-    await T('请先停止实例，再更改启动地址', '.arco-message-error')
+    await T('设置已保存')
+    await K(
+      "(await F.insts()).find(i => i.id === 'i-remote')?.launch_address_mode === 'forward'",
+    )
   },
   async 'save#/instances/i-main|60 and 66 reject duplicate variables and keep edits made during save dirty'() {
     await toSet()
